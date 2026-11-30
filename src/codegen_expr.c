@@ -1020,11 +1020,16 @@ static void emit_ternary_arm_o(Compiler *c, int nd, TyKind res, int res_o, Buf *
   NodeKind bk = nt_kind(nt, nd);
   if (res_o && oint_kind(res)) { emit_oint_expr(c, nd, res, b); return; }
   if (res == TY_POLY && repr_of(c, nd).kind != RK_BOXED) { emit_boxed(c, nd, b); return; }
-  /* A byte-valued conditional reads a handle arm through its byte face. */
+  /* A byte-valued conditional reads a handle arm through its byte face: the
+     face macro, which reads a handle and keeps bytes, since an arm the
+     representation holds as a handle may render as bytes (a format call, an
+     interpolation, each a fresh String): sp_strbuf_read of those did not
+     compile. SP_STR_BC where the read is held across a block the program
+     runs, as str_read_face reads one. */
   if (res == TY_STRING && repr_of(c, nd).as_ty == TY_STRBUF) {
-    str_read_handle_open(b);
+    buf_puts(b, g_one_held ? "SP_STR_BC(" : "SP_STR_B(");
     emit_expr(c, nd, b);
-    str_read_handle_close(b);
+    buf_puts(b, ")");
     return;
   }
   /* An arm with no C VALUE cannot sit in a C conditional beside a typed
@@ -1034,8 +1039,10 @@ static void emit_ternary_arm_o(Compiler *c, int nd, TyKind res, int res_o, Buf *
      -- NULL for a pointer, which IS nil there -- the same shape as the raise
      coercion below. The poly arm above already handles it by boxing, which is
      why only a TYPED sibling ever saw this (#4163). */
+  /* (so has a yield that hands no value at this site, yield_hands_no_value,
+     whatever its type) */
   { TyKind at = repr_of(c, nd).as_ty;
-    if ((at == TY_VOID || at == TY_NIL) && res != TY_POLY && res != TY_UNKNOWN &&
+    if ((at == TY_VOID || at == TY_NIL || yield_hands_no_value(c, nd)) && res != TY_POLY && res != TY_UNKNOWN &&
         res != TY_VOID && res != TY_NIL) {
       Buf ab; memset(&ab, 0, sizeof ab);
       emit_expr_for_effect(c, nd, &ab);
@@ -2549,6 +2556,13 @@ static int emit_local_ivar_write_expr(Compiler *c, int id, Buf *b, const NodeTab
        `y = [] if i == 0` there stopped the C build. */
     else if (lv && v_empty_array && ty_is_ptr_array(lv->type)) buf_puts(b, ptr_array_new_c(lv->type));
     else if (lv && v_empty_array && emit_empty_container_for_slot(c, v, lv->type, b)) { }
+    /* ...and an empty `{}` at the slot's variant, as the statement form and
+       the ivar twin build it (emit_empty_literal_as): its own, the variant
+       the reads elsewhere suggested, went into a slot of another, the
+       inner write of a chain (`@cache = cache = {}`) whose local the ivar's
+       poly-keyed reads typed */
+    else if (lv && nt_kind(nt, v) == NK_HashNode && (nt_arr(nt, v, "elements", &ven), ven == 0) &&
+             ty_is_hash(lv->type) && emit_empty_literal_as(c, v, lv->type, b)) { }
     else if (lv && lv->type == TY_POLY_ARRAY && ty_is_array(comp_ntype(c, v)) &&
              repr_of(c, v).elem != TY_POLY) {
       /* a typed array into a poly-array slot: convert, as emit_assign does
@@ -3189,6 +3203,21 @@ static int emit_ivar_cvar_gvar_expr(Compiler *c, int id, Buf *b, const NodeTable
     /* `$g = v` as a value: ({ <the write>; gv_g; }) -- the statement form
        builds the slot's value, and the slot is the expression's value */
     const char *nm = nt_str(nt, id, "name");
+    /* `$0 = v` as a value: the program name after the write */
+    if (nm && is_program_name_global(nm)) {
+      /* a String value is the expression's value; $0 holds a frozen copy */
+      int pv = nt_ref(nt, id, "value");
+      if (pv >= 0 && comp_ntype(c, pv) == TY_STRING) {
+        int pt = ++g_tmp;
+        buf_printf(b, "({ const char *_t%d = ", pt); emit_expr(c, pv, b);
+        buf_printf(b, "; SP_GC_ROOT_STR(_t%d); sp_program_name = sp_program_name_of(_t%d); _t%d; })", pt, pt, pt);
+        return 1;
+      }
+      buf_puts(b, "({ ");
+      emit_stmt_inner(c, id, b, 0);
+      buf_puts(b, "sp_program_name; })");
+      return 1;
+    }
     const char *rn = nm ? comp_resolve_gvar(c, nm + 1) : NULL;
     LocalVar *lv = rn ? comp_gvar(c, rn) : NULL;
     if (!lv) { unsupported(c, id, "global variable write (unregistered global)"); return 1; }
@@ -6748,9 +6777,11 @@ static void emit_expr_node(Compiler *c, int id, Buf *b) {
     for (int ti = 0; ti < tcount; ti++) {
       const char *tnm = nt_str(nt, tv[ti], "name");
       if (!tnm) continue;
-      /* (one representation: the capture, new bytes, into the variable's face) */
+      /* (one representation: the capture, new bytes, into the variable's face;
+         the scope holds the local by the name the program wrote, rename_local
+         gives its C name in a yield-inlined copy) */
       Scope *nsc = comp_scope_of(c, tv[ti]);
-      LocalVar *nlv = nsc ? scope_local(nsc, rename_local(tnm)) : NULL;
+      LocalVar *nlv = nsc ? scope_local(nsc, tnm) : NULL;
       int one_to = nlv && (nlv->type == TY_STRING || nlv->type == TY_STRBUF);
       if (one_to) buf_printf(b, "lv_%s = SP_STR_TO(lv_%s, sp_re_named_capture(sp_re_pat_%d, ", rename_local(tnm), rename_local(tnm), reidx);
       else buf_printf(b, "lv_%s = sp_re_named_capture(sp_re_pat_%d, ", rename_local(tnm), reidx);

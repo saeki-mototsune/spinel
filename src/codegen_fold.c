@@ -2073,7 +2073,9 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
   else {
     emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "sp_int _t%d = %s(sp_re_pat_%d, _t%d, _t%d);\n", tm, re_next, reidx, ts, tpos);
   }
-  emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "if (_t%d < 0) { sp_String_append_bin(_t%d, _t%d + _t%d); break; }\n", tm, tout, ts, tpos);
+  /* the tail after the last match by its byte count: a NUL in it ends a C
+     string, and the tail was cut there */
+  emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "if (_t%d < 0) { sp_String_append_n(_t%d, _t%d + _t%d, (size_t)(_t%d - _t%d)); break; }\n", tm, tout, ts, tpos, tslen, tpos);
   emit_indent(g_pre, g_indent + 1); buf_puts(g_pre, "sp_re_sub_matched = 1;\n");   /* the bang forms' nil contract */
   if (tsm) { emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "_t%d = 1;\n", tsm); }
   if (polypat) {
@@ -2133,7 +2135,8 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
   g_indent = save;
   emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "sp_String_append_bin(_t%d, %s);\n", tout, vb.p ? vb.p : "\"\""); free(vb.p);
   if (once) {
-    emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "sp_String_append_bin(_t%d, _t%d + _t%d + _t%d); break;\n", tout, ts, tpos, tme);
+    /* (the tail by its byte count too: a NUL in it ended the C string) */
+    emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "sp_String_append_n(_t%d, _t%d + _t%d + _t%d, (size_t)(_t%d - _t%d - _t%d)); break;\n", tout, ts, tpos, tme, tslen, tpos, tme);
   }
   else {
     emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "if (_t%d == _t%d) { if (_t%d + _t%d < _t%d) sp_String_append_bin(_t%d, sp_str_substr(_t%d, _t%d + _t%d, 1)); _t%d += _t%d + 1; }\n",
@@ -5536,8 +5539,11 @@ else {
     fold_elem_getf(rd, sizeof rd, ono, hold, rt, k, tr, "_t%d", tj);
     emit_indent(g_pre, g_indent + 3); buf_printf(g_pre, "%s _t%d = %s;\n", ecs, tb, rd); }
   Scope *sbsc = comp_scope_of(c, block);
-  LocalVar *slv0 = (sbsc && p0) ? scope_local(sbsc, p0) : NULL;
-  LocalVar *slv1 = (sbsc && p1) ? scope_local(sbsc, p1) : NULL;
+  /* (by the parameters' own names: inside an inlined yielding method p0 and
+     p1 are the renamed ones, and the lookup by them found no slot, so a
+     nil-holding parameter was declared plain and the C did not build) */
+  LocalVar *slv0 = (sbsc && p0) ? scope_local(sbsc, block_param_name(c, block, 0)) : NULL;
+  LocalVar *slv1 = (sbsc && p1) ? scope_local(sbsc, block_param_name(c, block, 1)) : NULL;
   TyKind spt0 = slv0 ? slv0->type : TY_UNKNOWN;
   TyKind spt1 = slv1 ? slv1->type : TY_UNKNOWN;
   /* (one representation: a String element's parameter is its handle, so
@@ -5554,9 +5560,13 @@ else {
     const char *pn = pi ? p1 : p0;
     LocalVar *plv = pi ? slv1 : slv0;
     if (!pn) continue;
-    int pto = ono && slot_is_oint(plv);
+    /* a parameter whose slot holds its nil (one an inlined frame declares
+       ahead of its binding) is shadowed as that slot, the body reading it
+       so: a plain element is lifted into it */
+    int pto = slot_is_oint(plv);
     if (pto) buf_puts(g_pre, oint_ctype(et)); else emit_ctype(c, pet, g_pre);
     if (ono && !pto) buf_printf(g_pre, " lv_%s = %s(_t%d); ", pn, oint_arg(et), pi ? tb : ta);
+    else if (!ono && pto) buf_printf(g_pre, " lv_%s = %s(_t%d); ", pn, oint_of(et), pi ? tb : ta);
     else if (hold) buf_printf(g_pre, " lv_%s = _t%d; ", pn, pi ? tb : ta);
     else if (pet != et) buf_printf(g_pre, " lv_%s = SP_STR_HDL(_t%d); ", pn, pi ? tb : ta);
     else buf_printf(g_pre, " lv_%s = _t%d; ", pn, pi ? tb : ta);
@@ -6400,11 +6410,13 @@ int emit_collect_expr(Compiler *c, int id, Buf *b) {
       emit_indent(g_pre, g_indent);
       buf_printf(g_pre, "int _t%d = sp_poly_yields_pair(_t%d);\n", tpair2, trecv2);
     }
-    /* a Range walks as its members (#4837) */
+    /* a Range walks as its members (#4837); a generator or endless
+       Enumerator one item ahead of the walk, so a block that breaks out
+       stops an endless one, as the boxed each's walk does */
     emit_indent(g_pre, g_indent);
-    buf_printf(g_pre, "_t%d = sp_poly_iter_subject(_t%d);\n", trecv2, trecv2);
+    buf_printf(g_pre, "_t%d = sp_poly_iter_subject_w(_t%d);\n", trecv2, trecv2);
     emit_indent(g_pre, g_indent);
-    buf_printf(g_pre, "sp_int _t%d = sp_poly_length(_t%d);\n", tn2, trecv2);
+    buf_printf(g_pre, "sp_int _t%d = sp_enum_is_walker(_t%d) ? 0 : sp_poly_length(_t%d);\n", tn2, trecv2, trecv2);
     emit_indent(g_pre, g_indent);
     /* one value per member: the result takes them all at its first size.
        Only an Array's or a Hash's length counts the members (a File's is
@@ -6424,7 +6436,10 @@ int emit_collect_expr(Compiler *c, int id, Buf *b) {
     emit_indent(g_pre, g_indent);
     buf_printf(g_pre, "const sp_int *_t%d = sp_poly_arr_len_ref(_t%d, &_t%d);\n", tarr2, trecv2, tn2);
     emit_indent(g_pre, g_indent);
-    buf_printf(g_pre, "for (sp_int _t%d = 0; _t%d < *_t%d; _t%d++) {\n", ti2, ti2, tarr2, ti2);
+    /* (a walker's length is read every turn: it is the items its source
+       has yielded so far, and one more while it has more) */
+    buf_printf(g_pre, "for (sp_int _t%d = 0; _t%d < (sp_enum_is_walker(_t%d) ? sp_poly_arr_len_ex(_t%d) : *_t%d); _t%d++) {\n",
+               ti2, ti2, trecv2, trecv2, tarr2, ti2);
     /* pin block param to TY_POLY via shadow declaration */
     Scope *csc2 = p0p ? comp_scope_of(c, block) : NULL;
     LocalVar *clv2 = (csc2 && p0p) ? scope_local(csc2, p0p) : NULL;
@@ -6689,7 +6704,10 @@ int emit_collect_expr(Compiler *c, int id, Buf *b) {
      the element type and use a C shadow declaration so body emission sees the
      right type. */
   Scope *csc = (p0 && !splat_bound) ? comp_scope_of(c, block) : NULL;
-  LocalVar *clv0 = (csc && p0) ? scope_local(csc, p0) : NULL;
+  /* (the scope holds the parameter under its own name: inside an inlined
+     yielding method p0 is the renamed one, and the lookup by it found no
+     slot, so a nil-holding parameter was bound without its nil (#12779)) */
+  LocalVar *clv0 = (csc && p0) ? scope_local(csc, block_param_name(c, block, 0)) : NULL;
   TyKind csaved0 = clv0 ? clv0->type : TY_UNKNOWN;
   /* a parameter the scope holds as the shared handle binds each String
      element through it (elem_param_is_handle) rather than shadowing it */
@@ -6744,7 +6762,12 @@ int emit_collect_expr(Compiler *c, int id, Buf *b) {
     emit_indent(g_pre, bodyIndent);
     /* a param that holds its nil takes the element with it */
     int o0 = clv0 && oint_kind(clv0->type) && slot_is_oint(clv0) && !sp_streq(k, "Poly");
-    buf_printf(g_pre, "lv_%s = sp_%sArray_%s%s(_t%d, _t%d);\n", p0, k, o0 ? "oget" : "get", o0 ? "" : typed_elem_store_sfx(rt), trecv, ti);
+    /* an Integer element into a parameter a nested block's write widened to
+       Bignum (`x = x.gcd(boxed)`; the cell takes no shadow): lifted, as a
+       local's write converts it (CF_INT2BIG) */
+    int lift_big = !o0 && clv0 && clv0->type == TY_BIGINT && et_elem == TY_INT;
+    buf_printf(g_pre, "lv_%s = %ssp_%sArray_%s%s(_t%d, _t%d)%s;\n", p0, lift_big ? "sp_bigint_new_int(" : "", k,
+               o0 ? "oget" : "get", o0 ? "" : typed_elem_store_sfx(rt), trecv, ti, lift_big ? ")" : "");
   }
   /* a `*rest` param: splat-only wraps the whole element; alongside required
      params it binds empty (scalar elements never distribute) */
@@ -8555,8 +8578,7 @@ static void emit_arg_or_default_fill(Compiler *c, Scope *m, int idx, int provide
            TypeError where the builtin reads it -- the coercion one for an
            operator's operand (`10 + nil`), the conversion one for another
            argument -- not a refusal of the program */
-        else if (oint_kind(pt) && node_may_be_nil(c, provided) && m->name && !strncmp(m->name, "__bam_", 6) &&
-                 m->pnames[idx] && !strncmp(m->pnames[idx], "__bam_a", 7)) {
+        else if (oint_kind(pt) && node_may_be_nil(c, provided) && bam_is_wrapper(c, m->idx) && idx >= 1) {
           int binop_wrap = idx == 1 && m->nparams == 2 && bam_wrapper_is_operator(c, m);
           emit_oint_unwrap_ck(c, provided, pt, binop_wrap ? g_ck_opnd : NULL, out);
         }
@@ -11474,7 +11496,7 @@ static void emit_arity_presence(Compiler *c, const Scope *m) {
    (a splat, a gather), the C expression `given`, against `m`'s positional
    parameters -- keywords apart, and named in the message as CRuby names
    them. */
-static int bam_variadic_kernel(const NodeTable *nt, const Scope *m);
+static int bam_variadic_kernel(const Compiler *c, const Scope *m);
 static void emit_positional_count_check(Compiler *c, Scope *m, const char *given) {
   int pos_required = 0, pos_params = 0;
   positional_arity(c, m, &pos_required, &pos_params);
@@ -11483,7 +11505,7 @@ static void emit_positional_count_check(Compiler *c, Scope *m, const char *given
   emit_indent(g_pre, g_indent);
   /* no upper bound where the static count has none: a rest, or a Kernel
      wrapper whose builtin takes any count (bam_variadic_kernel) */
-  int unbounded = m && (m->rest_idx >= 0 || bam_variadic_kernel(c->nt, m));
+  int unbounded = m && (m->rest_idx >= 0 || bam_variadic_kernel(c, m));
   emit_arity_presence(c, m);
   /* (an Enumerable copy's receiver slot is in `given` and in the
      parameters, and out of the count CRuby reports) */
@@ -11503,14 +11525,14 @@ static void emit_positional_count_check(Compiler *c, Scope *m, const char *given
    builtin's real arity; a call with more arguments than that is truncated
    rather than raising ArgumentError, matching the behavior before #4395;
    the UB fix (a zero-argument call reads an undefined register) still raises
-   on the shortfall. A receiver-bound wrapper is excluded -- its __bam_r is
-   the receiver, not an argument. */
-static int bam_variadic_kernel(const NodeTable *nt, const Scope *m) {
-  if (!m->name || strncmp(m->name, "__bam_", 6) != 0 || m->body < 0) return 0;
+   on the shortfall. */
+static int bam_variadic_kernel(const Compiler *c, const Scope *m) {
+  const NodeTable *nt = c->nt;
+  if (!bam_kernel_wrapper(c, m->idx) || m->body < 0) return 0;
   int bn = 0;
   const int *bb = nt_arr(nt, m->body, "body", &bn);
   if (bn < 1 || !bb || nt_kind(nt, bb[0]) != NK_CallNode) return 0;
-  if (nt_ref(nt, bb[0], "receiver") >= 0) return 0;   /* receiver-bound wrapper */
+  if (nt_ref(nt, bb[0], "receiver") >= 0) return 0;   /* (Kernel's own call, where the program defines the name) */
   const char *nm = nt_str(nt, bb[0], "name");
   if (!nm) return 0;
   return sp_streq(nm, "puts") || sp_streq(nm, "print") || sp_streq(nm, "p") ||
@@ -11609,7 +11631,7 @@ int arity_count_error(Compiler *c, Scope *m, int given, char *msg, size_t n) {
   }
   /* With a rest there is no upper bound: `def f(a, *r)` called bare ran the
      body with a padded a. */
-  int over = m->rest_idx < 0 && given > nfixed && !bam_variadic_kernel(c->nt, m);
+  int over = m->rest_idx < 0 && given > nfixed && !bam_variadic_kernel(c, m);
   if (!over && given >= nreq) return 0;
   if (given == 0 && method_is_sym_proc(c, m)) {
     snprintf(msg, n, "no receiver given");
@@ -11712,6 +11734,88 @@ static int call_arity_may_raise(Compiler *c, Scope *m, int argc, const int *argv
   if (!nt_argv_has_splat(nt, argv, pos_argc) && P.count != KWC_NONEMPTY &&
       arity_count_error(c, m, pos_argc + P.count, msg, sizeof msg)) return 1;
   return !arity_unjudged(c, m) && kw_plan_error(&P, msg, sizeof msg);
+}
+
+static int fwd_slot_base(Compiler *c, Scope *encl);
+
+/* True when every non-forwarding call site naming `encl`'s user name passes
+   the exact same positional count `fwd_base + nfwd` with no splat, so an
+   excess forwarded count cannot come from a wider sibling call site. */
+static int fwd_all_calls_exact(Compiler *c, const Scope *encl, int fwd_base, int nfwd) {
+  const char *enm = encl ? comp_scope_user_name(encl) : NULL;
+  if (!enm || !enm[0]) return 0;
+  const NodeTable *nt = c->nt;
+  int seen = 0;
+  for (int id = 0; id < nt->count; id++) {
+    if (nt_kind(nt, id) != NK_CallNode) continue;
+    const char *cn = nt_str(nt, id, "name");
+    if (!cn || !sp_streq(cn, enm)) continue;
+    int ac = 0;
+    const int *av = call_args(nt, id, &ac);
+    if (nt_argv_only_forwarding(nt, av, ac)) continue;
+    int pos = nt_argv_kwh(nt, av, ac) >= 0 ? ac - 1 : ac;
+    if (nt_argv_has_splat(nt, av, pos)) return 0;
+    if (pos - fwd_base != nfwd) return 0;
+    seen = 1;
+  }
+  return seen;
+}
+
+/* Arity error for a forwarding-only call `callee(...)` from `encl` into `m`,
+   measured against `encl`'s forwarded positional slots. A shortfall
+   (`nfwd < required`) can never be satisfied at run time; an excess raises
+   only when every call site passes that exact count so a wider sibling call
+   cannot reject a valid shorter one. */
+static int fwd_arity_count_error(Compiler *c, Scope *m, int fwd_arg, char *msg, size_t n) {
+  Scope *encl = comp_scope_of(c, fwd_arg);
+  if (!m || !encl) return 0;
+  int fwd_base = fwd_slot_base(c, encl);
+  int pn = encl->def_node >= 0 ? nt_ref(c->nt, encl->def_node, "parameters") : -1;
+  int kwr = pn >= 0 ? nt_ref(c->nt, pn, "keyword_rest") : -1;
+  int nfwd = 0;
+  if (kwr >= 0 && nt_kind(c->nt, kwr) == NK_ForwardingParameterNode) {
+    for (int i = fwd_base; i < encl->nparams; i++)
+      if (encl->pnames[i] && strncmp(encl->pnames[i], "__fwd_", 6) == 0) nfwd++;
+  }
+  else {
+    nfwd = encl->nparams - fwd_base;
+  }
+  int nreq = 0, ntot = 0;
+  positional_arity(c, m, &nreq, &ntot);
+  int rs = arity_recv_slot(c, m);
+  if (nfwd < nreq - rs) return arity_count_error(c, m, nfwd + rs, msg, n);
+  if (m->rest_idx < 0 && nfwd > ntot - rs && fwd_all_calls_exact(c, encl, fwd_base, nfwd))
+    return arity_count_error(c, m, nfwd + rs, msg, n);
+  return 0;
+}
+
+/* See codegen_internal.h. Matches emit_call_arity_check's rules and order for
+   errors known before run time; splats and `**` spreads that may fail
+   conversion, refuse keywords at run time (KWH_REFUSED without a literal key),
+   or count conditionally (KWC_NONEMPTY) leave the check to the selected arm's
+   runtime path. A forwarding-only `...` call is judged against the enclosing
+   scope's forwarded positional slots (fwd_arity_count_error). */
+int call_static_arity_error(Compiler *c, Scope *m, int argc, const int *argv, char *msg, size_t n) {
+  const NodeTable *nt = c->nt;
+  if (!m) return 0;
+  if (nt_argv_only_forwarding(nt, argv, argc))
+    return fwd_arity_count_error(c, m, argv[0], msg, n);
+  int kwh = nt_argv_kwh(nt, argv, argc) >= 0 ? argv[argc - 1] : -1;
+  int pos_argc = kwh >= 0 ? argc - 1 : argc;
+  int has_splat = nt_argv_has_splat(nt, argv, pos_argc);
+  KwPlan P;
+  kw_plan(c, m, kwh, &P);
+  if (P.role == KWH_REFUSED) {
+    if (!P.literal || P.args_first) return 0;
+    snprintf(msg, n, "no keywords accepted");
+    return 1;
+  }
+  if (!has_splat && !P.args_first && P.count != KWC_NONEMPTY &&
+      arity_count_error(c, m, pos_argc + P.count, msg, n))
+    return 1;
+  if (!has_splat && !P.args_first && !arity_unjudged(c, m) && kw_plan_error(&P, msg, n))
+    return 1;
+  return 0;
 }
 
 /* The positional layout of one call into one callee: which argument, splat
@@ -12704,6 +12808,19 @@ void emit_args_filled_argv(Compiler *c, int callee_idx, const int *argv, int arg
      directly to the callee, positionally (#1288). The compiler already knows
      foo's args; no rest array / splat is materialized. */
   if (nt_argv_only_forwarding(nt, argv, argc)) {
+    char amsg[512];
+    if (fwd_arity_count_error(c, m, argv[0], amsg, sizeof amsg)) {
+      emit_arity_presence(c, m);
+      emit_argument_error(amsg);
+      for (int i = 0; i < m->nparams; i++) {
+        buf_puts(out, i == 0 ? lead : ", ");
+        int dflt = m->pdefault ? m->pdefault[i] : -1;
+        if (m->pdefault) m->pdefault[i] = -1;
+        emit_arg_or_default(c, m, i, -1, out);
+        if (m->pdefault) m->pdefault[i] = dflt;
+      }
+      return;
+    }
     Scope *encl = comp_scope_of(c, argv[0]);
     /* the enclosing method's leading concrete params are not forwarded
        (fwd_slot_base) */
@@ -12765,6 +12882,8 @@ void emit_args_filled_argv(Compiler *c, int callee_idx, const int *argv, int arg
         emit_arg_or_default(c, m, i, -1, out);
         if (m->pdefault) m->pdefault[i] = dflt;
       }
+      view_unbind(argov_saved);
+      arg_layout_free(&L);
       return;
     }
   }
@@ -14522,7 +14641,18 @@ else {
        through the conversion a switch arm's takes (emit_disp_arm_assign) */
     Buf pf_call; memset(&pf_call, 0, sizeof pf_call);
     Buf *direct_b = b;
-    if (pf_d >= 0 && !ret_is_void) b = &pf_call;
+    /* a plain Integer or Float answer into a slot that holds the oint (the
+       dispatch's result joined a raising override's nil: `prime = succ`
+       with Base#succ raising and Gen#succ an Integer) takes the switch
+       arm's conversion too; assigned as it was, the C did not build */
+    int wrap_o = pf_d < 0 && g_disp_ro && m && oint_kind(disp_ret) && !method_ret_is_oint(m);
+    if ((pf_d >= 0 || wrap_o) && !ret_is_void) b = &pf_call;
+    /* (the same where the call node, not the dispatch, holds the oint: the
+       receiver's class is known and the callee answers plain) */
+    int lift_o = pf_d < 0 && !wrap_o && !ret_is_void && oint_kind(ret) && m && !method_ret_is_oint(m) &&
+                 (TyKind)m->ret == ret &&   /* (a plain answer of the slot's own kind: a boxed one, under promote, has its own conversion) */
+                 g_nd_call_id >= 0 && node_is_oint(c, g_nd_call_id);
+    if (lift_o) buf_printf(b, "%s(", oint_of(ret));
     /* a value-type receiver is passed by value (no pointer cast); so is
        the self of an Object / Array / Hash / Numeric reopening, which its
        methods take boxed (emit_method_signature) and which has no struct */
@@ -14560,6 +14690,7 @@ else {
       else buf_puts(b, ", NULL");
     }
     buf_puts(b, ")");
+    if (lift_o) buf_puts(b, ")");
     if (b == &pf_call) {
       b = direct_b;
       int rt = ++g_tmp;

@@ -848,8 +848,22 @@ int object_fallback_class_of_type(TyKind t) {
 }
 
 /* The class constant local read `v` holds when every write of that local
-   in the program assigns that one constant (`q = Module.new do ... end`, by
-   now a read of the module the call defines); NULL otherwise. */
+   in the program that can hold a class assigns that one constant
+   (`q = Module.new do ... end`, by now a read of the module the call
+   defines); NULL otherwise. A write of a literal that is no class (`q = 7
+   if flag`, a program's dead branch) names no other class: where it ran,
+   the constant written from q would hold no module, and its include would
+   be CRuby's TypeError, not another module's methods. */
+static int local_write_no_class(const NodeTable *nt, int wv) {
+  if (wv < 0) return 0;
+  switch (nt_kind(nt, wv)) {
+  case NK_IntegerNode: case NK_FloatNode: case NK_StringNode: case NK_SymbolNode: case NK_NilNode:
+  case NK_TrueNode: case NK_FalseNode: case NK_ArrayNode: case NK_HashNode: case NK_RangeNode:
+  case NK_InterpolatedStringNode: case NK_RegularExpressionNode:
+    return 1;
+  default: return 0;
+  }
+}
 static const char *local_holds_class(Compiler *c, int v) {
   const NodeTable *nt = c->nt;
   const char *ln = nt_str(nt, v, "name"), *held = NULL;
@@ -861,6 +875,7 @@ static const char *local_holds_class(Compiler *c, int v) {
       const char *wn = nt_str(nt, w, "name");
       if (!wn || !sp_streq(wn, ln)) continue;
       int wv = WK[k] == NK_LocalVariableWriteNode ? nt_ref(nt, w, "value") : -1;
+      if (WK[k] == NK_LocalVariableWriteNode && local_write_no_class(nt, wv)) continue;
       const char *vn = wv >= 0 && nt_kind(nt, wv) == NK_ConstantReadNode ? nt_str(nt, wv, "name") : NULL;
       if (!vn || const_node_class_index(c, wv) < 0 || (held && !sp_streq(held, vn))) return NULL;
       held = vn;
@@ -1080,9 +1095,10 @@ static const char *dm_registerable_name(const NodeTable *nt, int id) {
    the target's class index, else -1.
 
    The receiver may be a constant (`Klass` / `M::Klass`), resolved by short name;
-   or `self`/absent, which reopens `enclosing_class` -- the class whose body we are
-   directly in (analyze passes its walk's direct class, codegen g_class_body_id,
-   both -1 inside method bodies). Restricting to definition-only blocks keeps a
+   or `self`/absent, or another receiver that names the body's own class
+   (class_eval_on_body_self: a local of the body holding it), which reopens
+   `enclosing_class` -- the class whose body we are directly in (analyze
+   passes its walk's direct class, codegen g_class_body_id, both -1 inside method bodies). Restricting to definition-only blocks keeps a
    class_eval that runs other code falling through to the normal (unsupported) path
    instead of being silently dropped. Used by both analyze (to register the methods
    on the target) and codegen (to emit the call as a no-op). */
@@ -1102,7 +1118,8 @@ int class_eval_reopen_class(Compiler *c, int id, int enclosing_class) {
   int recv = nt_ref(nt, id, "receiver");
   NodeKind recv_k = nt_kind(nt, recv);
   int ci;
-  if (recv < 0 || (recv_k == NK_SelfNode)) {
+  if (recv < 0 || recv_k == NK_SelfNode ||
+      (recv_k != NK_ConstantReadNode && recv_k != NK_ConstantPathNode && class_eval_on_body_self(c, id))) {
     /* bare / `self.` receiver reopens the enclosing class -- but only at
        class-body level, where `self` is the class object. */
     if (enclosing_class < 0) return -1;
@@ -4697,7 +4714,7 @@ void register_structs(Compiler *c) {
 }
 
 /* A body statement that is, or holds under an if / unless, a write of `ivname` */
-static int body_stmt_assigns_civ(const NodeTable *nt, int n, const char *ivname) {
+static int body_stmt_assigns_civ(Compiler *c, const NodeTable *nt, int n, const char *ivname) {
   if (n < 0) return 0;
   NodeKind k = nt_kind(nt, n);
   if (k == NK_InstanceVariableWriteNode || k == NK_InstanceVariableTargetNode ||
@@ -4709,31 +4726,30 @@ static int body_stmt_assigns_civ(const NodeTable *nt, int n, const char *ivname)
     static const char *const parts[] = { "lefts", "rights", NULL };
     for (int p = 0; parts[p]; p++) {
       int m = 0; const int *t = nt_arr(nt, n, parts[p], &m);
-      for (int i = 0; i < m; i++) if (body_stmt_assigns_civ(nt, t[i], ivname)) return 1;
+      for (int i = 0; i < m; i++) if (body_stmt_assigns_civ(c, nt, t[i], ivname)) return 1;
     }
     int rest = nt_ref(nt, n, "rest");
     if (rest >= 0 && nt_kind(nt, rest) == NK_SplatNode) rest = nt_ref(nt, rest, "expression");
-    return body_stmt_assigns_civ(nt, rest, ivname);
+    return body_stmt_assigns_civ(c, nt, rest, ivname);
   }
   if (k == NK_StatementsNode) {
     int m = 0; const int *st = nt_arr(nt, n, "body", &m);
-    for (int i = 0; i < m; i++) if (body_stmt_assigns_civ(nt, st[i], ivname)) return 1;
+    for (int i = 0; i < m; i++) if (body_stmt_assigns_civ(c, nt, st[i], ivname)) return 1;
     return 0;
   }
   if (k == NK_IfNode)
-    return body_stmt_assigns_civ(nt, nt_ref(nt, n, "statements"), ivname) ||
-           body_stmt_assigns_civ(nt, nt_ref(nt, n, "subsequent"), ivname);
+    return body_stmt_assigns_civ(c, nt, nt_ref(nt, n, "statements"), ivname) ||
+           body_stmt_assigns_civ(c, nt, nt_ref(nt, n, "subsequent"), ivname);
   if (k == NK_UnlessNode)
-    return body_stmt_assigns_civ(nt, nt_ref(nt, n, "statements"), ivname) ||
-           body_stmt_assigns_civ(nt, nt_ref(nt, n, "else_clause"), ivname);
-  if (k == NK_ElseNode) return body_stmt_assigns_civ(nt, nt_ref(nt, n, "statements"), ivname);
+    return body_stmt_assigns_civ(c, nt, nt_ref(nt, n, "statements"), ivname) ||
+           body_stmt_assigns_civ(c, nt, nt_ref(nt, n, "else_clause"), ivname);
+  if (k == NK_ElseNode) return body_stmt_assigns_civ(c, nt, nt_ref(nt, n, "statements"), ivname);
   /* a class_eval block on the body's own class: its statements are the
      body's (#10785) */
   int blk = k == NK_CallNode ? class_eval_block(nt, n) : -1;
   if (blk >= 0) {
-    int recv = nt_ref(nt, n, "receiver");
-    if ((recv < 0 || nt_kind(nt, recv) == NK_SelfNode) && nt_ref(nt, blk, "parameters") < 0)
-      return body_stmt_assigns_civ(nt, nt_ref(nt, blk, "body"), ivname);
+    if (class_eval_on_body_self(c, n) && nt_ref(nt, blk, "parameters") < 0)
+      return body_stmt_assigns_civ(c, nt, nt_ref(nt, blk, "body"), ivname);
   }
   return 0;
 }
@@ -4748,7 +4764,7 @@ static int body_assigns_civ(Compiler *c, int ci, const char *ivname) {
     if (o[b].body < 0) continue;
     int n = 0; const int *st = nt_arr(c->nt, o[b].body, "body", &n);
     for (int k = 0; k < n; k++)
-      if (body_stmt_assigns_civ(c->nt, st[k], ivname)) return 1;
+      if (body_stmt_assigns_civ(c, c->nt, st[k], ivname)) return 1;
   }
   return 0;
 }
@@ -5224,8 +5240,13 @@ static void alias_register(Compiler *c, ClassInfo *cls, const char *nw, const ch
      its own `def []=`, as activesupport's HashWithIndifferentAccess has, or
      `alias original_concat concat` ahead of SafeBuffer's own concat) */
   const char *ep = singleton ? NULL : alias_embedding_parent(c, cls, od);
+  /* ...and in a program class's singleton, of `new`, the allocation every
+     class answers: `alias_method :create, :new` ahead of its own `def new`
+     (activesupport's TimeZone, whose new looks a zone up and whose create
+     builds one) keeps naming the allocation */
+  int class_new = singleton && sp_streq(od, "new") && !is_builtin_reopen(cls->name) && !comp_class_is_module(c, cls);
   if (s >= 0 && cid >= 0 &&
-      (singleton ? builtin_cmethod_known(cls->name, od) :
+      (singleton ? builtin_cmethod_known(cls->name, od) || class_new :
        alias_prim_class(cls->name) || (ep && builtin_instance_method_known(ep, od))) &&
       !alias_target_defined_before(c, cls, cid, od, s, singleton)) {
     for (int i = cls->naliases - 1; i >= 0; i--)
@@ -5961,7 +5982,9 @@ void register_globals_consts(Compiler *c) {
         k == NK_GlobalVariableOrWriteNode || k == NK_GlobalVariableAndWriteNode) {
       const char *nm = nt_str(nt, id, "name");
       /* skip alias names - they resolve to the original and need no separate slot */
-      if (nm && nm[0] == '$' && is_c_ident(nm + 1) &&
+      /* (not $0 / $PROGRAM_NAME: the program name is sp_program_name, no slot) */
+      if (nm && is_program_name_global(nm)) { }
+      else if (nm && nm[0] == '$' && is_c_ident(nm + 1) &&
           sp_streq(nm + 1, comp_resolve_gvar(c, nm + 1)))
         comp_gvar_intern(c, nm + 1);
       else if (nm && nm[0] == '$' && nm[1] == '-' && !sp_streq(nm + 1, comp_resolve_gvar(c, nm + 1)))
@@ -6398,14 +6421,14 @@ void register_ffi_decls(Compiler *c) {
         const int *els = nt_arr(nt, arr, "elements", &en);
         char **specs = malloc(sizeof(char *) * (size_t)(en + 1));
         if (!specs) { perror("malloc"); exit(1); }
-        for (int ei = 0; ei < en; ei++) specs[ei] = strdup(nt_str(nt, els[ei], "value"));
+        for (int ei = 0; ei < en; ei++) specs[ei] = strdup(ffi_spec_canon(nt_str(nt, els[ei], "value")));
         c->ffi_funcs = ffi_grow(c->ffi_funcs, c->n_ffi_funcs, &c->c_ffi_funcs, 16, sizeof(FfiFunc));
         FfiFunc *f = &c->ffi_funcs[c->n_ffi_funcs++];
         memset(f, 0, sizeof *f);
         f->mod = strdup(mname);
         f->name = strdup(fname);
         f->csym = csym ? strdup(csym) : NULL;
-        f->ret = strdup(ret);
+        f->ret = strdup(ffi_spec_canon(ret));
         f->args = specs;
         f->nargs = en;
         f->via_fp = 1;
@@ -6855,7 +6878,11 @@ void register_ffi_decls(Compiler *c) {
         c->ffi_funcs[fi].mod  = strdup(mname);
         c->ffi_funcs[fi].name = strdup(fname);
         c->ffi_funcs[fi].csym = csym ? strdup(csym) : NULL;
-        c->ffi_funcs[fi].ret   = strdup(ret_spec);
+        c->ffi_funcs[fi].ret   = strdup(ffi_spec_canon(ret_spec));
+        for (int ei = 0; ei < en; ei++) {
+          const char *cs = ffi_spec_canon(arg_specs[ei]);
+          if (cs != arg_specs[ei]) { free(arg_specs[ei]); arg_specs[ei] = strdup(cs); }
+        }
         c->ffi_funcs[fi].args  = arg_specs;
         c->ffi_funcs[fi].nargs = en;
         c->ffi_funcs[fi].blocking = blocking || offload;
@@ -7936,7 +7963,13 @@ static const char *builtin_value_superclass_at(Compiler *c, int sc, int depth) {
     "Integer", "Float", "Symbol", "Rational", "Complex",
     "NilClass", "TrueClass", "FalseClass", "Regexp", "MatchData", "Time",
     "Random", "Enumerator", "IO", "File", "Dir", "Thread", "Fiber", "Mutex",
-    "Queue", "SizedQueue", "ConditionVariable", "OpenStruct", "Monitor", NULL };
+    "Queue", "SizedQueue", "ConditionVariable", "OpenStruct", "Monitor",
+    "BasicSocket", "IPSocket", "TCPSocket", "TCPServer", "UDPSocket",
+    "UNIXSocket", "UNIXServer", "Socket", NULL };
+  /* a socket class is the builtin only in a program that requires socket */
+  static const char *const sockets[] = {
+    "BasicSocket", "IPSocket", "TCPSocket", "TCPServer", "UDPSocket",
+    "UNIXSocket", "UNIXServer", "Socket", NULL };
   const NodeTable *nt = c->nt;
   if (sc < 0) return NULL;
   NodeKind k = nt_kind(nt, sc);
@@ -7950,6 +7983,7 @@ static const char *builtin_value_superclass_at(Compiler *c, int sc, int depth) {
     int w = top && depth < 8 && comp_class_index(c, nm) < 0 ? const_single_write(c, nm) : -1;
     return w >= 0 ? builtin_value_superclass_at(c, nt_ref(nt, w, "value"), depth + 1) : NULL;
   }
+  if (str_in(nm, sockets) && !io_family_name(nm)) return NULL;
   if (k == NK_ConstantPathNode) {
     int par = nt_ref(nt, sc, "parent");
     if (par >= 0) {
@@ -8006,6 +8040,12 @@ static void check_builtin_subclasses(Compiler *c) {
     int hc = cp >= 0 && nt_str(nt, cp, "qc_name") ? elab_header_class(c, id, NULL, NULL) : -1;
     const char *cn = hc >= 0 ? class_ruby_name(c, hc) : class_def_key(c, id);
     const char *par = refused_builtin_superclass(c, sc);
+    /* a reopen of an IO-family builtin with its own superclass
+       (`class Socket < BasicSocket`); `Socket = Class.new(BasicSocket) {}`
+       makes a new class */
+    if (par && cn && io_family_name(cn) && io_super_name(cn) && sp_streq(io_super_name(cn), par) &&
+        class_def_builder(nt, id) < 0)
+      continue;
     /* an Array or Hash subclass is supported (mark_array_subclasses), beside
        a reopen of its builtin too: the reopen's methods are the builtin's
        (comp_arysub_reopen) */
@@ -9538,6 +9578,34 @@ static void class_note_mod_name(ClassInfo *ci, const char *name) {
   }
   ci->included_mod_names[ci->nincluded_mod_names++] = strdup(name);
 }
+/* class_note_mod_name for the module path `arg` (leaf mname), by its
+   qualified name. */
+static void class_note_path_mod_name(Compiler *c, int ci, int arg, const char *mname) {
+  const NodeTable *nt = c->nt;
+  char segs[8][64]; int nseg = 0;
+  int qpar = nt_ref(nt, arg, "parent");
+  while (qpar >= 0 && nseg < 8) {
+    NodeKind pk = nt_kind(nt, qpar);
+    const char *pn = nt_str(nt, qpar, "name");
+    if (pk == NK_ConstantReadNode && pn) {
+      snprintf(segs[nseg++], sizeof segs[0], "%s", pn);
+      break;
+    }
+    if (pk == NK_ConstantPathNode) {
+      if (pn) snprintf(segs[nseg++], sizeof segs[0], "%s", pn);
+      qpar = nt_ref(nt, qpar, "parent");
+      continue;
+    }
+    break;
+  }
+  char qual[256]; qual[0] = 0;
+  for (int q = nseg - 1; q >= 0; q--) {
+    strncat(qual, segs[q], sizeof qual - strlen(qual) - 1);
+    strncat(qual, "::", sizeof qual - strlen(qual) - 1);
+  }
+  strncat(qual, mname, sizeof qual - strlen(qual) - 1);
+  class_note_mod_name(&c->classes[ci], qual);
+}
 /* Does the builtin root of class ci's chain have builtin module `mod` among its ancestors already (Kernel, under
    Object)? CRuby's include of it is then a no-op, and the class's own ancestry does not gain it. */
 static int mod_in_root_ancestors(Compiler *c, int ci, const char *mod) {
@@ -9573,6 +9641,7 @@ void process_include_body(Compiler *c, int ci, int body_node) {
         c->classes[ci].cmp_prepended = 2;
       if (is_enumerable_module_name(mname)) c->classes[ci].enum_prepended = 1;
       if (mod_id >= 0) class_note_prepended_mod(c, ci, mod_id);
+      else if (ak == NK_ConstantPathNode && mname) class_note_path_mod_name(c, ci, arg, mname);
       continue;
     }
     if (is_comparable_module_name(mname) && !c->classes[ci].cmp_inc_at)
@@ -9588,31 +9657,7 @@ void process_include_body(Compiler *c, int ci, int body_node) {
          what `rescue IO::WaitReadable` compares against, since the module
          match is by name. Silently dropping these left the include with no
          effect at all (#1054, read_nonblock). */
-      if (ak == NK_ConstantPathNode && mname) {
-        char segs[8][64]; int nseg = 0;
-        int qpar = nt_ref(nt, arg, "parent");
-        while (qpar >= 0 && nseg < 8) {
-          NodeKind pk = nt_kind(nt, qpar);
-          const char *pn = nt_str(nt, qpar, "name");
-          if (pk == NK_ConstantReadNode && pn) {
-            snprintf(segs[nseg++], sizeof segs[0], "%s", pn);
-            break;
-          }
-          if (pk == NK_ConstantPathNode) {
-            if (pn) snprintf(segs[nseg++], sizeof segs[0], "%s", pn);
-            qpar = nt_ref(nt, qpar, "parent");
-            continue;
-          }
-          break;
-        }
-        char qual[256]; qual[0] = 0;
-        for (int q = nseg - 1; q >= 0; q--) {
-          strncat(qual, segs[q], sizeof qual - strlen(qual) - 1);
-          strncat(qual, "::", sizeof qual - strlen(qual) - 1);
-        }
-        strncat(qual, mname, sizeof qual - strlen(qual) - 1);
-        class_note_mod_name(&c->classes[ci], qual);
-      }
+      if (ak == NK_ConstantPathNode && mname) class_note_path_mod_name(c, ci, arg, mname);
       /* (a builtin module named bare, `include Math`: the class's fact as the path form is, unless its builtin root has it
          among its ancestors already, where CRuby's include is a no-op (`include Kernel`); Comparable and Enumerable
          have their own flags above) */
@@ -12400,7 +12445,8 @@ int poly_ivar_set_class(Compiler *c, int k) {
    serves. */
 enum { PX_BLOCK_PARAM, PX_SYMBOL, PX_BLOCK_WRITE, PX_SUPER, PX_N };
 typedef struct PivsFacts {
-  struct { int ok; char *set; int *cls, ncls; int *hash, nhash, typed, sweep, builtin;
+  struct PivsMemo { int ok; char *set; int *cls, ncls; int *hash, nhash, typed, sweep, builtin; unsigned drops;
+           int *key_node, *key_kind, nkey, ckey;
            int walked, has_class; char *cvals; } *memo;
   int *memo_at;             /* per node: its call's memo entry + 1, or 0 */
                            /* three slots: classes, Hash origins, callables */
@@ -12408,10 +12454,14 @@ typedef struct PivsFacts {
   int nmemo, cmemo, memo_n, memo_count;
   unsigned memo_ver, memo_rb;  /* memo_rb: the rebound marks' version (ie_rebound_marks) */
   int query, sweep, active;  /* active: the memo entry the query fills, -1 for none */
-  int hash_mode;            /* the query's: 0 classes, 1 Hash origins, 2 callables */
+  int hash_mode;            /* the query's: 0 classes, 1 Hash origins, 2 callables, 3 the classes through
+                               the calls and attr readers the value reaches (poly_recv_classes_followed):
+                               1's arms, 0's strictness (no initialize argument, no walk past a failure) */
   int init_args;            /* the query follows an initialize parameter through the arguments
                                of the `K.new` calls that reach it (presence and Hash origin queries) */
   int init_walk;            /* a Hash origins query is inside such a walk (pivs_unfollowed) */
+  struct { int owner; const char *name; int m; } *shared;  /* pivs_call_set's ivar receivers */
+  int nshared, cshared;
   int *init_done_q, ninit_done;   /* per scope: the query that walked it through a bare super, */
   const char **init_done_pn;      /* and the parameter (pivs_param) */
   int stores_settled, stores_held, stores_widened;
@@ -12597,6 +12647,35 @@ static int pivs_elems(Compiler *c, int arr, char *set, int depth);
 static void pivs_note_builtin(Compiler *c) {
   if (c->pivs->active >= 0) c->pivs->memo[c->pivs->active].builtin = 1;
 }
+/* A literal origin into the query's list, once: not by the node's visit
+   state, which the initialize walk keeps apart, so a literal reached both
+   ways took two of the 64 slots and could crowd out one reached later. */
+static int pivs_keep_literal(Compiler *c, int v) {
+  int m = c->pivs->active, n = c->pivs->memo[m].nhash;
+  for (int i = 0; i < n; i++) if (c->pivs->memo[m].hash[i] == v) return 1;
+  if (n == 64) return 0;
+  c->pivs->memo[m].hash[n] = v; c->pivs->memo[m].nhash++;
+  return 1;
+}
+/* A local key's type an answer read (pivs_value's `[]=`): a later sweep
+   asks those types again rather than walking again (pivs_keys_hold). */
+static void pivs_note_key(Compiler *c, int node, int kind) {
+  if (c->pivs->active < 0) return;
+  struct PivsMemo *m = &c->pivs->memo[c->pivs->active];
+  if (m->nkey == m->ckey) {
+    m->ckey = m->ckey ? m->ckey * 2 : 4;
+    m->key_node = realloc(m->key_node, sizeof(int) * (size_t)m->ckey);
+    m->key_kind = realloc(m->key_kind, sizeof(int) * (size_t)m->ckey);
+    if (!m->key_node || !m->key_kind) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  }
+  m->key_node[m->nkey] = node; m->key_kind[m->nkey] = kind; m->nkey++;
+}
+static int pivs_keys_hold(Compiler *c, int mi) {
+  struct PivsMemo *m = &c->pivs->memo[mi];
+  for (int i = 0; i < m->nkey; i++)
+    if ((int)infer_type(c, m->key_node[i]) != m->key_kind[i]) return 0;
+  return 1;
+}
 /* Inside the walk of an initialize parameter, a Hash origins query walks
    on past a branch it cannot follow: the store widens the Hashes found on
    the other branches (infer_hash_aset_call). */
@@ -12712,6 +12791,36 @@ static void pivs_each_arg(Compiler *c, const int *av, int ac, char *set, int dep
     else if (ak != NK_BlockArgumentNode) pivs_value(c, av[k], set, depth + 1);
   }
 }
+/* The value a call's arguments pass under keyword `pn`: its node, -1 when
+   the call passes none, -2 when a splat, a `**h`, a `...` or a key that is
+   no Symbol leaves the keywords unknown. */
+static int pivs_keyword_arg(const NodeTable *nt, const int *av, int ac, const char *pn) {
+  int x = -1;
+  for (int k = 0; k < ac; k++) {
+    NodeKind ak = nt_kind(nt, av[k]);
+    if (ak == NK_SplatNode || ak == NK_ForwardingArgumentsNode) return -2;
+    if (ak != NK_KeywordHashNode) continue;
+    int en = 0;
+    const int *ev = nt_arr(nt, av[k], "elements", &en);
+    for (int e = 0; e < en; e++) {
+      int key = nt_kind(nt, ev[e]) == NK_AssocNode ? nt_ref(nt, ev[e], "key") : -1;
+      if (key < 0 || nt_kind(nt, key) != NK_SymbolNode) return -2;
+      if (sp_streq(nt_str(nt, key, "value"), pn)) x = nt_ref(nt, ev[e], "value");
+    }
+  }
+  return x;
+}
+/* A Hash origins query's walk of a call whose keywords are unknown: the
+   value of each pair the call writes out. */
+static void pivs_each_pair(Compiler *c, const int *av, int ac, char *set, int depth) {
+  for (int k = 0; k < ac; k++) {
+    if (nt_kind(c->nt, av[k]) != NK_KeywordHashNode) continue;
+    int en = 0;
+    const int *ev = nt_arr(c->nt, av[k], "elements", &en);
+    for (int e = 0; e < en; e++)
+      if (nt_kind(c->nt, ev[e]) == NK_AssocNode) pivs_value(c, nt_ref(c->nt, ev[e], "value"), set, depth + 1);
+  }
+}
 /* Positional parameter `pn` of method scope `s` (a required one or an
    optional one ahead of any rest), rebound nowhere: the argument each call
    of the method's name passes there, or its default. A Symbol of the name
@@ -12758,11 +12867,11 @@ static int pivs_param(Compiler *c, Scope *s, const char *pn, char *set, int dept
     for (int x = us == s ? -1 : us->class_id; x >= 0; x = c->classes[x].parent)
       if (x == s->class_id) return 0;
   }
-  int i = -1, dflt = -1, kwpos = 0;
+  int i = -1, dflt = -1, kwpos = 0, kw = 0;
   if (pn) {
     int ps = nt_ref(nt, s->def_node, "parameters");
     int rn = 0, on = 0, kn = 0;
-    if (ps >= 0) nt_arr(nt, ps, "keywords", &kn);
+    const int *kws = ps >= 0 ? nt_arr(nt, ps, "keywords", &kn) : NULL;
     /* brace-free pairs are the last positional argument of a method
        with no keyword parameter (Hash origins queries) */
     kwpos = c->pivs->hash_mode == 1 && kn == 0 && (ps < 0 || nt_ref(nt, ps, "keyword_rest") < 0);
@@ -12772,11 +12881,18 @@ static int pivs_param(Compiler *c, Scope *s, const char *pn, char *set, int dept
       if (nt_kind(nt, rq[k]) == NK_RequiredParameterNode && sp_streq(nt_str(nt, rq[k], "name"), pn)) i = k;
     for (int k = 0; k < on && i < 0; k++)
       if (sp_streq(nt_str(nt, op[k], "name"), pn)) { i = rn + k; dflt = nt_ref(nt, op[k], "value"); }
-    if (i < 0) return 0;
+    /* a keyword parameter: the value each call passes under its name, or
+       its default */
+    for (int k = 0; k < kn && i < 0 && !kw; k++) {
+      if (!sp_streq(nt_str(nt, kws[k], "name"), pn)) continue;
+      kw = 1;
+      if (nt_kind(nt, kws[k]) == NK_OptionalKeywordParameterNode) dflt = nt_ref(nt, kws[k], "value");
+    }
+    if (i < 0 && !kw) return 0;
     /* Optional arguments precede the post-required arguments only when supplied. */
     int posts = 0;
     if (ps >= 0) nt_arr(nt, ps, "posts", &posts);
-    if (i >= rn && posts > 0) return 0;
+    if (!kw && i >= rn && posts > 0) return 0;
     int si = (int)(s - c->scopes);
     for (int w = comp_lvw_first_sc(c, si, pn); w >= 0; w = comp_lvw_next_sc(c, w))
       if (c->nscope[w] == si && sp_streq(nt_str(nt, w, "name"), pn)) return 0;
@@ -12807,17 +12923,35 @@ static int pivs_param(Compiler *c, Scope *s, const char *pn, char *set, int dept
       if (nt_kind(nt, u) == NK_SuperNode) {
         int a = nt_ref(nt, u, "arguments"), ac = 0;
         const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &ac) : NULL;
+        if (kw) {
+          int x = pivs_keyword_arg(nt, av, ac, pn);
+          if (x == -2) pivs_each_pair(c, av, ac, set, depth);
+          else if (x >= 0 || dflt >= 0) {
+            int v = x >= 0 ? x : dflt;
+            if (elems) pivs_elems(c, v, set, depth + 1); else pivs_value(c, v, set, depth + 1);
+          }
+          continue;
+        }
         int splat = 0;
         for (int k = 0; k < ac && k <= i; k++) splat |= nt_kind(nt, av[k]) == NK_SplatNode;
         if (splat) pivs_each_arg(c, av, ac, set, depth);
         else if (i < ac || dflt >= 0) pivs_value(c, i < ac ? av[i] : dflt, set, depth + 1);
         continue;
       }
-      int ps = nt_ref(nt, us->def_node, "parameters"), rn = 0, on = 0;
+      int ps = nt_ref(nt, us->def_node, "parameters"), rn = 0, on = 0, kn = 0;
       const int *rq = ps >= 0 ? nt_arr(nt, ps, "requireds", &rn) : NULL;
       const int *op = ps >= 0 ? nt_arr(nt, ps, "optionals", &on) : NULL;
-      int at = i < rn ? rq[i] : i - rn < on ? op[i - rn] : -1;
+      const int *kws = ps >= 0 ? nt_arr(nt, ps, "keywords", &kn) : NULL;
+      int at = -1;
+      /* (a bare `super` passes a keyword on under the keyword's own name) */
+      if (kw) { for (int k = 0; k < kn && at < 0; k++) if (sp_streq(nt_str(nt, kws[k], "name"), pn)) at = kws[k]; }
+      else at = i < rn ? rq[i] : i - rn < on ? op[i - rn] : -1;
       const char *an = at >= 0 ? nt_str(nt, at, "name") : NULL;
+      /* (a bare `super` that leaves the keyword out passes the parent its default) */
+      if (kw && at < 0) {
+        if (dflt >= 0) { if (elems) pivs_elems(c, dflt, set, depth + 1); else pivs_value(c, dflt, set, depth + 1); }
+        continue;
+      }
       /* (each initialize once per query: modules passing on to each other) */
       int ui = (int)(us - c->scopes);
       if (!an || (f->init_done_q[ui] == f->query && f->init_done_pn[ui] == an)) continue;
@@ -12867,6 +13001,24 @@ static int pivs_param(Compiler *c, Scope *s, const char *pn, char *set, int dept
     }
     int a = nt_ref(nt, u, "arguments"), ac = 0;
     const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &ac) : NULL;
+    if (kw) {
+      int x = pivs_keyword_arg(nt, av, ac, pn);
+      if (x == -2) {
+        if (!pivs_unfollowed(c)) return 0;
+        pivs_each_pair(c, av, ac, set, depth);
+        continue;
+      }
+      if (x < 0 && loose) {
+        pivs_each_arg(c, av, ac, set, depth);
+        ncalls++;
+        continue;
+      }
+      if (x < 0) x = dflt;
+      if (x < 0) continue;   /* a missing keyword: ArgumentError, no value */
+      if (!(elems ? pivs_elems(c, x, set, depth + 1) : pivs_value(c, x, set, depth + 1))) return 0;
+      ncalls++;
+      continue;
+    }
     int shape = !loose;
     for (int k = 0; k < ac && k <= i && shape; k++) {
       NodeKind ak = nt_kind(nt, av[k]);
@@ -13019,6 +13171,7 @@ static int pivs_local_push_ok(Compiler *c, int u, char *set, int depth) {
     if (kk != NK_IntegerNode && kk != NK_StringNode && kk != NK_SymbolNode && kk != NK_LocalVariableReadNode) return 0;
     if (kk == NK_LocalVariableReadNode) {
       TyKind kt = infer_type(c, av[0]);
+      pivs_note_key(c, av[0], kt);
       if (kt != TY_INT && kt != TY_STRING && kt != TY_SYMBOL) return 0;
     }
     if (!pivs_value(c, av[1], set, depth + 1)) return 0;
@@ -13237,7 +13390,80 @@ static int pivs_branches(Compiler *c, int v, char *set, int depth, int elems) {
       if (!c->pivs->hash_mode) return -1;
       int ms[CPT_MAX], vals[64], nm = cplan_targets(c, v, ms, CPT_MAX);
       c->pivs->memo[c->pivs->active].typed = 1;
-      if (nm <= 0) return nm < 0 ? 0 : -1;
+      if (nm < 0) return 0;
+      /* The followed walk (mode 3): the attr readers of the name answer the
+         call too, beside the methods cplan_targets lists, each the stores
+         of its ivar in the class declaring it and the values of each call of
+         its writer; so a Hash an attr of one class holds bounds the receiver
+         of a store through it, where a Struct of the program would otherwise
+         be taken as reachable. A name a builtin class, every object or a
+         native class answers may answer the call (`.first` of an Array): the
+         readers bound nothing then, nor do the methods. */
+      int attrs = 0;
+      if (c->pivs->hash_mode == 3) {
+        const char *rn = nt_str(nt, v, "name");
+        int ra = nt_ref(nt, v, "arguments"), rac = 0;
+        if (ra >= 0) nt_arr(nt, ra, "arguments", &rac);
+        if (!rn || rac != 0 || nt_ref(nt, v, "block") >= 0 || nt_ref(nt, v, "receiver") < 0 || elems) return -1;
+        if (builtin_object_method_known(rn)) return -1;
+        { int bi = 0; if (builtin_next_class_answering(&bi, rn)) return -1; }
+        char ivn[260]; snprintf(ivn, sizeof ivn, "@%s", rn);
+        if (pivs_ix_first(c, PX_SYMBOL, ivn) >= 0) return -1;
+        /* `K.name` on a constant that names a class or module of the
+           program: a `class << self` attr reader of K answers from K's
+           class-level ivar, so the stores of that ivar in K and the values
+           of each `K.name = v` bound the call, as an instance reader's do
+           below; a class method of the name is followed with the targets
+           as before. An accessor with storage of its own bounds nothing,
+           and the instance readers do not answer a call on the class. A
+           constant holding an instance (`REG = Registry.new`) is no class:
+           its readers are the instance readers below. One holding a class
+           known only at run time (`K = cond ? A : B`, class_recv_is_dynamic)
+           names no class whose readers could bound the call, and the
+           instance readers do not answer it either: unbounded. */
+        int rr = nt_ref(nt, v, "receiver");
+        NodeKind rrk = nt_kind(nt, rr);
+        int kc = rrk == NK_ConstantReadNode || rrk == NK_ConstantPathNode ? const_node_class_index(c, rr) : -1;
+        if (kc < 0 && (rrk == NK_ConstantReadNode || rrk == NK_ConstantPathNode) && class_recv_is_dynamic(c, rr)) return -1;
+        if (kc >= 0 && kc < c->nclasses) {
+          ClassInfo *ck = &c->classes[kc];
+          if (ck->is_native_class) return -1;
+          if (comp_is_sg_reader(ck, rn)) {
+            if (!comp_is_sg_civ(ck, rn) || comp_ivar_index(ck, ivn) < 0) return -1;
+            if (!pivs_var_stores(c, NK_InstanceVariableReadNode, ivn, kc, set, depth + 1)) return 0;
+            if (comp_is_sg_writer(ck, rn)) {
+              char wn[262]; snprintf(wn, sizeof wn, "%s=", rn);
+              NT_FOREACH_KIND(nt, NK_CallNode, w) {
+                const char *cn = nt_str(nt, w, "name");
+                if (!cn || !sp_streq(cn, wn) || nt_ref(nt, w, "receiver") < 0) continue;
+                int wa = nt_ref(nt, w, "arguments"), wac = 0;
+                const int *wav = wa >= 0 ? nt_arr(nt, wa, "arguments", &wac) : NULL;
+                if (wac != 1 || !pivs_value(c, nt_paren_single(nt, wav[0]), set, depth + 1)) return 0;
+              }
+            }
+            attrs++;
+          }
+        }
+        else for (int k = 0; k < c->nclasses; k++) {
+          ClassInfo *ck = &c->classes[k];
+          if (ck->is_native_class) { if (comp_native_method_find(c, k, rn, 0, 0) >= 0) return -1; continue; }
+          if (!comp_is_reader(ck, rn)) continue;
+          if (comp_ivar_index(ck, ivn) < 0) return -1;
+          if (!pivs_var_stores(c, NK_InstanceVariableReadNode, ivn, k, set, depth + 1)) return 0;
+          if (comp_is_writer(ck, rn) || comp_is_sg_writer(ck, rn)) {
+            char wn[262]; snprintf(wn, sizeof wn, "%s=", rn);
+            NT_FOREACH_KIND(nt, NK_CallNode, w) {
+              const char *cn = nt_str(nt, w, "name");
+              if (!cn || !sp_streq(cn, wn) || nt_ref(nt, w, "receiver") < 0) continue;
+              int wa = nt_ref(nt, w, "arguments"), wac = 0;
+              const int *wav = wa >= 0 ? nt_arr(nt, wa, "arguments", &wac) : NULL;
+              if (wac != 1 || !pivs_value(c, nt_paren_single(nt, wav[0]), set, depth + 1)) return 0;
+            }
+          }
+          attrs++;
+        }
+      }
+      if (nm == 0) return attrs ? 1 : -1;
       for (int i = 0; i < nm; i++) {
         /* a method whose return an --rbs signature pins to a concrete Hash
            keeps the Hash it declares: its literal is not widened (the C
@@ -13365,23 +13591,11 @@ static int pivs_value_walk(Compiler *c, int v, char *set, int depth) {
   if (br >= 0) return br;
   /* a callables query keeps the callable literals it reaches (in the
      origins' slots) */
-  if (c->pivs->hash_mode == 2 && pivs_callable_lit(c, v)) {
-    if (!c->pivs->seen[v].done[0]) {
-      int m = c->pivs->active, n = c->pivs->memo[m].nhash;
-      if (n == 64) return 0;
-      c->pivs->memo[m].hash[n] = v; c->pivs->memo[m].nhash++;
-    }
-    return 1;
-  }
+  if (c->pivs->hash_mode == 2 && pivs_callable_lit(c, v)) return pivs_keep_literal(c, v);
   switch (nt_kind(nt, v)) {
     case NK_HashNode: case NK_KeywordHashNode:
       pivs_note_builtin(c);
-      if (c->pivs->hash_mode == 1 && !c->pivs->seen[v].done[0]) {
-        int m = c->pivs->active, n = c->pivs->memo[m].nhash;
-        if (n == 64) return 0;
-        c->pivs->memo[m].hash[n] = v; c->pivs->memo[m].nhash++;
-      }
-      return 1;
+      return c->pivs->hash_mode == 1 ? pivs_keep_literal(c, v) : 1;
     case NK_NilNode: case NK_TrueNode: case NK_FalseNode: case NK_IntegerNode: case NK_FloatNode:
     case NK_RationalNode: case NK_ImaginaryNode: case NK_StringNode: case NK_InterpolatedStringNode:
     case NK_XStringNode: case NK_SymbolNode: case NK_InterpolatedSymbolNode: case NK_ArrayNode:
@@ -13495,13 +13709,17 @@ static PivsFacts *pivs_ready(Compiler *c) {
   ie_rebound_marks(c);
   if (f->memo_n != c->nclasses || f->memo_count != c->nt->count ||
       f->memo_ver != c->nt->version || f->memo_rb != c->ie_map.rb_ver) {
-    for (int i = 0; i < f->nmemo; i++) { free(f->memo[i].set); free(f->memo[i].cls); free(f->memo[i].hash); free(f->memo[i].cvals); }
+    for (int i = 0; i < f->nmemo; i++) {
+      free(f->memo[i].set); free(f->memo[i].cls); free(f->memo[i].hash); free(f->memo[i].cvals);
+      free(f->memo[i].key_node); free(f->memo[i].key_kind);
+    }
     free(f->memo_at); free(f->seen);
     f->nmemo = f->query = 0; f->memo_n = c->nclasses; f->memo_count = c->nt->count;
+    f->nshared = 0;
     f->ninit_done = 0;
     f->memo_ver = c->nt->version;
     f->memo_rb = c->ie_map.rb_ver;
-    f->memo_at = calloc((size_t)(f->memo_count > 0 ? f->memo_count : 1) * 3, sizeof *f->memo_at);
+    f->memo_at = calloc((size_t)(f->memo_count > 0 ? f->memo_count : 1) * 4, sizeof *f->memo_at);
     f->seen = calloc((size_t)(f->memo_count > 0 ? f->memo_count : 1), sizeof *f->seen);
     if (!f->memo_at || !f->seen) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
   }
@@ -13512,7 +13730,22 @@ static const char *pivs_call_set(Compiler *c, int call, const int **cls, int *n,
   PivsFacts *f = pivs_ready(c);
   if (cls) { *cls = NULL; *n = 0; }
   if (call < 0 || call >= f->memo_count) return NULL;
-  int m = f->memo_at[(size_t)call * 3 + hashes] - 1;
+  int m = f->memo_at[(size_t)call * 4 + hashes] - 1;
+  /* A Hash store on an ivar asks what every store on that ivar of its owner
+     asks (the walk reads the ivar's stores, not the call): one memo entry
+     answers them all. */
+  int share_owner = -1; const char *share_name = NULL;
+  if (m < 0 && hashes == 1) {
+    int r = nt_ref(c->nt, call, "receiver");
+    if (r >= 0 && nt_kind(c->nt, r) == NK_InstanceVariableReadNode) {
+      share_owner = comp_ivar_owner(c, r); share_name = nt_str(c->nt, r, "name");
+      if (share_owner < 0 || !share_name) share_owner = -1;
+      for (int i = 0; share_owner >= 0 && i < f->nshared; i++)
+        if (f->shared[i].owner == share_owner && sp_streq(f->shared[i].name, share_name)) {
+          m = f->shared[i].m; f->memo_at[(size_t)call * 4 + hashes] = m + 1; break;
+        }
+    }
+  }
   if (m < 0) {
     if (f->nmemo == f->cmemo) {
       f->cmemo = f->cmemo ? f->cmemo * 2 : 16;
@@ -13521,7 +13754,16 @@ static const char *pivs_call_set(Compiler *c, int call, const int **cls, int *n,
       f->memo = nm;
     }
     m = f->nmemo++;
-    f->memo_at[(size_t)call * 3 + hashes] = m + 1;
+    f->memo_at[(size_t)call * 4 + hashes] = m + 1;
+    if (share_owner >= 0) {
+      if (f->nshared == f->cshared) {
+        f->cshared = f->cshared ? f->cshared * 2 : 16;
+        void *ns = realloc(f->shared, sizeof *f->shared * (size_t)f->cshared);
+        if (!ns) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+        f->shared = ns;
+      }
+      f->shared[f->nshared].owner = share_owner; f->shared[f->nshared].name = share_name; f->shared[f->nshared].m = m; f->nshared++;
+    }
     memset(&f->memo[m], 0, sizeof f->memo[m]);
     f->memo[m].sweep = -1;
     f->memo[m].set = (char *)calloc((size_t)(c->nclasses > 0 ? c->nclasses : 1), 1);
@@ -13530,8 +13772,18 @@ static const char *pivs_call_set(Compiler *c, int call, const int **cls, int *n,
     if (hashes) f->memo[m].hash = malloc(64 * sizeof *f->memo[m].hash);
     if (hashes && !f->memo[m].hash) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
   }
-  if (f->memo[m].sweep < 0 || (hashes == 1 && f->memo[m].typed && f->memo[m].sweep != f->sweep)) {
+  /* Not every sweep: the call targets an answer read are kept until
+     cplan_targets_drop, so only a drop can change them, and the local keys'
+     types it read are asked again; while both hold, the walk would take the
+     same path to the same answer. */
+  int stale = 0;
+  if ((hashes == 1 || hashes == 3) && f->memo[m].sweep >= 0 && f->memo[m].sweep != f->sweep && (f->memo[m].typed || f->memo[m].nkey > 0)) {
+    stale = (f->memo[m].typed && f->memo[m].drops != cplan_targets_drops()) || !pivs_keys_hold(c, m);
+    if (!stale) f->memo[m].sweep = f->sweep;
+  }
+  if (f->memo[m].sweep < 0 || stale) {
     f->memo[m].sweep = f->sweep; f->memo[m].nhash = 0; f->memo[m].typed = 0; f->memo[m].builtin = 0;
+    f->memo[m].nkey = 0; f->memo[m].drops = cplan_targets_drops();
     f->hash_mode = hashes; f->active = m; f->query++;
     memset(f->memo[m].set, 0, (size_t)(c->nclasses > 0 ? c->nclasses : 1));
     memset(f->memo[m].cvals, 0, (size_t)(c->nclasses > 0 ? c->nclasses : 1));
@@ -13572,7 +13824,7 @@ int pivs_callables(Compiler *c, int call, int *out, int cap) {
   if (!set) return -1;
   for (int k = 0; k < c->nclasses; k++) if (set[k]) return -1;
   PivsFacts *f = c->pivs;
-  int m = f->memo_at[(size_t)call * 3 + 2] - 1;
+  int m = f->memo_at[(size_t)call * 4 + 2] - 1;
   if (f->memo[m].nhash > cap) return -1;
   memcpy(out, f->memo[m].hash, sizeof(int) * (size_t)f->memo[m].nhash);
   return f->memo[m].nhash;
@@ -13594,7 +13846,7 @@ int poly_ivar_set_reaches(Compiler *c, int call, int k) {
      in `[Kid, Base].each { |k| ... }` gave every class of the program an
      instance slot it never holds. */
   PivsFacts *f = c->pivs;
-  int m = f->memo_at[(size_t)call * 3] - 1;
+  int m = f->memo_at[(size_t)call * 4] - 1;
   if (m >= 0 && f->memo[m].walked) return f->memo[m].set[k];
   return 1;
 }
@@ -13619,11 +13871,17 @@ int poly_cls_value_reaches(Compiler *c, int call, int k) {
      #10939) */
   int recv = nt_ref(c->nt, call, "receiver");
   const ClsSet *cs = recv >= 0 ? cls_fact_node(c, recv) : NULL;
-  if (cs && !cs->all) {
-    int any = 0;
-    for (int m = cls_set_next(cs, c->nclasses - 1); m >= 0 && !any; m = cls_set_next(cs, m)) {
-      int v = m - c->nclasses;
-      if (v >= 0 && v < c->nclasses && (v == k || is_descendant(c, v, k))) any = 1;
+  /* (a set holds class v's Class object as member v + cls_fact_ncls, the
+     class count the facts were solved with: a class registered after them,
+     the top level's pseudo-class made for a top-level ivar, would shift
+     every member read by the current count -- `@k = K` at the top level
+     read as an instance of Toplevel, and `@k.each { }` dropped K's arm,
+     #12861) */
+  if (cs && !cs->all && k < c->cls_fact_ncls) {
+    int any = 0, nb = c->cls_fact_ncls;
+    for (int m = cls_set_next(cs, nb - 1); m >= 0 && !any; m = cls_set_next(cs, m)) {
+      int v = m - nb;
+      if (v >= 0 && v < nb && (v == k || is_descendant(c, v, k))) any = 1;
     }
     if (!any) return 0;
   }
@@ -13655,13 +13913,20 @@ const char *poly_recv_class_values(Compiler *c, int call) {
   if (call < 0 || call >= c->nt->count) return NULL;
   (void)pivs_call_set(c, call, NULL, NULL, 0);
   PivsFacts *f = c->pivs;
-  int m = f->memo_at[(size_t)call * 3] - 1;
+  int m = f->memo_at[(size_t)call * 4] - 1;
   return m >= 0 && f->memo[m].walked ? f->memo[m].cvals : NULL;
 }
 /* See analyze_internal.h. */
 const int *poly_recv_classes(Compiler *c, int call, int *n) {
   const int *cls;
   return pivs_call_set(c, call, &cls, n, 0) ? cls : NULL;
+}
+/* See analyze.h: the walk that follows the methods and attr readers a call reaches (mode 3): the arms
+   of the Hash-origin walk, with none of its leniency (an initialize argument is not followed, and a
+   failure is a failure), so a bound it answers holds. */
+const int *poly_recv_classes_followed(Compiler *c, int call, int *n) {
+  const int *cls;
+  return pivs_call_set(c, call, &cls, n, 3) ? cls : NULL;
 }
 /* See analyze.h. */
 int poly_recv_may_be(Compiler *c, int call, int k) {
@@ -13692,7 +13957,7 @@ int call_reaches_program_method(Compiler *c, int call) {
 int poly_recv_builtin(Compiler *c, int call) {
   if (!pivs_call_set(c, call, NULL, NULL, 0)) return 1;
   PivsFacts *f = c->pivs;
-  return f->memo[f->memo_at[(size_t)call * 3] - 1].builtin;
+  return f->memo[f->memo_at[(size_t)call * 4] - 1].builtin;
 }
 /* See analyze.h. */
 int pivs_value_classes(Compiler *c, int v, int elems, char *set) {
@@ -13738,7 +14003,9 @@ static int nil_writes_apply(Compiler *c, NilWrites *w) {
       ClassInfo *ci = &c->classes[a];
       int iv = comp_ivar_index(ci, w->nm[k]);
       if (iv < 0 || class_ivar_pinned(ci, w->nm[k]) || ci->ivar_int_table[iv]) continue;
-      TyKind t = nil_write_type(ci->ivar_types[iv]);
+      /* (a class-level slot only nil was written to has no type of its own:
+         boxed; an instance's keeps its typed nil, read as one at the site) */
+      TyKind t = ci->ivar_types[iv] == TY_UNKNOWN && (ci->ivar_side[iv] & IVS_CLASS) ? TY_POLY : nil_write_type(ci->ivar_types[iv]);
       if (t == ci->ivar_types[iv]) continue;
       ivar_set_type(ci, iv, t);
       changed = 1;
@@ -14214,7 +14481,7 @@ static int infer_hash_aset_call(Compiler *c, int id) {
   PivsFacts *f = pivs_facts(c);
   if (!f->stores_settled) { f->stores_held = 1; return 0; }
   if (!pivs_call_set(c, id, NULL, NULL, 1)) return 0;
-  int m = f->memo_at[(size_t)id * 3 + 1] - 1, changed = 0;
+  int m = f->memo_at[(size_t)id * 4 + 1] - 1, changed = 0;
   for (int j = 0; j < (merge ? ac : 1); j++) {
     TyKind t = merge ? infer_type(c, av[j]) : TY_UNKNOWN;
     TyKind hk = merge ? ty_hash_key(t) : infer_type(c, av[0]);
@@ -14337,6 +14604,14 @@ int infer_ivar_types(Compiler *c) {
       int own = cls_id2 >= 0 && cls_id2 == s->class_id;
       if (nil_write) {
         nil_write_note(&nilw, cls_id2 >= 0 ? cls_id2 : c->toplevel_class, nm);
+        /* a class body's `@x = nil` declares the class-level slot (a setting
+           an accessor answers until a write: `class << self; attr_accessor
+           :engine; end` reads civ_, and the slot was never declared) */
+        if (cls_id2 >= 0 && side == IVS_CLASS) {
+          int old_cn = c->classes[cls_id2].nivars;
+          comp_ivar_intern(&c->classes[cls_id2], nm, IVS_CLASS);
+          if (c->classes[cls_id2].nivars != old_cn) changed = 1;
+        }
         /* the transplanted copies of this method (see below) */
         if (own && s->def_node >= 0) {
           for (int si = comp_def_newest(c, s->def_node); si >= 0; si = comp_def_older(c, si)) {
@@ -15338,6 +15613,36 @@ static void bc_walk(Bc *b, int id, const char *self, int mode) {
       target = bc_resolve(b, rv); target_known = target != NULL;
     }
     if (target && target[0] == '?') target_known = 0;
+    /* A C extension's declarations, which desugar_cext_decls grafts as classes, modules and constants only after
+       this pass: what they define is defined here too (`module Made` opened first, then Made::Error from C) */
+    if (mode == 0 && rv < 0 && nm && !strncmp(nm, "__cext_", 7) && ac >= 1) {
+      int mod = sp_streq(nm, "__cext_module");
+      const char *cn = bc_sym_arg(nt, av[0]);
+      if (cn && (mod || sp_streq(nm, "__cext_class") || sp_streq(nm, "__cext_reference"))) {
+        bc_define(b, cn);
+        if (mod || sp_streq(nm, "__cext_class")) bc_mod(b, cn, 1)->is_module = mod;
+      }
+      else if (cn && sp_streq(nm, "__cext_constant") && ac >= 2 && bc_sym_arg(nt, av[1])) {
+        char *full = sp_streq(cn, "Object") ? strdup(bc_sym_arg(nt, av[1])) : bc_join(cn, bc_sym_arg(nt, av[1]));
+        bc_define(b, full);
+        free(full);
+      }
+    }
+    /* and the ancestry they give: a class's superclass, a module an extension includes or extends with, whose
+       constants the class then answers (`Opened::Child::LIMIT` from Opened::Parent) */
+    if (mode == 1 && rv < 0 && nm && ac >= 2 && bc_sym_arg(nt, av[0]) && bc_sym_arg(nt, av[1])) {
+      const char *cn = bc_sym_arg(nt, av[0]), *other = bc_sym_arg(nt, av[1]);
+      if (sp_streq(nm, "__cext_class")) {
+        BcMod *m = bc_mod(b, cn, 1);
+        if (!m->super) m->super = strdup(other);
+      }
+      else if (sp_streq(nm, "__cext_include") || sp_streq(nm, "__cext_extend")) {
+        /* (Object's includes are the top level's, which the lookup keys "", as `class Object; include M; end` does) */
+        BcMod *m = bc_mod(b, sp_streq(nm, "__cext_include") && sp_streq(cn, "Object") ? "" : cn, 1);
+        if (sp_streq(nm, "__cext_extend")) { m->ext = realloc(m->ext, sizeof(char *) * (size_t)(m->next + 1)); m->ext[m->next++] = strdup(other); }
+        else { m->inc = realloc(m->inc, sizeof(char *) * (size_t)(m->ninc + 1)); m->inc[m->ninc++] = strdup(other); }
+      }
+    }
     int a0 = 0;
     const char *m2 = call_sent_name(nt, id, &a0);
     if (mode == 0 && m2 && sp_streq(m2, "const_set") && ac > a0) {

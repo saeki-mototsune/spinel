@@ -749,6 +749,7 @@ typedef struct {
 } InlineBlockCtx;
 void inline_block_ctx_save(InlineBlockCtx *s);
 void inline_block_ctx_restore(const InlineBlockCtx *s);
+void inline_block_brk_bind(int forwarded);
 
 void block_ret_home_leave(int block, BlockRetHome old);
 extern const char *g_yield_self_fallback;        /* see codegen_util.c */
@@ -1428,6 +1429,7 @@ int  method_is_void(Scope *s);
 void emit_index_op_write(Compiler *c, int id, Buf *b, int indent);
 void emit_index_and_or_write(Compiler *c, int id, Buf *b, int indent, int is_or);
 void emit_boxed(Compiler *c, int node, Buf *b);
+void emit_chown_id(Compiler *c, int node, Buf *b);
 int emit_poly_concat_splat(Compiler *c, int t, int splat, Buf *b);   /* `*x` into the PolyArray _t<t> */
 void emit_recv_rooted(Compiler *c, int recv, int t, const char *rootm, Buf *b);
 int  push_recv_in_slot(Compiler *c, int recv, int argc, const int *argv, TyKind art);
@@ -1717,6 +1719,7 @@ void emit_inlined_local_decl(Compiler *c, LocalVar *lv, const char *rn, Buf *b, 
    binds an argument to, for a later default to read, gets that cell too. */
 void emit_pd_cell_alias_into(Compiler *c, LocalVar *plv, const char *uniq, Buf *b, int indent);
 void emit_inlined_locals(Compiler *c, Scope *m, int tag, Buf *b, int din);
+int ensure_region_has_retval(void);
 void emit_retf_return(int eid, int has_retval, Buf *b);
 void emit_main_exit(Buf *b);
 /* The assignment target for an inlined method's parameter, spelled by the same
@@ -1735,7 +1738,6 @@ typedef struct { const char *st; NameSet *names; NameSet caps; char capst[32]; s
 void env_bind_begin(Compiler *c, Scope *dm, int dflt, Buf *out, EnvBind *sv);   /* the opening of a default spelled in a define_method method's environment */
 void env_bind_end(Buf *out, EnvBind *sv);
 void emit_env_store(Compiler *c, int id, Buf *b, int indent);   /* a define_method block's environment, stored where its definer runs */
-void emit_cell_defer_switch(Compiler *c, int id, int k, Buf *b, int indent);
 int splat_string_var(Compiler *c, const int *av, int ac, int *fs);
 void refuse_super_splat(Compiler *c, int id, int target);
 void refuse_yield_splat(Compiler *c, int blk, int yc, const int *yv);
@@ -2630,6 +2632,7 @@ const char *arysub_array_ctype(Compiler *c, int cid);   /* codegen.c: an Array s
 void emit_arysub_alloc(Compiler *c, ClassInfo *ci, Buf *b);
 void arysub_box_id(Compiler *c, TyKind t, Buf *b);   /* the cls_id an object's box carries */
 int program_has_arysub(Compiler *c);
+int program_has_blank_slate(Compiler *c);
 int program_has_timesub(Compiler *c);   /* codegen.c: some class is a Time subclass (sp_timesub_copy) */
 int program_has_strsub(Compiler *c);   /* a class of the program that subclasses String */
 void emit_obj_switch_key(Compiler *c, int tv, Buf *b);   /* codegen.c: a class switch's key, Array subclasses included */
@@ -2661,6 +2664,11 @@ int dispatch_count_misfits(Compiler *c, int call, int cid, const char *name);
    arity is not judged (arity_unjudged). The one count rule of the direct
    call and the dispatch arm. (codegen_fold.c) */
 int arity_count_error(Compiler *c, Scope *m, int given, char *msg, size_t n);
+/* Does emit_call_arity_check unconditionally raise statically (with no runtime
+   splat/spread count or conversion needed) for call arguments `argv[0..argc)`
+   into `m`? Writes the CRuby ArgumentError message into `msg` and returns 1,
+   or 0 when the call fits or must be checked at run time. (codegen_fold.c) */
+int call_static_arity_error(Compiler *c, Scope *m, int argc, const int *argv, char *msg, size_t n);
 /* The parameter of user method `m` that its one positional argument binds
    to (not always the first: an optional may come before a required one),
    or -1 when none does. (codegen_fold.c) */
@@ -3244,6 +3252,7 @@ int emit_inline_call(Compiler *c, int id, Buf *b, int indent);
 int emit_poly_recv_block_dispatch(Compiler *c, int id, Buf *b, int indent);
 int emit_poly_recv_block_value(Compiler *c, int id, Buf *b);
 int is_block_call(Compiler *c, int id);
+int yield_hands_no_value(Compiler *c, int node);
 int is_blockless_block_param_call(Compiler *c, int id);
 const char *blockless_block_param_call_name(Compiler *c, int id);
 void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr, TyKind want_ty);

@@ -369,7 +369,7 @@ int emit_call_identity_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
              rt == TY_STR_RANGE || rt == TY_TIME || rt == TY_FLOAT) {
       buf_puts(b, "sp_rbval_hash_key("); emit_boxed(c, recv, b); buf_puts(b, ")");
     }
-    else { buf_puts(b, "((sp_int)(uintptr_t)("); emit_expr(c, recv, b); buf_puts(b, "))"); }
+    else { buf_puts(b, "sp_identity_object_id("); emit_expr(c, recv, b); buf_puts(b, ")"); }
     return 1;
   }
 
@@ -1285,7 +1285,7 @@ int emit_call_freeze_dup_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
      fell through to the identity shortcut below and aliased the original.
      Value-type objects copy by value already; exception subclasses use distinct
      allocation, so both stay on the identity path. */
-  if (recv >= 0 && (is_copy_alias(name)) &&
+  if (recv >= 0 && is_object_copy(name) &&
       /* a generated READER of the name owns it, as in CRuby (#4190), and so
          does a method the class defines itself: Nokogiri's Node#dup is a deep
          copy, and the built-in shallow copy took its place (#5450). Not for
@@ -1511,7 +1511,7 @@ int emit_call_freeze_dup_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
        freeze/itself on any value stay identity. */
     Repr recv_tr = repr_of(c, recv >= 0 ? recv : -1);
     TyKind recv_t = recv >= 0 ? recv_tr.as_ty : TY_UNKNOWN;
-    int is_dup_clone = is_copy_alias(name);
+    int is_dup_clone = is_object_copy(name);
     int recv_native = ty_is_object(recv_t) &&
                       (c->classes[ty_object_class(recv_t)].is_native_class ||
                        c->classes[ty_object_class(recv_t)].nsub_root > 0);   /* #9269 */
@@ -1632,10 +1632,10 @@ int emit_call_freeze_dup_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
          as frozen? does, or the clone of a frozen String came back unfrozen. */
       Buf clref; memset(&clref, 0, sizeof clref);
       if (sp_streq(name, "clone") && strbuf_slot_text(c, recv, &clref)) {
-        int th = ++g_tmp, tcl = ++g_tmp;
-        buf_printf(b, "({ sp_String *_t%d = SP_STR_HDL(%s); const char *_t%d = _t%d ? sp_str_dup(sp_String_cstr(_t%d)) : NULL;"
-                      " _t%d && sp_String_is_frozen(_t%d) ? sp_str_freeze_val(_t%d) : _t%d; })",
-                   th, clref.p, tcl, th, th, tcl, th, tcl, tcl);
+        int th = ++g_tmp;
+        buf_printf(b, "({ sp_String *_t%d = SP_STR_HDL(%s); !_t%d ? (const char *)NULL :"
+                      " sp_String_is_frozen(_t%d) ? sp_str_frozen_copy(sp_String_cstr(_t%d)) : sp_str_dup(sp_String_cstr(_t%d)); })",
+                   th, clref.p, th, th, th, th);
         free(clref.p);
         return 1;
       }
@@ -2359,12 +2359,17 @@ int emit_call_safe_nav_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
         }
         else emit_expr(c, recv, &vbs);  /* override table full: degrade to unguarded */
         g_pre = sv_pre2;
-        if (!preb2.p || !preb2.p[0])
+        /* a method answering nothing has no C value to hold (a spliced one
+           holds its body's value boxed): the guarded call runs for its
+           effect, and the `&.` answers its nil arm */
+        int no_value = !ty_is_object(ret2) && !oint_kind(ret2) && !c_type_name(ret2);
+        if ((!preb2.p || !preb2.p[0]) && no_value)
+          buf_printf(b, "(%s ? %s : ((void)(%s), %s))", nilt, nilv, vbs.p ? vbs.p : "0", nilv);
+        else if (!preb2.p || !preb2.p[0])
           buf_printf(b, ret2 == TY_STRBUF ? "(%s ? %s : SP_STR_HDL(%s))" : "(%s ? %s : (%s))",
                      nilt, nilv, vbs.p ? vbs.p : "");
-        else if (!ty_is_object(ret2) && !oint_kind(ret2) && !c_type_name(ret2)) {
-          /* a method answering nothing has no C value to hold: the guarded
-             call runs as a statement and the `&.` answers its nil arm */
+        else if (no_value) {
+          /* (the guarded call runs as a statement here) */
           emit_indent(g_pre, g_indent);
           buf_printf(g_pre, "if (!(%s)) {\n", nilt);
           buf_puts(g_pre, preb2.p);

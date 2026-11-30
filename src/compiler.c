@@ -88,6 +88,7 @@ int comp_scalar_literal_chain_bottom(const NodeTable *nt, int v) {
 
 /* see compiler.h: every change of a table infer_type reads */
 unsigned long comp_ty_edits;
+unsigned long comp_global_moves, comp_slot_global_moves;
 /* the owners' versions (compiler.h): per scope, per class, and the program's */
 unsigned long *comp_scope_ver, *comp_class_ver, comp_global_ver;
 int *comp_touch_count, *comp_lv_touch_count;
@@ -407,8 +408,16 @@ static void comp_node_ords(Compiler *c) {
 
 /* A subtree of a parsed snippet imported into the program (nt_import_subtree), its locals named by their scope. */
 int comp_import_subtree(Compiler *c, const NodeTable *src, int root) {
+  return comp_import_subtree_from(c, src, root, -1, 0, 0);
+}
+/* ...the subtree's root given its origin (`from`, how, a) before its locals
+   are named: a name invented for a node without one takes the next free
+   number, in the order the nodes are asked, so a root linked only after its
+   locals are named (a grafted text's statement) is named by what made it. */
+int comp_import_subtree_from(Compiler *c, const NodeTable *src, int root, int from, char how, int a) {
   NodeTable *nt = (NodeTable *)c->nt;
   int first = nt->count, id = nt_import_subtree(nt, src, root);
+  if (id >= 0 && from >= 0) nt_origin_set(nt, id, from, how, a);
   if (id >= 0) comp_name_locals(c, first);
   return id;
 }
@@ -603,15 +612,6 @@ void comp_grow_node_arrays(Compiler *c) {
   c->node_cap = n;
 }
 
-int comp_cache_check_on(void) {
-  static int on = -1;
-  if (on < 0) {
-    const char *e = getenv("SPINEL_CACHE_CHECK");
-    on = (e && e[0] && !sp_streq(e, "0")) ? 1 : 0;
-  }
-  return on;
-}
-
 void comp_free(Compiler *c) {
   if (!c) return;
   mtab_report(c);   /* (--method-table-check: the end of the program) */
@@ -663,7 +663,7 @@ void comp_free(Compiler *c) {
   c->hash_default_arg_memo = NULL;
   free(c->blk_body_map);
   for (int i = 0; i < c->npres; i++) free(c->pres_names[i]);
-  free(c->pres_names); free(c->pres_flags); free(c->pres_obs); free(c->pres_memo); free(c->pres_rank);
+  free(c->pres_names); free(c->pres_flags); free(c->pres_dyn); free(c->pres_obs); free(c->pres_memo); free(c->pres_rank);
   c->pres_obs = NULL; c->pres_obs_n = 0; c->pres_memo = NULL; c->pres_memo_n = 0;
   c->pres_rank = NULL; c->pres_rank_n = 0;
   for (int i = 0; i < c->pres_ord_n; i++) free(c->pres_ord[i]);
@@ -700,6 +700,7 @@ void comp_free(Compiler *c) {
   for (int i = 0; i < c->ndef_asked; i++) free(c->def_asked[i]);
   free(c->def_asked); c->def_asked = NULL; c->ndef_asked = c->cdef_asked = 0;
   c->pres_names = NULL; c->pres_flags = NULL; c->npres = c->cpres = 0;
+  c->pres_dyn = NULL; c->npres_dyn = c->cpres_dyn = 0;
   free(c->nil_fact);
   free(c->nil_elem_fact);
   free(c->scope_may_raise);
@@ -855,7 +856,7 @@ static int gvar_probe(const Compiler *c, const char *name) {
   return (int)j;
 }
 LocalVar *comp_gvar(Compiler *c, const char *name) {
-  IMEMO_DEP_GLOBAL();
+  /* (as comp_const: a global's slot is the program's) */
   int j = gvar_probe(c, name);
   return j >= 0 && c->gvar_ix[j] >= 0 ? &c->gvars[c->gvar_ix[j]] : NULL;
 }
@@ -1076,8 +1077,7 @@ int comp_class_owned_const(Compiler *c, int k, const char *nm, const int *cands,
    large program has thousands: a hash over the names, rebuilt when the table
    grows or moves (its names are unique, interned by comp_const_intern). */
 static int *cst_idx; static int cst_cap, cst_n = -1; static const LocalVar *cst_base;
-/* (the lookup itself, which comp_const below also records as a read of
-   the whole table for the memo) */
+/* (the lookup itself; comp_const below is the memo's view of it) */
 static int const_index_raw(Compiler *c, const char *name) {
   if (c->nconsts < 16) { for (int i = 0; i < c->nconsts; i++) if (sp_streq(c->consts[i].name, name)) return i; return -1; }
   if (cst_n != c->nconsts || cst_base != c->consts) {
@@ -1101,7 +1101,9 @@ static int const_index_raw(Compiler *c, const char *name) {
 }
 LocalVar *comp_const(Compiler *c, const char *name) {
   if (!name) return NULL;
-  IMEMO_DEP_GLOBAL();
+  /* (no read of the whole program: a constant's slot is the program's, so
+     its writes and a new constant move comp_global_ver, which every kept
+     answer is checked against) */
   int i = const_index_raw(c, name);
   return i >= 0 ? &c->consts[i] : NULL;
 }
@@ -5372,21 +5374,48 @@ static void lvws_build(Compiler *c) {
   }
   c->lvws_version = c->nt->version;
   c->lvws_stamp = nt_stamp(c->nt);
+  c->lvws_rewrites = c->nscope_rewrites;
   c->lvws_built = 1;
 }
 int comp_lvw_first_sc(Compiler *c, int scope_idx, const char *name) {
   /* (as comp_lvw_first) */
-  if (c->lvws_built && c->lvws_version != c->nt->version && nt_stamp_holds(c->nt, c->lvws_stamp, 1)) {
+  if (c->lvws_built && c->lvws_version != c->nt->version && c->lvws_rewrites == c->nscope_rewrites &&
+      nt_stamp_holds(c->nt, c->lvws_stamp, 1)) {
     c->lvws_version = c->nt->version;
     c->lvws_stamp = nt_stamp(c->nt);
   }
-  if (!c->lvws_built || c->lvws_version != c->nt->version) lvws_build(c);
+  if (!c->lvws_built || c->lvws_version != c->nt->version || c->lvws_rewrites != c->nscope_rewrites) lvws_build(c);
   if (!c->lvws_built) return -1;
   unsigned b = (sp_strhash(name) ^ ((unsigned)scope_idx * 2654435761u)) & (unsigned)(c->lvws_nbuckets - 1);
   return c->lvws_head[b];
 }
 int comp_lvw_next_sc(const Compiler *c, int w) {
   return (w >= 0 && w < c->lvws_count) ? c->lvws_next[w] : -1;
+}
+/* The writes of `name` in scope `scope_idx` that carry a value: the plain,
+   `||=`, `&&=` and operator writes, one iterator over comp_lvw_first_sc's
+   chain. A LocalVariableTargetNode is no such write: it binds a name without
+   a value of its own (a multiple assignment's target, a `for` index, a
+   `rescue =>`, a pattern capture), and the callers return, refuse or widen
+   on the value a write holds. The chain also holds the other names of the
+   bucket and the writes the scope table homes elsewhere; those are skipped
+   here. */
+static int lvw_valued_from(Compiler *c, int w, int scope_idx, const char *name) {
+  if (scope_idx < 0 || scope_idx >= c->nscopes) return -1;
+  for (; w >= 0; w = comp_lvw_next_sc(c, w)) {
+    NodeKind k = nt_kind(c->nt, w);
+    if (!comp_is_local_write(k) || k == NK_LocalVariableTargetNode) continue;
+    const char *wn = nt_str(c->nt, w, "name");
+    if (!wn || !sp_streq(wn, name)) continue;
+    if (comp_scope_of(c, w) == &c->scopes[scope_idx]) return w;
+  }
+  return -1;
+}
+int comp_lvw_first_valued(Compiler *c, int scope_idx, const char *name) {
+  return lvw_valued_from(c, comp_lvw_first_sc(c, scope_idx, name), scope_idx, name);
+}
+int comp_lvw_next_valued(Compiler *c, int w, int scope_idx, const char *name) {
+  return lvw_valued_from(c, comp_lvw_next_sc(c, w), scope_idx, name);
 }
 /* Does scope scope_idx write the local `name`? A non-empty chain alone
    does not say: the other names in it are hash collisions. */

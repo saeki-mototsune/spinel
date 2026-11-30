@@ -99,6 +99,16 @@ typedef struct {
      of being rebuilt (an_calls_named_first). */
   int low_mark;
   unsigned char low_touched;
+  /* The count the load record's points were last placed over in full
+     (elab_mark, set by nt_elab_watch), and whether since then a node below
+     it was edited (elab_touched) or became the child of a node at or above
+     it (elab_adopted): without either, the record places only the nodes
+     appended since (lr_points_extend). An edit nt_node_swap_arr makes and
+     nt_node_restore_arr undoes is neither: elab_swaps counts the swaps open. */
+  int elab_mark, elab_swaps;
+  int *elab_out, nelab_out, celab_out;   /* the nodes an open swap holds out of the tree */
+  unsigned char elab_touched, elab_adopted, elab_built_open;
+  int elab_open;
   /* The last NT_RENAME_LOG of the renames rename_version counts, by that
      count: the name each replaced and the one it set (nt_renames_spare). */
   NtRename rename_log[NT_RENAME_LOG];
@@ -281,6 +291,12 @@ static inline NodeKind nt_kind(const NodeTable *nt, int id) {
   int k = nt->nodes[id].kind;
   return k ? (NodeKind)(k - 1) : nt_kind_resolve(nt, id);
 }
+/* Is `id` a jump: `break`, `next`, `redo`, `retry` or `return`? (One that
+   ends a block's body leaves the block with no value of the body's own.) */
+static inline int nt_is_jump(const NodeTable *nt, int id) {
+  NodeKind k = nt_kind(nt, id);
+  return k == NK_BreakNode || k == NK_NextNode || k == NK_RedoNode || k == NK_RetryNode || k == NK_ReturnNode;
+}
 
 /* Node ids of a given kind, in ascending id order (the table's kind index).
    Lets a pass iterate only the nodes it cares about instead of scanning the
@@ -348,8 +364,6 @@ void nt_add_autoload(NodeTable *nt, int node, int file, const char *name, const 
    read (elab_autoload_read): "constant" while the registration is pending. */
 int nt_autoload_named(const NodeTable *nt, const char *name);
 void nt_free(NodeTable *nt);
-/* Renumber the nodes to an order: order[k] is the id node k had (node_table.c). */
-void nt_renumber(NodeTable *nt, const int *order);
 
 /* Deep-clone the subtree rooted at `root`; returns the new root id (or -1).
    Appends nodes and grows nt->count -- parallel per-node arrays must be
@@ -381,6 +395,11 @@ void nt_subtree_blank(NodeTable *nt, int id);   /* every node of the subtree a N
 void nt_swap_nodes(NodeTable *nt, int a, int b);
 /* Copy the subtree at root of src into dst; the new root's id, or -1. */
 int nt_import_subtree(NodeTable *dst, const NodeTable *src, int root);
+/* `node`, appended since nt_track_origins, given its origin by hand: `from`
+   (how, a) as the first link under a parent would give it, for a node named
+   before it is linked (a grafted text's statement, from the class_eval that
+   held the text) */
+void nt_origin_set(NodeTable *nt, int node, int from, char how, int a);
 /* Are a call's arguments all positional -- no splat, no block argument? (A
    braceless trailing hash is one positional argument to the builtin surface.)
    The face table's rows describe positional calls, and the two halves that
@@ -414,8 +433,8 @@ void nt_replace_child(NodeTable *nt, int parent, int old, int with);
 /* Each node's parent (-1 for a root and for a node no slot holds), the same
    map an_parent_map makes, kept on the table and updated by its edits
    rather than rebuilt after each. Borrowed: it changes under a caller that
-   edits. A node added, nt_swap_nodes, nt_renumber, nt_truncate, and a node
-   the highest of two holders lets go of replace it (the last four rebuild
+   edits. A node added, nt_swap_nodes, nt_truncate, and a node the highest
+   of two holders lets go of replace it (the last three rebuild
    it at the next ask), and the next ask frees the one replaced. */
 const int *nt_parents(NodeTable *nt);
 /* Drop the nodes from `count` on, which nothing may hold. */
@@ -430,6 +449,14 @@ int  nt_new_int(NodeTable *nt, long long v);                     /* a new Intege
 int  nt_appended_only_local_reads(const NodeTable *nt, int from);
 /* Start watching the nodes below the count for edits (low_mark, low_touched). */
 void nt_low_watch(NodeTable *nt);
+/* Start watching the nodes below the count for the load record (elab_mark). */
+void nt_elab_watch(NodeTable *nt);
+/* Set an array field of a node for a stretch only, its old contents
+   answered (to free or to restore): restored with nt_node_restore_arr
+   before anything else edits the node, the load record takes the stretch
+   as no edit of the nodes it was placed over. */
+int *nt_node_swap_arr(NodeTable *nt, int id, const char *key, const int *ids, int n, int *old_n);
+void nt_node_restore_arr(NodeTable *nt, int id, const char *key, int *held, int n);
 /* A new local variable read of name, counted in read_version. */
 int  nt_new_local_read(NodeTable *nt, const char *name);
 /* The table's version when an index was built, with its two counted parts.
@@ -652,6 +679,13 @@ static inline const int *nt_arr(const NodeTable *nt, int id, const char *key, in
       return nd->a[j].ids;
     }
   return NULL;
+}
+/* The jump (nt_is_jump) that ends the body of the literal block `blk`, or -1:
+   a block ending so never hands its call a value of the body's own. */
+static inline int nt_block_tail_jump(const NodeTable *nt, int blk) {
+  int bn = 0;
+  const int *bd = nt_arr(nt, nt_ref(nt, blk, "body"), "body", &bn);
+  return bn > 0 && nt_is_jump(nt, bd[bn - 1]) ? bd[bn - 1] : -1;
 }
 /* ---- an argument list's shape ----
    Prism sets ArgumentsNodeFlags on an ArgumentsNode (CONTAINS_SPLAT,

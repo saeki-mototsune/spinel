@@ -862,6 +862,9 @@ static const char *sp_poly_class_name_arm(sp_RbVal v, int *id)
         case SP_BUILTIN_CURRY: return (*id = SP_BCLS_PROC, SPL("Proc"));
         case SP_BUILTIN_METHOD:
           return ((sp_BoundMethod *)v.v.p)->unbound ? SPL("UnboundMethod") : SPL("Method");   /* (#3692) */
+        /* the FFI DSL's `:ptr` value: the class the ffi gem gives the same
+           pointer; it answered a blank name (#12868) */
+        case SP_BUILTIN_FOREIGN_PTR: return SPL("FFI::Pointer");
         /* a chain and a product report their own class, as the typed
            #class does */
         case SP_BUILTIN_ENUMERATOR: return sp_enum_class_name(v.v.p);
@@ -1991,6 +1994,7 @@ const char *sp_str_format_polyarr(const char *fmt, sp_PolyArray *a) {
   char *buf = (char *)malloc(cap);
   if (!buf) { perror("malloc"); exit(1); }
   size_t out = 0; sp_int idx = 0; const char *p = fmt;
+  int anybin = 0;   /* a BINARY %s argument makes the result BINARY, as CRuby's format does */
   /* CRuby refuses to mix numbered (%1$s), sequential (%s) and named (%<a>d)
      references in one format string (#3723) */
   sp_bool used_numbered = FALSE, used_sequential = FALSE, used_named = FALSE;
@@ -2233,6 +2237,7 @@ else if (conv == 's' || conv == 'p') {
          conversion over the inspect text (C's %p is a pointer). */
       const char *sv = (conv == 's') ? sp_poly_to_s(v) : sp_poly_inspect(v);
       if (!sv) sv = "";
+      if (conv == 's' && sp_str_is_binary(sv)) anybin = 1;
       /* The field is composed by hand: snprintf's %s counts BYTES, so a width
          or a precision fell in the middle of a multibyte character (`%.1s` of
          "日本" cut it in half, `%-6s` padded it by its byte count), it stops at
@@ -2307,23 +2312,63 @@ else {
     free(wide);
   }
   buf[out] = 0;
-  char *r = sp_str_alloc(out); memcpy(r, buf, out); free(buf); return r;
+  char *r = sp_str_alloc(out); memcpy(r, buf, out); free(buf); if (anybin) sp_str_mark_binary(r); return r;
 }
 
 /* A grouped redirection shares one open file description across its slots. */
 static int sp_process_redirect_slot(sp_RbVal key) {
   if (key.tag == SP_TAG_INT) return key.v.i >= 0 && key.v.i < 3 ? (int)key.v.i : -1;
+  /* (an IO names its descriptor: `$stdout => f`, `[$stdout, 3] => f`) */
+  if (key.tag == SP_TAG_OBJ && key.cls_id == SP_BUILTIN_IO && key.v.p) {
+    sp_int fd = sp_File_fileno((sp_File *)key.v.p);
+    return fd >= 0 && fd < 3 ? (int)fd : -1;
+  }
   if (key.tag != SP_TAG_SYM || !sp_sym_name_fn) return -1;
   const char *name = sp_sym_name_fn((sp_sym)key.v.i);
   return strcmp(name, "in") == 0 ? 0 : strcmp(name, "out") == 0 ? 1 :
          strcmp(name, "err") == 0 ? 2 : -1;
+}
+/* A descriptor number is a C int: one past it raises CRuby's RangeError
+   before the number is narrowed (`3 => 0x100000001` would name 1). A
+   Bignum is past it wherever sp_int ends (on a 32-bit machine 0x100000001
+   is one already), and raises the same, with its own digits. */
+void sp_process_fd_range_box(sp_RbVal v) {
+  if (v.tag != SP_TAG_BIGINT) return;
+  const char *d = sp_bigint_to_s((sp_Bigint *)v.v.p);
+  sp_raise_cls("RangeError", sp_sprintf("integer %s too %s to convert to 'int'", d, d[0] == '-' ? "small" : "big"));
+}
+static void sp_process_fd_range(sp_int n) {
+  if (n > 0x7fffffff)
+    sp_raise_cls("RangeError", sp_sprintf("integer %lld too big to convert to 'int'", (long long)n));
+  if (n < -0x7fffffff - 1)
+    sp_raise_cls("RangeError", sp_sprintf("integer %lld too small to convert to 'int'", (long long)n));
+}
+/* The descriptor a key of the options names, when it is past the standard
+   streams: an Integer, or an IO by its fileno; else -1. */
+static int sp_process_past_std_fd(sp_RbVal key) {
+  sp_process_fd_range_box(key);
+  if (key.tag == SP_TAG_INT) {
+    sp_process_fd_range(key.v.i);
+    if (key.v.i < 0) sp_raise_cls("ArgumentError", "negative file descriptor");
+    /* (no descriptor is that high, and the child counts one past the highest) */
+    if (key.v.i == 0x7fffffff) sp_raise_cls("Errno::EBADF", "Bad file descriptor");
+    return key.v.i > 2 ? (int)key.v.i : -1;
+  }
+  if (key.tag == SP_TAG_OBJ && key.cls_id == SP_BUILTIN_IO && key.v.p) {
+    sp_int fd = sp_File_fileno((sp_File *)key.v.p);
+    return fd > 2 ? (int)fd : -1;
+  }
+  return -1;
 }
 static int sp_process_redirect_group(sp_RbVal key) {
   if (!sp_rbval_is_array(key)) return 0;
   int mask = 0;
   sp_int n = sp_poly_length(key);
   for (sp_int j = 0; j < n; j++) {
-    int slot = sp_process_redirect_slot(sp_poly_arr_get(key, j));
+    sp_RbVal m = sp_poly_arr_get(key, j);
+    int slot = sp_process_redirect_slot(m);
+    /* (a member past 2 is sp_process_redirect_past_std's: `[1, 3] => f`) */
+    if (slot < 0 && sp_process_past_std_fd(m) > 2) continue;
     if (slot < 0) return 0;
     mask |= 1 << slot;
   }
@@ -2341,16 +2386,149 @@ sp_RbVal sp_process_redirect_value(sp_RbVal opts, int slot, sp_bool *found, int 
   for (sp_int j = 0, n = sp_poly_length(opts); j < n; j++) {
     sp_RbVal key, value;
     sp_poly_hash_pair(opts, j, &key, &value);
-    if (key.tag == SP_TAG_SYM && sp_process_redirect_slot(key) == slot) {
+    if (!sp_rbval_is_array(key) && sp_process_redirect_slot(key) == slot) {
       *found = TRUE; return value;
     }
     int mask = sp_process_redirect_group(key);
     if (mask & (1 << slot)) {
       for (int k = 0; k < slot; k++) if (mask & (1 << k)) { *prior = k; break; }
-      *found = TRUE; return value;
+      *found = TRUE;
+      /* A path for a group with a member past 2 is opened to read, as CRuby
+         opens it, where a path for :out alone is written: it goes on as
+         `[path]`, which sp_process_open_redirect_array opens to read. */
+      if (sp_rbval_is_string(value) && *prior < 0) {
+        int past = 0;
+        for (sp_int i = 0, m = sp_poly_length(key); i < m && !past; i++)
+          past = sp_process_past_std_fd(sp_poly_arr_get(key, i)) > 2;
+        if (past) {
+          SP_GC_ROOT_RBVAL(value);
+          sp_PolyArray *one = sp_PolyArray_new();
+          SP_GC_ROOT(one);
+          sp_PolyArray_push(one, value);
+          return sp_box_poly_array(one);
+        }
+      }
+      return value;
     }
   }
   return sp_box_nil();
+}
+
+/* The open flags of a mode of a redirection to a file: an Integer as it
+   is, or "r", "w", "a" with "+" and the "b" and "t" that change nothing
+   here; -1 for another String. */
+static int sp_process_mode_flags(sp_RbVal mode) {
+  if (mode.tag == SP_TAG_INT) return (int)mode.v.i;
+  if (!sp_rbval_is_string(mode)) return -1;
+  const char *m = sp_rbval_string_bytes(mode);
+  int plus = 0;
+  for (const char *p = m + (*m ? 1 : 0); *p; p++) {
+    if (*p == '+') plus = 1;
+    else if (*p != 'b' && *p != 't') return -1;
+  }
+  switch (*m) {
+    case 'r': return plus ? O_RDWR : O_RDONLY;
+    case 'w': return (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC;
+    case 'a': return (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND;
+    default: return -1;
+  }
+}
+/* A standard stream sent to `[path]`, `[path, mode]` or `[path, mode,
+   perm]`: the file opened as File.open reads them, with the default of the
+   slot for no mode. The fd is this spawn's (owned[slot]). */
+int sp_process_open_redirect_array(sp_RbVal v, int slot, int *owned) {
+  sp_int n = sp_poly_length(v);
+  sp_RbVal path = sp_poly_arr_get(v, 0);
+  /* (`[path]` with no mode is opened to read, whatever the stream, as CRuby opens it) */
+  int flags = n > 1 ? sp_process_mode_flags(sp_poly_arr_get(v, 1)) : O_RDONLY;
+  sp_RbVal perm = n > 2 ? sp_poly_arr_get(v, 2) : sp_box_int(0644);
+  if (n > 3 || flags < 0 || perm.tag != SP_TAG_INT) sp_process_spawn_fail(owned, "ArgumentError", "wrong exec redirect action");
+  return sp_process_open_redirect_flags(sp_rbval_string_bytes(path), flags, (int)perm.v.i, slot, owned);
+}
+static void sp_process_past_std_push(sp_PolyArray *a, int dst, int kind, sp_int src, sp_RbVal path, int flags, int perm) {
+  sp_PolyArray_push(a, sp_box_int(dst));
+  sp_PolyArray_push(a, sp_box_int(kind));
+  sp_PolyArray_push(a, sp_box_int(src));
+  sp_PolyArray_push(a, path);
+  sp_PolyArray_push(a, sp_box_int(flags));
+  sp_PolyArray_push(a, sp_box_int(perm));
+}
+/* Process.spawn's redirections of the descriptors past 2, as slot 10 of the
+   options array of lib/sp_process.c reads them: six values for each
+   (the kinds are its SP_SPAWN_X_*: 0 a dup of a descriptor of this
+   process, 1 a close, 2 a dup of a descriptor of the child, 3 a file the
+   child opens). A key is an Integer past 2, an IO whose fileno is past 2,
+   or an Array with such a member. A value is an IO or an Integer (the
+   descriptor of this process), :close, [:child, :in|:out|:err|n], a path
+   (the child opens it to read, as CRuby does for a descriptor past 2), or
+   [path, mode] and [path, mode, perm]. The members of a group share one
+   open file: those after the first are dups of it in the child, of the
+   standard stream of the group when it has one. nil when the options have
+   no such key. */
+sp_RbVal sp_process_redirect_past_std(sp_RbVal opts) {
+  SP_GC_ROOT_RBVAL(opts);
+  if (sp_json_kind(opts) != 2) return sp_box_nil();
+  sp_PolyArray *a = NULL;
+  SP_GC_ROOT(a);
+  for (sp_int j = 0, n = sp_poly_length(opts); j < n; j++) {
+    sp_RbVal key, value;
+    sp_poly_hash_pair(opts, j, &key, &value);
+    SP_GC_ROOT_RBVAL(key);
+    SP_GC_ROOT_RBVAL(value);
+    int group = sp_rbval_is_array(key);
+    sp_int members = group ? sp_poly_length(key) : 1;
+    int first = -1;   /* the descriptor of the child the later members dup */
+    if (group)
+      for (sp_int i = 0; i < members && first < 0; i++) first = sp_process_redirect_slot(sp_poly_arr_get(key, i));
+    for (sp_int i = 0; i < members; i++) {
+      int dst = sp_process_past_std_fd(group ? sp_poly_arr_get(key, i) : key);
+      if (dst < 0) continue;
+      if (!a) a = sp_PolyArray_new();
+      /* (asked for each member, a later one of a group too, which takes no value of its own) */
+      sp_process_fd_range_box(value);
+      if (value.tag == SP_TAG_INT) sp_process_fd_range(value.v.i);
+      /* (each member of a group that is closed is closed: there is no file to share) */
+      int closes = value.tag == SP_TAG_SYM && value.v.i == sp_sym_intern("close");
+      if (first >= 0 && !closes) { sp_process_past_std_push(a, dst, 2, first, sp_box_nil(), 0, 0); continue; }
+      first = dst;
+      if (value.tag == SP_TAG_INT) {
+        sp_process_fd_range(value.v.i);
+        sp_process_past_std_push(a, dst, 0, value.v.i, sp_box_nil(), 0, 0);
+      }
+      else if (value.tag == SP_TAG_OBJ && value.cls_id == SP_BUILTIN_IO && value.v.p)
+        sp_process_past_std_push(a, dst, 0, sp_File_fileno((sp_File *)value.v.p), sp_box_nil(), 0, 0);
+      else if (value.tag == SP_TAG_SYM && value.v.i == sp_sym_intern("close"))
+        sp_process_past_std_push(a, dst, 1, -1, sp_box_nil(), 0, 0);
+      else if (sp_rbval_is_string(value)) sp_process_past_std_push(a, dst, 3, -1, value, O_RDONLY, 0644);
+      else if (sp_rbval_is_array(value)) {
+        sp_int vn = sp_poly_length(value);
+        sp_RbVal v0 = vn > 0 ? sp_poly_arr_get(value, 0) : sp_box_nil();
+        sp_RbVal v1 = vn > 1 ? sp_poly_arr_get(value, 1) : sp_box_nil();
+        if (vn == 2 && v0.tag == SP_TAG_SYM && v0.v.i == sp_sym_intern("child")) {
+          sp_process_fd_range_box(v1);
+          int c = sp_process_redirect_slot(v1);
+          if (c < 0) c = sp_process_past_std_fd(v1);
+          if (c < 0) sp_raise_cls("ArgumentError", "wrong exec redirect action");
+          sp_process_past_std_push(a, dst, 2, c, sp_box_nil(), 0, 0);
+        }
+        else if (vn >= 1 && vn <= 3 && sp_rbval_is_string(v0)) {
+          int flags = vn > 1 ? sp_process_mode_flags(v1) : O_RDONLY;
+          sp_RbVal v2 = vn > 2 ? sp_poly_arr_get(value, 2) : sp_box_int(0644);
+          if (flags < 0 || v2.tag != SP_TAG_INT) sp_raise_cls("ArgumentError", "wrong exec redirect action");
+          sp_process_past_std_push(a, dst, 3, -1, v0, flags, (int)v2.v.i);
+        }
+        else sp_raise_cls("ArgumentError", "wrong exec redirect action");
+      }
+      else sp_raise_cls("ArgumentError", "wrong exec redirect action");
+    }
+  }
+#if defined(_WIN32)
+  /* CreateProcess hands a child the three standard handles only. Said
+     here, before the generated program opens a file for a standard
+     stream: a refusal after that had truncated the file of `out:`. */
+  if (a) sp_raise_cls("NotImplementedError", "a redirection of a descriptor past 2 is unimplemented on this machine");
+#endif
+  return a ? sp_box_poly_array(a) : sp_box_nil();
 }
 
 /* What a user #to_int answered, reached through the generated bridge

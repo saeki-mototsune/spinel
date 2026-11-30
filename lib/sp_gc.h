@@ -734,6 +734,7 @@ extern sp_RbVal (*sp_obj_to_a_fn)(sp_RbVal);
    answers: installed when any instantiated class with an #each reaches
    Enumerable */
 extern sp_RbVal (*sp_obj_each_a_fn)(sp_RbVal);
+extern int (*sp_obj_yields_pair_fn)(sp_RbVal);   /* a program Enumerable whose each yields several values a step */
 /* #to_ary, the CONVERSION protocol -- distinct from to_a, the enumeration
    one: Kernel#Array asks to_ary first, and only a class that defines it
    answers here (#4187). */
@@ -779,6 +780,10 @@ extern const char *(*sp_obj_cls_name_fn)(int cls_id);
    scan-function table names it, -1 for a plain one. NULL in a program with
    no such class. */
 extern int (*sp_bsub_cls_fn)(sp_RbVal v);
+/* is program class cls_id a blank slate (class X < BasicObject) that lacks
+   method m: Object's universal names are not its (generated
+   sp_blank_slate_rt). NULL in a program with no such class. */
+extern int (*sp_blank_slate_fn)(int cls_id, const char *m);
 /* the class id Ruby sees for a user class id: a synthesized singleton class
    answers as the class it hides behind (generated sp_cls_visible) */
 extern int (*sp_cls_visible_fn)(int cls_id);

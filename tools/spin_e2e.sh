@@ -845,6 +845,32 @@ echo "$OUT" | grep -q "standalone.c is not named by \[package\] sources" ||
 echo "$OUT" | grep -q "cbits/helper.c is not named by \[package\] sources" ||
   fail "sources: the undeclared .c in a subdirectory was not reported"
 
+# An excluded directory is neither compiled nor reported, written with or
+# without a trailing slash.
+for ex in cbits cbits/; do
+  printf '[package]\nname = "excl"\nexclude = ["%s"]\n' "$ex" > spin.toml
+  OUT=$("$SPIN" run 2>&1) || fail "exclude $ex: did not build"
+  echo "$OUT" | grep -q "cbits/helper.c" && fail "exclude $ex: the excluded directory's .c was reported"
+done
+printf '[package]\nname = "excl"\nsources = ["./cbits/*.c"]\nexclude = ["./cbits/helper.c"]\n' > spin.toml
+OUT=$("$SPIN" run 2>&1) || fail "exclude ./cbits/helper.c: did not build"
+echo "$OUT" | grep -q "^cc .*helper.c$" && fail "exclude ./cbits/helper.c: the excluded source was compiled"
+echo "$OUT" | grep -q "matched no .c file" && fail "exclude ./cbits/helper.c: a glob whose matches are all excluded was reported as empty"
+# An excluded directory also removes the sources declared under it, and
+# leaves a sibling whose name starts with the same letters.
+mkdir -p cbits2
+printf 'int cbits2_unused(void) { return 8; }\n' > cbits2/other.c
+n=0
+for ex in cbits cbits/; do
+  n=$((n + 1))
+  rm -rf build
+  printf '[package]\nname = "excl"\nsources = ["cbits/*.c", "cbits2/*.c"]\nexclude = ["%s"]\n' "$ex" > spin.toml
+  OUT=$(XDG_CACHE_HOME="$WORK/cache-sibling$n" "$SPIN" run 2>&1) || fail "exclude $ex with sources: did not build"
+  echo "$OUT" | grep -q "^cc .*helper.c$" && fail "exclude $ex: a source declared under the excluded directory was compiled"
+  echo "$OUT" | grep -q "^cc .*other.c$" || fail "exclude $ex: the sibling directory cbits2 was excluded"
+done
+rm -rf cbits2
+
 # A glob is allowed -- it is the old behaviour, and the author owns it. What it
 # picks up beyond the sources is `exclude`'s job: that field now subtracts from
 # what `sources` named rather than from everything present.
@@ -1267,5 +1293,78 @@ REQGATEEOF
 "$SPIN" build >/dev/null 2>&1 ||
   fail "reqgate: spin build refused a Kernel.require in a dead RUBY_ENGINE branch"
 expect "reqgate: the dead Kernel.require's branch never runs" "spinel" "$("$SPIN" run 2>&1 | tail -1)"
+
+# --- a git dependency's pin follows its manifest: moving `ref` from one tag to
+# the next, or the dependency to another URL, is resolved again on `spin lock`,
+# where the lock used to keep the old tag's commit until it was deleted. An
+# unchanged ref keeps its pin when the tag it named has since moved. ---------
+cd "$WORK"
+mkdir refgem
+cd refgem
+git init -q
+printf '[package]\nname = "refgem"\nversion = "1.0.0"\n' > spin.toml
+printf 'module Refgem\n  def self.which = "one"\nend\n' > refgem.rb
+git add spin.toml refgem.rb
+git -c user.email=spin@e2e -c user.name=spin-e2e commit -qm one
+git tag v1
+printf '[package]\nname = "refgem"\nversion = "2.0.0"\n' > spin.toml
+printf 'module Refgem\n  def self.which = "two"\nend\n' > refgem.rb
+git -c user.email=spin@e2e -c user.name=spin-e2e commit -qam two
+git tag v2
+REF_V1=$(git rev-parse v1)
+REF_V2=$(git rev-parse v2)
+cd "$WORK"
+"$SPIN" new refapp >/dev/null || fail "refapp: new refapp"
+cd refapp
+printf 'require "refgem"\nputs Refgem.which\n' > bin/refapp.rb
+printf '[dependencies]\nrefgem = { git = "file://%s/refgem", ref = "v1" }\n' "$WORK" > spin.toml
+"$SPIN" lock >/dev/null 2>&1 || fail "refapp: lock at v1"
+grep -q "^ref = \"$REF_V1\"$" spin.lock || fail "refapp: the lock does not pin v1"
+grep -q '^requested = "v1"$' spin.lock || fail "refapp: the lock does not record the ref it answers"
+printf '[dependencies]\nrefgem = { git = "file://%s/refgem", ref = "v2" }\n' "$WORK" > spin.toml
+"$SPIN" lock >/dev/null 2>&1 || fail "refapp: lock at v2"
+grep -q "^ref = \"$REF_V2\"$" spin.lock || fail "refapp: moving ref to v2 kept the v1 pin"
+expect "refapp: the build takes the new ref" "two" "$("$SPIN" run 2>&1 | tail -1)"
+# offline, a ref changed since the lock is refused, not resolved to the
+# vendored copy of the old pin
+"$SPIN" vendor >/dev/null 2>&1 || fail "refapp: vendor at v2"
+printf '[dependencies]\nrefgem = { git = "file://%s/refgem", ref = "v1" }\n' "$WORK" > spin.toml
+OUT=$(SPIN_OFFLINE=1 "$SPIN" lock 2>&1) && fail "refapp: offline lock took a changed ref"
+echo "$OUT" | grep -q "ref changed since spin.lock" || fail "refapp: offline refusal does not say why: $OUT"
+grep -q "^ref = \"$REF_V2\"$" spin.lock || fail "refapp: the refused offline lock rewrote spin.lock"
+printf '[dependencies]\nrefgem = { git = "file://%s/refgem", ref = "v2" }\n' "$WORK" > spin.toml
+# the same ref with the tag moved behind it: the pin stays
+( cd "$WORK/refgem" && git tag -f v2 "$REF_V1" >/dev/null 2>&1 )
+"$SPIN" lock >/dev/null 2>&1 || fail "refapp: relock at a moved v2"
+grep -q "^ref = \"$REF_V2\"$" spin.lock || fail "refapp: an unchanged ref lost its pin"
+
+# --- a test edit is no input of an executable: touching test/*.rb leaves
+# `spin build` up to date, where a bin/*.rb edit rebuilds. A private copy of
+# the toolchain, its files dated 2000 (as the runtime freshness case has):
+# the live one's archives move under a gate that builds beside this script,
+# and a build is stale by them.
+cd "$WORK"
+TE_BIN="$WORK/te-toolchain"
+[ "$layout" = installed ] || TE_BIN="$TE_BIN/bin"
+mkdir -p "$TE_BIN"
+cp "$SPIN" "$TE_BIN/spin"
+cp "$COMPILER" "$TE_BIN/spinel"
+cp -R "$TOOLCHAIN/lib" "$WORK/te-toolchain/lib"
+cp -R "$TOOLCHAIN/builtins" "$WORK/te-toolchain/builtins"
+find "$WORK/te-toolchain" -type f -exec touch -t 200001010000 {} +
+"$TE_BIN/spin" new testedit >/dev/null || fail "testedit: new testedit"
+cd testedit
+mkdir -p test
+printf 'puts "ok"\n' > test/testedit_test.rb
+# (the freshness compares whole seconds: the first build in the second the
+# sources were written is stale by its own inputs)
+sleep 1.1
+"$TE_BIN/spin" build >/dev/null 2>&1 || fail "testedit: first build"
+sleep 1.1; touch test/testedit_test.rb
+OUT=$("$TE_BIN/spin" build 2>&1 | tail -1)
+case "$OUT" in *"(up to date)"*) ;; *) fail "testedit: a test edit rebuilt the executable: $OUT" ;; esac
+sleep 1.1; touch bin/testedit.rb
+OUT=$("$TE_BIN/spin" build 2>&1 | tail -1)
+case "$OUT" in *"(up to date)"*) fail "testedit: a bin edit did not rebuild" ;; esac
 
 echo "spin-e2e: ALL GREEN"

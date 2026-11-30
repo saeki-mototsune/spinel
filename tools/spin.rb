@@ -398,8 +398,9 @@ end
 # had no way to keep it out (#4105).
 #
 # The globs are expanded here rather than matched at each candidate, so
-# path_excluded? stays an exact compare, and naming a directory prunes its
-# whole subtree (collect_c consults it before it recurses).
+# path_excluded? compares a path with each entry and the paths under it, and
+# naming a directory prunes its whole subtree (collect_c consults it before it
+# recurses, native_sources for each declared file).
 def native_excludes(dir)
   mf = File.join(dir, "spin.toml")
   return "" unless File.exist?(mf)
@@ -418,14 +419,15 @@ def native_excludes(dir)
     next if g == ""
     Dir.glob(File.join(dir, g)).each do |hit|
       out += "\n" unless out == ""
-      out += hit
+      out += File.expand_path(hit)
     end
   end
   out
 end
 
 def path_excluded?(p2, excl)
-  excl.split("\n").each { |x| return true if x != "" && p2 == x }
+  full = File.expand_path(p2)
+  excl.split("\n").each { |x| return true if x != "" && (full == x || full.start_with?(x + "/")) }
   false
 end
 
@@ -484,8 +486,9 @@ end
 # halves of a package are declared: `.rb` by being required, `.c` by being
 # listed. No `sources` key means the package carries no C.
 #
-# Globs are allowed and expanded here, so `path_excluded?` and the undeclared
-# census below stay exact compares. `*.c` is deliberately expressible: it is the
+# Globs are allowed and expanded here, so `path_excluded?` compares a path with
+# each entry and the paths under it, and the undeclared census below is an exact
+# compare. `*.c` is deliberately expressible: it is the
 # old behaviour, minus spinel's own output, which the banner check still removes
 # whether or not a glob matched it -- an allow-list cannot recognise a generated
 # file that landed under a name the author declared.
@@ -500,8 +503,8 @@ def native_sources(dir, excl)
     Dir.glob(File.join(dir, g)).each do |p2|
       next if File.directory?(p2)
       next unless p2.end_with?(".c")
-      next if path_excluded?(p2, excl)
       hits += 1
+      next if path_excluded?(p2, excl)
       if spinel_emitted_c?(p2)
         $spin_emitted_c += p2 + "\n"
       else
@@ -1128,8 +1131,29 @@ def resolve_deps(root, offline)
         queue.push(d2)
       elsif url != ""
         want = lock.get("lock." + dep, "ref")
+        # The pin is the commit the manifest asked for when it was locked. A
+        # manifest whose git URL or ref has changed since asks for another,
+        # so the pin is dropped and the dependency resolved again, as an index
+        # pin outside its constraint is reselected below: bumping `ref` from
+        # one tag to the next used to keep the old tag's commit until
+        # spin.lock was deleted. A lock written before `requested` was
+        # recorded keeps its pin unless the URL changed.
+        moved = false
+        if want != ""
+          lt = "lock." + dep
+          moved = lock.get(lt, "git") != url
+          moved = true if lock.table_keys(lt).include?("requested") && lock.get(lt, "requested") != ref
+          if moved
+            $stderr.puts "spin: spin.lock pins " + dep + " for another git source or ref; resolving it again"
+            want = ""
+          end
+        end
         rec = ""
         if offline
+          # Offline nothing can say which commit the new ref names, and the
+          # vendored copy is the old pin's: resolving it there would lock
+          # that copy under the new ref. So a moved pin is refused offline.
+          spin_die("--offline: " + dep + "'s git source or ref changed since spin.lock; resolve it online first (spin lock)") if moved
           hit = ""
           Dir.glob(cache_packages_dir + "/" + dep + "-*").each do |h|
             st = File.join(h, ".spin-sha")
@@ -1147,7 +1171,7 @@ def resolve_deps(root, offline)
         # want may be "" (no spin.lock yet): split drops the trailing empty
         # field, so read the SHA defensively rather than trusting parts[2].
         sha = parts.length > 2 ? parts[2] : ""
-        out += dep + "\t" + parts[0] + "\t" + parts[1] + "\tgit\t" + url + "\x01" + sha + "\n"
+        out += dep + "\t" + parts[0] + "\t" + parts[1] + "\tgit\t" + url + "\x01" + sha + "\x01" + ref + "\n"
         queue.push(parts[0])
       else
         # a plain string value is an index constraint: foo = "~> 1.2" / "*";
@@ -1430,12 +1454,14 @@ end
 # --- staleness (newest input mtime vs output mtime) --------------------------
 
 # Return the newest source/configuration mtime, excluding generated, vendored,
-# and hidden directories from the recursive project scan.
-def newest_mtime(dir, newest)
+# and hidden directories from the recursive project scan. `skip` names a
+# child of dir left out: the project's test/ for an executable, which no
+# bin/*.rb requires (a test edit rebuilt every executable).
+def newest_mtime(dir, newest, skip = nil)
   Dir.children(dir).each do |e|
     next if e.start_with?(".")   # .git and friends
     p2 = File.join(dir, e)
-    next if e == "build" || e == "vendor"
+    next if e == "build" || e == "vendor" || e == skip
     if File.directory?(p2)
       newest = newest_mtime(p2, newest)
     elsif e.end_with?(".rb") || e.end_with?(".rbs") || e.end_with?(".c") || e.end_with?(".h") || e == "spin.toml"
@@ -1468,8 +1494,10 @@ end
 
 # Return the newest project, dependency, compiler, or runtime archive mtime
 # so build and test caches invalidate after runtime-only toolchain updates.
-def inputs_mtime(prj)
-  newest = newest_mtime(prj.root, 0)
+# The executables' inputs leave the project's test/ out (tests: false); the
+# test binaries' take it.
+def inputs_mtime(prj, tests: true)
+  newest = newest_mtime(prj.root, 0, tests ? nil : "test")
   prj.dep_paths.each { |d| newest = newest_mtime(d, newest) }
   # Runtime-only changes relink the archives without changing the compiler.
   # Use the same prerequisites we hand external builds through flags --deps.
@@ -1912,7 +1940,7 @@ def cmd_build(prj, targets, extra)
   bins = prj.bins
   spin_die("no bin/*.rb executables to build (a library is exercised via `spin test`)") if bins.empty?
   targets = bins if targets.empty?
-  need = inputs_mtime(prj)
+  need = inputs_mtime(prj, tests: false)
   # Declared native builds run first (vendor/ is excluded from the mtime
   # sweep, so a rebuilt artifact's own mtime is what re-triggers the link).
   prj.native_build_libs.split("\n").each do |l|
@@ -2092,6 +2120,9 @@ def lock_from_records(prj)
     if f[3] == "git" || f[3] == "index"
       us = f[4].split("\x01")
       lines.push("git = \"" + us[0] + "\"\nref = \"" + us[1] + "\"\n")
+      # the manifest's ref the pin answers, "" for the default branch; split
+      # drops a trailing empty field, so it is read defensively
+      lines.push("requested = \"" + (us.length > 2 ? us[2] : "") + "\"\n") if f[3] == "git"
     else
       lines.push("path = \"" + f[4] + "\"\n")
     end

@@ -957,6 +957,18 @@ int repr_string_iterator_handle(Compiler *c, int node) {
          cplan_user(c, node).dispatch == CP_NONE;
 }
 
+/* A boxed receiver's call whose planned target is a class nothing constructs: the dispatch builds no
+   class arm for it (compute_instantiated), so the builtin row answers alone and its String is the builtin's.
+   (cplan_poly_arms lists the class arms only: none at all is that case too.) */
+static int repr_boxed_call_no_user_arm(Compiler *c, int v) {
+  int r = nt_ref(c->nt, v, "receiver");
+  if (r < 0 || comp_ntype(c, r) != TY_POLY) return 0;
+  const PolyPlan p = cplan_poly_arms(c, v);
+  for (int i = 0; i < p.n; i++)
+    if (p.arm[i].kind != PA_BUILTIN && p.arm[i].kind != PA_TRIAL) return 0;
+  return 1;
+}
+
 /* A call with a native String result has an object to pass to its caller.
    Reflection keeps its callee's signature. A setter expression selects its
    argument independently of what the invoked method returns. */
@@ -988,9 +1000,14 @@ int repr_native_call_handle(Compiler *c, int v) {
     const char *name = nt_str(nt, v, "name");
     if (r >= 0 && comp_ntype(c, r) == TY_POLY && !user_defines_or_reads(c, name)) return 0;
   }
-  if (plan.dispatch == CP_DIRECT && plan.mi >= 0)
+  /* (...unless the planned target is main's own method: it is no class's
+     arm, and the dispatch's default calls it, a `send(:shout)` reaching a
+     top-level def; its String is the method's handle) */
+  int main_target = plan.mi >= 0 && plan.mi < c->nscopes && c->scopes[plan.mi].class_id < 0 && !c->scopes[plan.mi].is_cmethod;
+  int user = plan.dispatch != CP_NONE && !(k == NK_CallNode && !main_target && repr_boxed_call_no_user_arm(c, v));
+  if (user && plan.dispatch == CP_DIRECT && plan.mi >= 0)
     return repr_method_ret_storage(&c->scopes[plan.mi]) == TY_STRBUF;
-  if (plan.dispatch != CP_SWITCH && plan.dispatch != CP_PER_ARM) {
+  if (!user || (plan.dispatch != CP_SWITCH && plan.dispatch != CP_PER_ARM)) {
     if (repr_native_string_reader(c, v)) return 1;
     return k == NK_CallNode ? repr_string_iterator_handle(c, v) || repr_boxed_native_handle(c, v)
                             : cplan_builtin_handle_row(c, v) || repr_super_native_keeps(c, v);
@@ -1648,6 +1665,11 @@ int repr_coerce_text_form(Compiler *c, int node, TyKind from, TyKind slot, int h
   if (slot == TY_POLY) return CF_BOX;
   if (from == TY_VOID || from == TY_NIL) return CF_NIL_SENT;
   if (slot == TY_BIGINT && from == TY_INT) return CF_INT2BIG;
+  if (slot == TY_EXCEPTION && ty_is_object(from)) {
+    int cid = ty_object_class(from);
+    if (cid >= 0 && cid < c->nclasses && !c->classes[cid].is_value_type && class_is_exc_subclass(c, cid))
+      return CF_EXC_UP;
+  }
   if (how == CO_HOLD && repr_hash_widen_ok(c, node, from, slot)) return CF_HASH_WIDEN;
   if (how == CO_HOLD && repr_array_widen_ok(c, node, from, slot)) return CF_ARRAY_WIDEN;
   if (how == CO_CONVERT && slot == TY_FLOAT && (from == TY_BIGINT || from == TY_RATIONAL))
@@ -1688,7 +1710,7 @@ int repr_coerce_form(Compiler *c, int node, TyKind slot, int how) {
 
 const char *repr_coerce_form_name(int form) {
   static const char *const names[CF__COUNT] = {
-    "FIT", "BOX", "EMPTY_LIT", "NIL_SENT", "INT2BIG", "POLY_RHS", "CHECKED_UNBOX", "STRBUF_HANDLE",
+    "FIT", "BOX", "EMPTY_LIT", "NIL_SENT", "INT2BIG", "EXC_UP", "POLY_RHS", "CHECKED_UNBOX", "STRBUF_HANDLE",
     "HASH_WIDEN", "ARRAY_WIDEN", "CONVERT", "REFUSE",
   };
   return form >= 0 && form < CF__COUNT ? names[form] : "?";

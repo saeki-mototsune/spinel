@@ -389,12 +389,17 @@ no_gsub_enum:
        non-poly (string) receiver keeps the direct negated-match emit. */
     if (are >= 0 && sp_streq(name, "!~") && rpoly) {
       int tv = ++g_tmp;
+      /* (the answer is a C truth value; where the call's slot is boxed, as a
+         condition read through sp_poly_truthy is, it is boxed, as match? is) */
+      int boxed = repr_of(c, id).kind == RK_BOXED;
+      if (boxed) buf_puts(b, "sp_box_bool(");
       buf_printf(b, "({ sp_RbVal _t%d = ", tv); emit_expr(c, recv, b);
-      buf_printf(b, "; (sp_rbval_is_string(_t%d) ? sp_re_match(sp_re_pat_%d, sp_rbval_string_bytes(_t%d)) < 0"
+      buf_printf(b, "; (sp_bool)(sp_rbval_is_string(_t%d) ? sp_re_match(sp_re_pat_%d, sp_rbval_string_bytes(_t%d)) < 0"
                     " : _t%d.tag == SP_TAG_SYM ? sp_re_match(sp_re_pat_%d, sp_sym_to_s((sp_sym)_t%d.v.i)) < 0"
                     " : _t%d.tag == SP_TAG_NIL ? 1"
                     " : (sp_raise_nomethod(sp_nomethod_msg(\"=~\", _t%d)), 0)); })",
                  tv, are, tv, tv, are, tv, tv, tv);
+      if (boxed) buf_puts(b, ")");
       return 1;
     }
     if (are >= 0 && sp_streq(name, "!~")) {
@@ -680,12 +685,16 @@ no_gsub_enum:
                sp_re_match's const char * slot. */
             if (rt == TY_POLY) {
               int tv = ++g_tmp;
+              /* (boxed where the call's slot is, as the literal pattern's arm) */
+              int boxed = repr_of(c, id).kind == RK_BOXED;
+              if (boxed) buf_puts(b, "sp_box_bool(");
               buf_printf(b, "({ sp_RbVal _t%d = ", tv); emit_expr(c, recv, b);
-              buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); (sp_rbval_is_string(_t%d) ? sp_re_match(%s, sp_rbval_string_bytes(_t%d)) < 0"
+              buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); (sp_bool)(sp_rbval_is_string(_t%d) ? sp_re_match(%s, sp_rbval_string_bytes(_t%d)) < 0"
                             " : _t%d.tag == SP_TAG_SYM ? sp_re_match(%s, sp_sym_to_s((sp_sym)_t%d.v.i)) < 0"
                             " : _t%d.tag == SP_TAG_NIL ? 1"
                             " : (sp_raise_nomethod(sp_nomethod_msg(\"=~\", _t%d)), 0)); })",
                          tv, tv, rp.p, tv, tv, rp.p, tv, tv, tv);
+              if (boxed) buf_puts(b, ")");
               free(rp.p); return 1;
             }
             buf_printf(b, "(sp_re_match(%s, ", rp.p); emit_expr(c, recv, b); buf_puts(b, ") < 0)");
@@ -1317,6 +1326,8 @@ int emit_call_symbol_bool_string_arms(Compiler *c, int id, Buf *b, const NodeTab
       buf_printf(b, "for (sp_int _t%d = 0; _t%d < sp_IntArray_length(_t%d); _t%d++) { ", ti, ti, tc, ti);
       if (p0) {
         if (p0_box_poly_ech) buf_printf(b, "lv_%s = sp_box_int(sp_IntArray_get(_t%d, _t%d)); ", p0, tc, ti);
+        /* (a slot that holds its nil takes the Integer as its oint) */
+        else if (clv_ech && slot_is_oint(clv_ech)) buf_printf(b, "lv_%s = sp_oint_of(sp_IntArray_get(_t%d, _t%d)); ", p0, tc, ti);
         else buf_printf(b, "lv_%s = sp_IntArray_get(_t%d, _t%d); ", p0, tc, ti);
       }
     }
@@ -1324,6 +1335,7 @@ int emit_call_symbol_bool_string_arms(Compiler *c, int id, Buf *b, const NodeTab
       buf_printf(b, "for (sp_int _t%d = 0; _t%d < (sp_int)sp_str_byte_len(_t%d); _t%d++) { ", ti, ti, ts, ti);
       if (p0) {
         if (p0_box_poly_ech) buf_printf(b, "lv_%s = sp_box_int((unsigned char)_t%d[_t%d]); ", p0, ts, ti);
+        else if (clv_ech && slot_is_oint(clv_ech)) buf_printf(b, "lv_%s = sp_oint_of((unsigned char)_t%d[_t%d]); ", p0, ts, ti);
         else buf_printf(b, "lv_%s = (unsigned char)_t%d[_t%d]; ", p0, ts, ti);
       }
     }

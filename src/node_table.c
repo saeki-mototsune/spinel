@@ -169,6 +169,9 @@ static void nt_set_origin(NodeTable *nt, int node, int from, char how, int a) {
   x->pass = nt_pass_hash(nt);
   x->k = nt_count_next(nt, x->pass, from, how, a);
 }
+void nt_origin_set(NodeTable *nt, int node, int from, char how, int a) {
+  if (nt->orig_lo && node >= nt->orig_lo) nt_set_origin(nt, node, from, how, a);
+}
 /* `child` linked under `parent`: the first link of a node appended since
    nt_track_origins is where it came from */
 static void nt_place(NodeTable *nt, int parent, int child, char how, int a) {
@@ -209,7 +212,9 @@ static void par_cover(NodeTable *nt) {
   free(nt->par_nref);
   nt->par = p; nt->par_nref = r; nt->par_cap = cap;
 }
+static void nt_elab_touch(NodeTable *nt, int id);
 static void par_link(NodeTable *nt, int parent, int child) {
+  if (child >= 0 && child < nt->elab_mark && parent >= nt->elab_mark) nt->elab_adopted = 1;
   if (!nt->par || child < 0) return;
   if (child >= nt->count) { if (!nt->par_ahead || child < nt->par_ahead) nt->par_ahead = child; return; }
   nt->par_nref[child]++;
@@ -254,6 +259,9 @@ static int par_int_cmp(const void *a, const void *b) { int x = *(const int *)a, 
 /* id's list `was` is `now` (already written): a list rewritten mostly keeps
    its entries, so only the ones it gained or lost move */
 static void par_relist(NodeTable *nt, int id, const int *was, int wn, const int *now, int n) {
+  /* (an appended node taking a placed one, whether or not a parent map is kept) */
+  if (id >= nt->elab_mark)
+    for (int e = 0; e < n; e++) if (now[e] >= 0 && now[e] < nt->elab_mark) nt->elab_adopted = 1;
   if (!nt->par || (!wn && !n)) return;
   int *o = nt_alloc(sizeof(int) * ((size_t)wn + (size_t)n + 1)), *w = o + wn;
   if (wn) memcpy(o, was, sizeof(int) * (size_t)wn);
@@ -277,6 +285,7 @@ static void par_relist(NodeTable *nt, int id, const int *was, int wn, const int 
 }
 
 void nt_truncate(NodeTable *nt, int count) {
+  if (count < nt->elab_mark) nt->elab_touched = 1;
   if (count < 0 || count >= nt->count) return;
   /* (the dropped nodes' slots counted toward the nodes they held) */
   par_drop(nt);
@@ -285,6 +294,7 @@ void nt_truncate(NodeTable *nt, int count) {
 }
 
 void nt_parents_moved(NodeTable *nt, int parent, int old, int with) {
+  nt_elab_touch(nt, parent);
   if (old == with) return;
   par_link(nt, parent, with);
   par_unlink(nt, parent, old);
@@ -323,10 +333,21 @@ NodeTable *nt_new_table(void) {
    below the mark an index was built to (low_mark). */
 static void nt_low_touch(NodeTable *nt, int id) {
   if (id < nt->low_mark) nt->low_touched = 1;
+  nt_elab_touch(nt, id);
 }
 void nt_low_watch(NodeTable *nt) {
   nt->low_mark = nt->count;
   nt->low_touched = 0;
+}
+void nt_elab_watch(NodeTable *nt) {
+  nt->elab_mark = nt->count;
+  nt->elab_touched = nt->elab_adopted = 0;
+  /* (a record built while a swap is open places the swapped-in tree, which its restore takes back unseen) */
+  if (nt->elab_open) nt->elab_built_open = 1;
+}
+/* an edit of node id (one nt_low_touch does not see: an int, a ref or an array field), outside a swap */
+static void nt_elab_touch(NodeTable *nt, int id) {
+  if (id < nt->elab_mark && !nt->elab_swaps) nt->elab_touched = 1;
 }
 
 /* The node at `id`, the table first extended to it; the slots it grows by
@@ -810,6 +831,7 @@ void nt_node_restore_str(NodeTable *nt, int id, const char *key, char *held) {
 }
 
 void nt_node_set_int(NodeTable *nt, int id, const char *key, long long val) {
+  nt_elab_touch(nt, id);
   SpNode *nd = (SpNode *)node_at(nt, id);
   if (!nd) return;
   int ps = nt_pos_slot(key);
@@ -829,6 +851,7 @@ void nt_node_set_int(NodeTable *nt, int id, const char *key, long long val) {
 }
 
 void nt_node_set_ref(NodeTable *nt, int id, const char *key, int child) {
+  nt_elab_touch(nt, id);
   SpNode *nd = (SpNode *)node_at(nt, id);
   if (!nd) return;
   for (int j = 0; j < nd->nr; j++)
@@ -843,7 +866,46 @@ void nt_node_set_ref(NodeTable *nt, int id, const char *key, int child) {
   par_link(nt, id, child);
 }
 
+int *nt_node_swap_arr(NodeTable *nt, int id, const char *key, const int *ids, int n, int *old_n) {
+  int m = 0;
+  const int *cur = nt_arr(nt, id, key, &m);
+  int *held = malloc(sizeof(int) * (size_t)(m ? m : 1));
+  if (!held) nt_oom();
+  if (m) memcpy(held, cur, sizeof(int) * (size_t)m);
+  *old_n = m;
+  for (int k = 0; k < m; k++) {
+    int kept = 0;
+    for (int j = 0; j < n && !kept; j++) kept = ids[j] == held[k];
+    if (kept) continue;
+    if (nt->nelab_out == nt->celab_out) {
+      nt->celab_out = nt->celab_out ? 2 * nt->celab_out : 8;
+      nt->elab_out = realloc(nt->elab_out, sizeof(int) * (size_t)nt->celab_out);
+      if (!nt->elab_out) nt_oom();
+    }
+    nt->elab_out[nt->nelab_out++] = held[k];
+  }
+  nt->elab_swaps++;   /* (this edit alone is no edit of the record's nodes) */
+  nt_node_set_arr(nt, id, key, ids, n);
+  nt->elab_swaps--;
+  nt->elab_open++;
+  return held;
+}
+void nt_node_restore_arr(NodeTable *nt, int id, const char *key, int *held, int n) {
+  for (int k = 0; k < n; k++)
+    for (int i = nt->nelab_out - 1; i >= 0; i--)
+      if (nt->elab_out[i] == held[k]) { nt->elab_out[i] = nt->elab_out[--nt->nelab_out]; break; }
+  nt->elab_swaps++;
+  nt_node_set_arr(nt, id, key, held, n);
+  nt->elab_swaps--;
+  if (nt->elab_open > 0) nt->elab_open--;
+  if (nt->elab_built_open) {
+    nt->elab_touched = 1;
+    if (!nt->elab_open) nt->elab_built_open = 0;
+  }
+  free(held);
+}
 void nt_node_set_arr(NodeTable *nt, int id, const char *key, const int *ids, int n) {
+  nt_elab_touch(nt, id);
   SpNode *nd = (SpNode *)node_at(nt, id);
   if (!nd) return;
   nt->edits++;
@@ -909,6 +971,7 @@ int nt_autoload_named(const NodeTable *nt, const char *name) {
 }
 
 void nt_free(NodeTable *nt) {
+  if (nt) free(nt->elab_out);
   if (!nt) return;
   for (int k = 0; k < nt->count; k++) {
     SpNode *nd = &nt->nodes[k];
@@ -1225,6 +1288,7 @@ static int nt_is_decl_scope(NodeKind k) {
          k == NK_ModuleNode || k == NK_SingletonClassNode;
 }
 void nt_swap_nodes(NodeTable *nt, int a, int b) {
+  nt_elab_touch(nt, a); nt_elab_touch(nt, b);
   if (a < 0 || b < 0 || a >= nt->count || b >= nt->count || a == b) return;
   SpNode t = nt->nodes[a];
   nt->nodes[a] = nt->nodes[b];
@@ -1256,44 +1320,6 @@ unsigned nt_kind_gen(const NodeTable *nt, NodeKind k) {
   return w->kind_gen[k];
 }
 
-
-/* Renumber the table's nodes: order[k] is the id node k had. Every field
-   that holds a node id moves with it: the refs, the arrays, the root and
-   the int fields the parse writes that hold a node id: a local's decl, node_bi (the
-   builtin node a builtins/ node counts from, plus one) and a root's load_by
-   (the LoadNode that first runs its file). */
-void nt_renumber(NodeTable *nt, const int *order) {
-  int n = nt->count;
-  int *perm = malloc(sizeof(int) * (size_t)(n ? n : 1));
-  SpNode *nodes = malloc(sizeof(SpNode) * (size_t)(nt->node_cap ? nt->node_cap : 1));
-  if (!perm || !nodes) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
-  for (int k = 0; k < n; k++) perm[order[k]] = k;
-  for (int k = 0; k < n; k++) nodes[k] = nt->nodes[order[k]];
-  for (int k = n; k < nt->node_cap; k++) nodes[k] = nt->nodes[k];
-  for (int k = 0; k < n; k++) {
-    SpNode *nd = &nodes[k];
-    for (int j = 0; j < nd->nr; j++) if (nd->r[j].ref >= 0 && nd->r[j].ref < n) nd->r[j].ref = perm[nd->r[j].ref];
-    for (int j = 0; j < nd->na; j++)
-      for (int q = 0; q < nd->a[j].n; q++) if (nd->a[j].ids[q] >= 0 && nd->a[j].ids[q] < n) nd->a[j].ids[q] = perm[nd->a[j].ids[q]];
-    if (((nd->posmask >> 3) & 1) && nd->pos[3] > 0 && nd->pos[3] <= n) nd->pos[3] = perm[nd->pos[3] - 1] + 1;
-    for (int j = 0; j < nd->ni; j++) {
-      if (sp_streq(nd->i[j].key, "node_bi") && nd->i[j].val > 0 && nd->i[j].val <= n) nd->i[j].val = perm[nd->i[j].val - 1] + 1;
-      if ((sp_streq(nd->i[j].key, "load_by") || sp_streq(nd->i[j].key, "decl")) && nd->i[j].val >= 0 && nd->i[j].val < n) nd->i[j].val = perm[nd->i[j].val];
-    }
-  }
-  free(nt->nodes);
-  nt->nodes = nodes;
-  if (nt->root_id >= 0 && nt->root_id < n) nt->root_id = perm[nt->root_id];
-  for (int f = 0; f < nt->nfile_roots; f++)
-    if (nt->file_roots[f] >= 0 && nt->file_roots[f] < n) nt->file_roots[f] = perm[nt->file_roots[f]];
-  for (int i = 0; i < nt->nautoloads; i++) nt->autoloads[i].node = perm[nt->autoloads[i].node];
-  free(perm);
-  nt->version++; nt->edits++;
-  if (nt->low_mark > 0) nt->low_touched = 1;   /* (every id moved) */
-  par_drop(nt);
-  nki_drop(nt);   /* the ids of each kind moved */
-  free(nt->aux); nt->aux = NULL; nt->aux_cap = 0;   /* and so did each one's entry */
-}
 
 int nt_set_str(NodeTable *nt, int id, const char *key, const char *val) {
   SpNode *nd = (SpNode *)node_at(nt, id);

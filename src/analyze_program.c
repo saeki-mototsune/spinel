@@ -643,6 +643,27 @@ static int prog_evals_text_in(const NodeTable *nt, int id, int depth) {
 static int prog_body_evals_text(const NodeTable *nt, int def) {
   return def >= 0 && nt_kind(nt, def) == NK_DefNode && prog_evals_text_in(nt, nt_ref(nt, def, "body"), 0);
 }
+/* Does def `def` hold a define_method whose name it cannot read, which the
+   scope walk made the documented refusal (it keeps what the call was in
+   dm_name, analyze_scope.c)? The macro form expands such a call for no
+   name, so a body's call of the def is no declaration it stands for: it
+   runs, and the refusal is raised where CRuby would define the method. */
+static int prog_unread_definer_in(const NodeTable *nt, int n, int depth) {
+  if (n < 0 || depth > 64) return 0;
+  if (nt_kind(nt, n) == NK_DefNode || nt_kind(nt, n) == NK_ClassNode || nt_kind(nt, n) == NK_ModuleNode) return 0;
+  if (nt_kind(nt, n) == NK_CallNode && nt_str(nt, n, "dm_name")) return 1;
+  for (int i = 0, nr = nt_num_refs(nt, n); i < nr; i++)
+    if (prog_unread_definer_in(nt, nt_ref_at(nt, n, i), depth + 1)) return 1;
+  for (int i = 0, na = nt_num_arrs(nt, n); i < na; i++) {
+    int k = 0;
+    const int *v = nt_arr_at(nt, n, i, &k);
+    for (int j = 0; j < k; j++) if (prog_unread_definer_in(nt, v[j], depth + 1)) return 1;
+  }
+  return 0;
+}
+static int prog_body_unread_definer(const NodeTable *nt, int def) {
+  return def >= 0 && nt_kind(nt, def) == NK_DefNode && prog_unread_definer_in(nt, nt_ref(nt, def, "body"), 0);
+}
 
 /* A registration runs where its ordinary call stands, including in a body
    whose bare calls otherwise default to declarations. */
@@ -669,13 +690,14 @@ int prog_stmt_call_executable(Compiler *c, int id, int ci) {
      lookup on self goes on through the class of a class, whose body
      evaluates a String (`module_eval("def #{name} = ...")`): skipped, the
      methods it writes were missing where nothing expanded it (a module's
-     body under the graph model, ct_macro_form), and the call now runs
+     body, ct_macro_form), and the call now runs
      there, refused as its eval is */
   for (int u = 0; !is_user && cn && ci >= 0 && u < 2; u++) {
     if (u == 0 && comp_class_is_module(c, &c->classes[ci])) continue;
     int k = comp_builtin_class_named(c, u == 0 ? "Class" : "Module");
     int mi = k >= 0 && k != ci ? call_target(c, id, k, cn, 0, NULL) : -1;
-    is_user = mi >= 0 && prog_body_evals_text(nt, c->scopes[mi].def_node);
+    is_user = mi >= 0 && (prog_body_evals_text(nt, c->scopes[mi].def_node) ||
+                          prog_body_unread_definer(nt, c->scopes[mi].def_node));
   }
   /* ...and so is one that finds none of the program's methods of its name
      where it runs (`zz` before `def self.zz`): CRuby's NameError there
@@ -1568,6 +1590,218 @@ static int prog_file_earliest(Compiler *c, const int *parent, const int *pos, co
   return any ? best : -1;
 }
 
+/* The last segment a class header or a superclass names, NULL for another form */
+static const char *prog_const_leaf(const NodeTable *nt, int n) {
+  if (n < 0) return NULL;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_ConstantReadNode) return nt_str(nt, n, "name");
+  if (k == NK_ConstantPathNode) return nt_str(nt, n, "name");
+  return NULL;
+}
+/* The one ClassNode whose header names leaf, -1 for none or more than one */
+static int prog_class_named(const NodeTable *nt, const char *leaf) {
+  int found = -1;
+  NT_FOREACH_KIND(nt, NK_ClassNode, k) {
+    const char *nm = prog_const_leaf(nt, nt_ref(nt, k, "constant_path"));
+    if (!nm || !sp_streq(nm, leaf)) continue;
+    if (found >= 0) return -1;
+    found = k;
+  }
+  return found;
+}
+/* The instance initialize the body of ClassNode cls defines, -1 for none */
+static int prog_class_initialize(const NodeTable *nt, int cls) {
+  int body = nt_ref(nt, cls, "body"), n = 0, found = -1;
+  const int *b = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &n) : NULL;
+  for (int i = 0; i < n; i++)
+    if (nt_kind(nt, b[i]) == NK_DefNode && nt_ref(nt, b[i], "receiver") < 0 && sp_streq(nt_str(nt, b[i], "name"), "initialize")) {
+      /* (not one of two: the later is the one `new` runs) */
+      if (found >= 0) return -1;
+      found = b[i];
+    }
+  return found;
+}
+static int prog_stmts_never_complete(const NodeTable *nt, int st);
+/* Does statement n never complete: a bare raise, a begin whose body and
+   every rescue end so, or an if both of whose arms do? */
+/* Does the body of class or module node k define an instance raise or fail? */
+static int prog_body_defines_raise(const NodeTable *nt, int k) {
+  int body = k >= 0 ? nt_ref(nt, k, "body") : -1, n = 0;
+  const int *b = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &n) : NULL;
+  for (int i = 0; i < n; i++) {
+    const char *nm = nt_kind(nt, b[i]) == NK_DefNode && nt_ref(nt, b[i], "receiver") < 0 ? nt_str(nt, b[i], "name") : NULL;
+    if (nm && (sp_streq(nm, "raise") || sp_streq(nm, "fail"))) return 1;
+  }
+  return 0;
+}
+/* May a bare raise or fail in an instance method of ClassNode cls answer a
+   method of the program's, which may return: one cls, a class above it, a
+   module either mixes in (or one not read off the tree), or a reopening of
+   Object or Kernel defines (parslet's Parslet::Cause#raise is none of
+   these for tzinfo's RubyDataSource)? */
+static int prog_class_may_own_raise(const NodeTable *nt, int cls) {
+  NT_FOREACH_KIND(nt, NK_ClassNode, k) {
+    const char *nm = prog_const_leaf(nt, nt_ref(nt, k, "constant_path"));
+    if (nm && (sp_streq(nm, "Object") || sp_streq(nm, "BasicObject")) && prog_body_defines_raise(nt, k)) return 1;
+  }
+  NT_FOREACH_KIND(nt, NK_ModuleNode, k) {
+    const char *nm = prog_const_leaf(nt, nt_ref(nt, k, "constant_path"));
+    if (nm && sp_streq(nm, "Kernel") && prog_body_defines_raise(nt, k)) return 1;
+  }
+  for (int c = cls, d = 0; c >= 0 && d < 32; d++) {
+    if (prog_body_defines_raise(nt, c)) return 1;
+    int body = nt_ref(nt, c, "body"), n = 0;
+    const int *b = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &n) : NULL;
+    for (int i = 0; i < n; i++) {
+      const char *call = nt_kind(nt, b[i]) == NK_CallNode && nt_ref(nt, b[i], "receiver") < 0 ? nt_str(nt, b[i], "name") : NULL;
+      if (!call || !(sp_streq(call, "include") || sp_streq(call, "extend") || sp_streq(call, "prepend"))) continue;
+      int a = nt_ref(nt, b[i], "arguments"), an = 0;
+      const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &an) : NULL;
+      for (int j = 0; j < an; j++) {
+        const char *mn = prog_const_leaf(nt, av[j]);
+        if (!mn) return 1;
+        NT_FOREACH_KIND(nt, NK_ModuleNode, m) {
+          const char *nm = prog_const_leaf(nt, nt_ref(nt, m, "constant_path"));
+          if (nm && sp_streq(nm, mn) && prog_body_defines_raise(nt, m)) return 1;
+        }
+      }
+    }
+    const char *sup = prog_const_leaf(nt, nt_ref(nt, c, "superclass"));
+    c = sup ? prog_class_named(nt, sup) : -1;
+    if (sup && c < 0) {
+      /* (a superclass not one class of the tree: a builtin's, which defines no raise, or one not read) */
+      int any = 0;
+      NT_FOREACH_KIND(nt, NK_ClassNode, k) {
+        const char *nm = prog_const_leaf(nt, nt_ref(nt, k, "constant_path"));
+        if (nm && sp_streq(nm, sup)) any = 1;
+      }
+      if (any) return 1;
+    }
+  }
+  return 0;
+}
+/* Does node n leave its statements early: a return, break, next or retry
+   under it? */
+static int prog_exits_early(const NodeTable *nt, int n) {
+  if (n < 0) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_ReturnNode || k == NK_BreakNode || k == NK_NextNode || k == NK_RetryNode) return 1;
+  for (int i = 0, nr = nt_num_refs(nt, n); i < nr; i++) if (prog_exits_early(nt, nt_ref_at(nt, n, i))) return 1;
+  for (int i = 0, na = nt_num_arrs(nt, n); i < na; i++) {
+    int m = 0; const int *ids = nt_arr_at(nt, n, i, &m);
+    for (int j = 0; j < m; j++) if (prog_exits_early(nt, ids[j])) return 1;
+  }
+  return 0;
+}
+static int prog_never_completes(const NodeTable *nt, int n) {
+  if (n < 0) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_CallNode && nt_ref(nt, n, "receiver") < 0) {
+    const char *nm = nt_str(nt, n, "name");
+    return nm && (sp_streq(nm, "raise") || sp_streq(nm, "fail"));
+  }
+  if (k == NK_BeginNode) {
+    if (!prog_stmts_never_complete(nt, nt_ref(nt, n, "statements"))) return 0;
+    for (int rc = nt_ref(nt, n, "rescue_clause"), d = 0; rc >= 0 && d < 64; rc = nt_ref(nt, rc, "subsequent"), d++)
+      if (!prog_stmts_never_complete(nt, nt_ref(nt, rc, "statements"))) return 0;
+    return 1;
+  }
+  return 0;
+}
+static int prog_stmts_never_complete(const NodeTable *nt, int st) {
+  if (st < 0 || nt_kind(nt, st) != NK_StatementsNode) return prog_never_completes(nt, st);
+  int n = 0; const int *b = nt_arr(nt, st, "body", &n);
+  for (int i = 0; i < n; i++) {
+    if (prog_never_completes(nt, b[i])) return 1;
+    /* (not one a statement before it leaves past: `return; raise`) */
+    if (prog_exits_early(nt, b[i])) return 0;
+  }
+  return 0;
+}
+/* Does node n call a method on self (receiverless but raise and fail, or on
+   self), yield, super or pass a block on? */
+static int prog_calls_on_self(const NodeTable *nt, int n) {
+  if (n < 0) return 0;
+  NodeKind k = nt_kind(nt, n);
+  /* (a require too: one in an ensure runs though the statement raises) */
+  if (k == NK_YieldNode || k == NK_BlockArgumentNode || k == NK_SuperNode || k == NK_ForwardingSuperNode || k == NK_LoadNode) return 1;
+  if (k == NK_CallNode) {
+    int r = nt_ref(nt, n, "receiver");
+    const char *nm = nt_str(nt, n, "name");
+    if ((r < 0 && !(nm && (sp_streq(nm, "raise") || sp_streq(nm, "fail")))) || (r >= 0 && nt_kind(nt, r) == NK_SelfNode)) return 1;
+  }
+  for (int i = 0, nr = nt_num_refs(nt, n); i < nr; i++) if (prog_calls_on_self(nt, nt_ref_at(nt, n, i))) return 1;
+  for (int i = 0, na = nt_num_arrs(nt, n); i < na; i++) {
+    int m = 0; const int *ids = nt_arr_at(nt, n, i, &m);
+    for (int j = 0; j < m; j++) if (prog_calls_on_self(nt, ids[j])) return 1;
+  }
+  return 0;
+}
+/* Is load in an instance method of a class no object of which is ever made,
+   read off the tree alone (the classes are not registered yet): the one
+   class of its name, which no class names as its superclass, whose own
+   initialize runs a statement that never completes with only a bare `super`
+   before it, the superclass's initialize and that statement calling nothing
+   on the object (tzinfo's RubyDataSource without tzinfo-data). */
+/* Does the body of ClassNode cls define a class method `new` (`def self.new`,
+   or one in a `class << self`), which may build an object without initialize? */
+static int prog_class_defines_new(const NodeTable *nt, int cls) {
+  int body = nt_ref(nt, cls, "body"), n = 0;
+  const int *b = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &n) : NULL;
+  for (int i = 0; i < n; i++) {
+    NodeKind k = nt_kind(nt, b[i]);
+    if (k == NK_DefNode && nt_ref(nt, b[i], "receiver") >= 0 && sp_streq(nt_str(nt, b[i], "name"), "new")) return 1;
+    if (k == NK_SingletonClassNode) {
+      int sb = nt_ref(nt, b[i], "body"), sn = 0;
+      const int *sv = sb >= 0 && nt_kind(nt, sb) == NK_StatementsNode ? nt_arr(nt, sb, "body", &sn) : NULL;
+      for (int j = 0; j < sn; j++)
+        if (nt_kind(nt, sv[j]) == NK_DefNode && sp_streq(nt_str(nt, sv[j], "name"), "new")) return 1;
+    }
+  }
+  return 0;
+}
+/* Is `leaf.allocate` called anywhere: an object made without initialize */
+static int prog_class_allocated(const NodeTable *nt, const char *leaf) {
+  NT_FOREACH_KIND(nt, NK_CallNode, k) {
+    if (!sp_streq(nt_str(nt, k, "name"), "allocate")) continue;
+    const char *rn = prog_const_leaf(nt, nt_ref(nt, k, "receiver"));
+    if (rn && sp_streq(rn, leaf)) return 1;
+  }
+  return 0;
+}
+static int prog_load_in_unmade_class(const NodeTable *nt, const int *parent, int load) {
+  int def = -1, cls = -1;
+  for (int p = parent[load], d = 0; p >= 0 && d < 256; p = parent[p], d++) {
+    NodeKind k = nt_kind(nt, p);
+    if (def < 0 && k == NK_DefNode) { if (nt_ref(nt, p, "receiver") >= 0) return 0; def = p; continue; }
+    if (k == NK_SingletonClassNode || k == NK_ModuleNode) return 0;
+    if (k == NK_ClassNode) { cls = p; break; }
+  }
+  if (def < 0 || cls < 0) return 0;
+  const char *leaf = prog_const_leaf(nt, nt_ref(nt, cls, "constant_path"));
+  if (!leaf || prog_class_named(nt, leaf) != cls) return 0;
+  /* (an object made past initialize: a class method `new` of its own, or an allocate) */
+  if (prog_class_defines_new(nt, cls) || prog_class_allocated(nt, leaf)) return 0;
+  NT_FOREACH_KIND(nt, NK_ClassNode, k) {
+    const char *sup = prog_const_leaf(nt, nt_ref(nt, k, "superclass"));
+    if (sup && sp_streq(sup, leaf)) return 0;
+  }
+  int init = prog_class_initialize(nt, cls), body = init >= 0 ? nt_ref(nt, init, "body") : -1, n = 0;
+  /* (not where a bare raise may be a method of the program's that returns) */
+  if (prog_class_may_own_raise(nt, cls)) return 0;
+  /* (its parameters' defaults run before the body) */
+  if (init >= 0 && prog_calls_on_self(nt, nt_ref(nt, init, "parameters"))) return 0;
+  const int *b = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &n) : NULL;
+  for (int i = 0; i < n; i++) {
+    if (prog_never_completes(nt, b[i])) return !prog_calls_on_self(nt, b[i]);
+    if (nt_kind(nt, b[i]) != NK_ForwardingSuperNode) return 0;
+    const char *sup = prog_const_leaf(nt, nt_ref(nt, cls, "superclass"));
+    int scls = sup ? prog_class_named(nt, sup) : -1, sinit = scls >= 0 ? prog_class_initialize(nt, scls) : -1;
+    if (sinit < 0 || prog_calls_on_self(nt, nt_ref(nt, sinit, "body")) || prog_calls_on_self(nt, nt_ref(nt, sinit, "parameters"))) return 0;
+  }
+  return 0;
+}
+
 static void prog_unplace_candidates(Compiler *c, const unsigned char *seen, const unsigned char *live) {
   NodeTable *nt = (NodeTable *)c->nt;
   int n = nt_nroots(nt);
@@ -1586,6 +1820,10 @@ static void prog_unplace_candidates(Compiler *c, const unsigned char *seen, cons
     NT_FOREACH_KIND(nt, NK_LoadNode, id) {
       int nc = prog_load_ncand(nt, id), open = prog_load_open(nt, id);
       if (!seen[id] || (!nc && !open)) continue;
+      /* (not one in an instance method of a class no object of which is
+         ever made: it never runs, tzinfo's RubyDataSource#require_data
+         without tzinfo-data) */
+      if (prog_load_in_unmade_class(nt, parent, id)) continue;
       int ts = prog_top_stmt_of(c, parent, id), sp = ts >= 0 ? pos[ts] : -1;
       if (sp < 0) {
         int asking[32];

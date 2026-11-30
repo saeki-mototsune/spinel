@@ -44,6 +44,16 @@ int emit_op_thread_tls(Compiler *c, const BopCtx *x, Buf *b) {
   const int *argv = call_args(c->nt, x->id, &argc);
   int tv_get = sp_streq(name, "thread_variable_get"), tv_set = sp_streq(name, "thread_variable_set"),
       tv_key = sp_streq(name, "thread_variable?");
+  /* fetch(key[, default]): the local, the default, or the KeyError */
+  if (sp_streq(name, "fetch") && (argc == 1 || argc == 2)) {
+    int tt = ++g_tmp, tk = ++g_tmp, tv = ++g_tmp;
+    buf_printf(b, "({ sp_thread *_t%d = ", tt); emit_expr(c, recv, b);
+    buf_printf(b, "; SP_GC_ROOT(_t%d); sp_RbVal _t%d = ", tt, tk); emit_boxed(c, argv[0], b);
+    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_RbVal _t%d = ", tk, tv);
+    if (argc == 2) emit_boxed(c, argv[1], b); else buf_puts(b, "sp_box_nil()");
+    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_Thread_tls_fetch(_t%d, _t%d, %d, _t%d); })", tv, tt, tk, argc == 2, tv);
+    return 1;
+  }
   if (((sp_streq(name, "[]") || sp_streq(name, "key?") || tv_get || tv_key) && argc == 1) ||
       ((sp_streq(name, "[]=") || tv_set) && argc == 2)) {
     int tt = ++g_tmp, tk = ++g_tmp, tv = ++g_tmp;
@@ -418,7 +428,7 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
     if (scalar) { emit_ctype(c, res, b); buf_printf(b, " _t%d = %s; ", rv, default_value_from_compiler(c, res)); }
     if (is_mx) {
       mtmp = ++g_tmp; eid = ++g_tmp;
-      has_retval = (g_ret_type != TY_VOID && g_ret_type != TY_UNKNOWN);
+      has_retval = ensure_region_has_retval();
       buf_printf(b, "sp_mutex *_t%d = ", mtmp);
       if (rtyr.kind == RK_BOXED) { buf_puts(b, "sp_poly_mutex_recv("); emit_boxed(c, recv, b); buf_puts(b, ")"); }
       else emit_expr(c, recv, b);

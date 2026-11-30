@@ -3183,11 +3183,15 @@ static void sp_safepoint_preempt(void) {
   /* SPINEL_WORKERS=1 (#9840): main is the only worker, and the monitor
      asks it, past a slice of its own code with a thread runnable, to give
      each runnable thread one slice, as Thread.pass from main does */
-  if (self == &g_main_thread && g_worker_cap == 0 && SP_ATOMIC_LOAD(&self->preempt_request, __ATOMIC_ACQUIRE)) {
+  /* Main is asked here by the monitor at SPINEL_WORKERS=1 (above), and by
+     a #raise aimed at it while it runs (sp_thread_raise_main_locked), with
+     any number of workers: the pass is the single worker's alone, the
+     inject fires either way. */
+  if (self == &g_main_thread && SP_ATOMIC_LOAD(&self->preempt_request, __ATOMIC_ACQUIRE)) {
     SP_ATOMIC_STORE(&self->preempt_request, 0, __ATOMIC_RELEASE);
     g_npreempt--;
     sp_recompute_safepoint_flag();
-    sp_sched_pass();
+    if (g_worker_cap == 0) sp_sched_pass();
     SCHED_UNLOCK();
     sp_fiber_fire_inject_if_pending();   /* a #raise one of them aimed at main */
     SCHED_LOCK();
@@ -3423,7 +3427,10 @@ static inline void sp_sig_run_if_pending(void) {
   if (SP_ATOMIC_LOAD(&sp_sig_pending_flag, __ATOMIC_ACQUIRE)) sp_sig_run_pending();
 }
 static void sp_sig_run_if_pending_fn(void) { sp_sig_run_if_pending(); }
-sp_thread *sp_Thread_spawn_fiber_at(sp_Fiber *f, sp_RbVal arg, const char *file, sp_int line) {SP_GC_ROOT_RBVAL(arg);SP_GC_ROOT(f);SP_GC_ROOT_STR(file);
+/* `file` is the C literal the call site emits (rodata, as birth_file is),
+   not a String: it is not rooted, since the mark would read the byte in
+   front of the literal for a String header that is not there */
+sp_thread *sp_Thread_spawn_fiber_at(sp_Fiber *f, sp_RbVal arg, const char *file, sp_int line) {SP_GC_ROOT_RBVAL(arg);SP_GC_ROOT(f);
   sp_thread *t = sp_Thread_spawn_fiber(f, arg);
   t->birth_file = file;
   t->birth_line = line;
@@ -3943,11 +3950,13 @@ static void *sp_sysmon_main(void *arg) {
     /* Rebuilding the poll set walks the I/O waiters and grows with the
        population. The event backend holds descriptors in the kernel, so skip
        that walk until a deadline is due; the timer heap still fires due
-       handles above without scanning parked threads. */
+       handles above without scanning parked threads. A thread whose worker
+       could not make a set (out of descriptors) parks on g_io_waiters even
+       while other workers' sets are up, and only this poll wakes it. */
     int skip_walks = 0;
 #ifdef SP_EV_BACKEND
     { double gn = nearest_get();
-      skip_walks = (g_ev_fd >= 0 && !(gn != 0.0 && now >= gn)); }
+      skip_walks = (g_ev_fd >= 0 && !g_io_waiters && !(gn != 0.0 && now >= gn)); }
 #endif
     if (skip_walks) {
       double gn = nearest_get();
@@ -3960,8 +3969,9 @@ static void *sp_sysmon_main(void *arg) {
        waits; this list is only for readiness registration. */
 #ifdef SP_EV_BACKEND
     /* the kernel holds the interest set: nothing to build, and have_io below
-       reads the list head, so the waiters need no walk to be counted */
-    if (g_ev_fd < 0)
+       reads the list head, so the waiters need no walk to be counted. The
+       threads on g_io_waiters are in no set, so they are polled here. */
+    if (g_ev_fd < 0 || g_io_waiters)
 #endif
     for (sp_thread **wp = &g_io_waiters; *wp; ) {
       sp_thread *w = *wp;
@@ -4065,7 +4075,7 @@ static void *sp_sysmon_main(void *arg) {
          that has not waited on I/O yet -- the monitor rounded every deadline
          under 1 ms up to 1 ms, so `sleep 0.0002` took about 1.2 ms. Timing
          alone, it waits on the condvar too. */
-      if (g_ev_fd > 0 || npf == 1) {
+      if (npf == 1) {
         /* The descriptors are in the WORKERS' sets now, so the monitor has no
            fds of its own to watch: it is a timer, for deadlines and the
            timeslice, and a condvar is the right thing to wait on. Its own wake
@@ -5342,6 +5352,18 @@ static void sp_thread_raise_main_locked(const char *cls, const char *msg, void *
     sp_sched_unpark(t);
     SP_TH_SET_STATE(t, SP_TH_RUNNABLE);
   }
+  /* A main that runs has no wait to be woken from: it is asked to its next
+     safe point, as the monitor asks it past a quantum, and the raise fires
+     there (sp_safepoint_preempt), as CRuby raises it at the thread's next
+     check. Before, it waited for main's next wait or Thread.pass, and a
+     main that computed on, or ran a loop of a shell's, never took it. */
+#ifdef SP_THREADS
+  if (SP_TH_STATE(t) == SP_TH_RUNNING && !SP_ATOMIC_LOAD(&t->preempt_request, __ATOMIC_ACQUIRE)) {
+    SP_ATOMIC_STORE(&t->preempt_request, 1, __ATOMIC_SEQ_CST);
+    g_npreempt++;
+    sp_recompute_safepoint_flag();
+  }
+#endif
   SCHED_WAKE_MAIN();   /* a joining main pumps without being BLOCKED */
 }
 
@@ -6267,6 +6289,17 @@ int sp_sched_fork(void) {
 #endif
 }
 
+/* SPINEL_WORKERS=1: main is the one worker (no helper), so a green thread
+   of the runtime runs only when main pumps (lib/sp_cold.c reads it for the
+   trap thread). */
+int sp_sched_single_worker(void) {
+#ifdef SP_THREADS
+  return g_worker_cap == 0;
+#else
+  return 1;
+#endif
+}
+
 /* Whether the first Thread has brought up the worker pool, its monitor and the
    collector's sweepers: OS threads a fork does not carry into the child
    (Process.daemon, lib/sp_process.c). Before that the program is one thread. */
@@ -6375,6 +6408,10 @@ void sp_offload_call(void (*fn)(void *), void *arg) {
     while (read(p[0], buf, sizeof buf) > 0) got = 1;
   }
   sp_fiber_undefer_inject();
+  /* A call that ended before the loop's first look at `done` left its byte
+     unread: drain it, or the next call on this pipe reads it at once and
+     waits its whole call out in sched_yield, holding the worker. */
+  { char buf[16]; while (read(p[0], buf, sizeof buf) > 0) {} }
   pthread_mutex_lock(&g_off_mu);
   if (g_off_npipes == g_off_cpipes) {
     int nc = g_off_cpipes ? g_off_cpipes * 2 : 8;

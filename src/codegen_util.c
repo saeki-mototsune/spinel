@@ -3244,10 +3244,29 @@ static int ivs_base_kind(Compiler *c, int cid, const char *ivn) {
    analysis noted (Compiler.pres_names), or one a class whose ivars the
    compiler writes itself makes (a Struct's members, which are no ivars,
    among them)? */
+/* Can an instance_variable_set of a computed name (Compiler.pres_dyn) write
+   an ivar of class k? Its name is any name, so it unmarks every ivar of the
+   classes its receiver can be (poly_ivar_set_reaches, as ivs_base_kind
+   asks it); one the analysis bounds to other classes leaves k's flags
+   marked. Every such call unmarked every class of the program before, so a
+   Config writing its own options by name left `compute unless defined? @x`
+   in every other class skipped, its slot nil. */
+static int ivs_dyn_set_reaches(Compiler *c, int k) {
+  for (int i = 0; i < c->npres_dyn; i++) {
+    int u = c->pres_dyn[i];
+    /* (a method of the program's of the name may write anything: every class) */
+    int user = 0;
+    for (int q = 0; q < c->nclasses && !user; q++)
+      user = call_target(c, u, q, "instance_variable_set", CT_OWN | CT_CMETHOD, NULL) >= 0 ||
+             call_target(c, u, q, "instance_variable_set", CT_OWN, NULL) >= 0;
+    if (user || poly_ivar_set_reaches(c, u, k)) return 1;
+  }
+  return 0;
+}
 static int ivs_unmarked_write(Compiler *c, int k, const char *ivn) {
   ClassInfo *ki = &c->classes[k];
   int ix = comp_ivar_index(ki, ivn);
-  return c->pres_any || (comp_pres_flags(c, ivn) & PRES_UNMARKED) || ki->ncs > 0 || ki->is_native_class ||
+  return ivs_dyn_set_reaches(c, k) || (comp_pres_flags(c, ivn) & PRES_UNMARKED) || ki->ncs > 0 || ki->is_native_class ||
          ki->is_data || (ki->is_struct && ix >= 0 && ix < ki->nmembers);
 }
 /* Does ivar ivn of class cid keep an assigned flag? One answer for its
@@ -5364,6 +5383,12 @@ void emit_coerce_text(Compiler *c, int node, TyKind from, TyKind slot, int how,
     buf_printf(b, "sp_bigint_new_int(%s)", text);
     RCCT(CF_INT2BIG);
     return;
+  case CF_EXC_UP:
+    /* Every program exception subclass lays out sp_Exception as its leading
+       common initial sequence (ivar-less classes are typedef sp_Exception). */
+    buf_printf(b, "((sp_Exception *)(%s))", text);
+    RCCT(CF_EXC_UP);
+    return;
   case CF_HASH_WIDEN:
     /* A narrower Hash widened into a poly-valued or general Hash slot:
        preserve NULL (nil) and frozen/default state via the runtime converters. */
@@ -5493,13 +5518,18 @@ void emit_coerce(Compiler *c, int node, TyKind slot, int how, const char *what, 
     }
     /* a call whose receiver raises (`raise("...").first`) is untyped too, and
        its text is the raise with a boxed nil behind it: into a slot of
-       another kind it answers that slot's zero, as a bare raise does (#9879) */
-    if (nt_kind(c->nt, node) == NK_CallNode && slot != TY_POLY && slot != TY_UNKNOWN &&
-        (comp_ntype(c, node) == TY_UNKNOWN || repr_of(c, node).kind == RK_BOXED)) {
+       another kind it answers that slot's zero, as a bare raise does (#9879).
+       The unresolved-call gate's token is coerced here, not only by the
+       statement writes before they call this: a value-position write
+       (`f = @h = a.undefined_call`) reaches this arm with it. */
+    if (slot != TY_POLY && slot != TY_UNKNOWN &&
+        (comp_ntype(c, node) == TY_UNKNOWN ||
+         (nt_kind(c->nt, node) == NK_CallNode && repr_of(c, node).kind == RK_BOXED))) {
       Buf t; memset(&t, 0, sizeof t);
       emit_expr(c, node, &t);
       const char *tx = t.p ? t.p : "";
-      if (strncmp(tx, "((void)(", 8) == 0 && text_diverges(tx))
+      if (emitted_no_method(past_open_parens(tx))) emit_unresolved_coerced_text(c, node, slot, tx, b);
+      else if (strncmp(tx, "((void)(", 8) == 0 && text_diverges(tx))
         buf_printf(b, "({ (void)%s; %s; })", tx, default_value_from_compiler(c, slot));
       else buf_puts(b, tx);
       free(t.p);
@@ -8287,6 +8317,22 @@ void emit_main_exit(Buf *b) {
   buf_puts(b, "return; }\n");
 }
 
+/* Whether an ensure region opened in the function being emitted (a
+   begin..ensure, an inlined Mutex#synchronize, a select!/reject! loop) holds
+   a deferred return value in its _retvN slot. A slot only exists for a kind
+   with a C type to declare it with. VOID and UNKNOWN were excluded; TY_NIL
+   was not, and emit_ctype has no name for it, so an ensure inside a
+   nil-returning instantiation or a proc whose body ends in nil declared
+   `void _retvN` and the build stopped (#4245). nil carries no value to
+   defer, exactly like void. Object kinds are declared by emit_ctype through
+   their class, which c_type_name does not name: asking it alone dropped
+   every object-returning method to a bare `return;` out of a non-void C
+   function, and the build stopped again. */
+int ensure_region_has_retval(void) {
+  return g_ret_type != TY_VOID && g_ret_type != TY_UNKNOWN && g_ret_type != TY_NIL &&
+         (ty_is_object(g_ret_type) || c_type_name(g_ret_type) != NULL);
+}
+
 void emit_retf_return(int eid, int has_retval, Buf *b) {
   if (g_c_ret_void && g_ret_type == TY_UNKNOWN && !g_in_file_top) { buf_printf(b, "if (_retf%d) { ", eid); emit_main_exit(b); }
   /* A fiber body is `static void`: returning the value there is a C
@@ -9243,4 +9289,18 @@ int emit_scalar_recv_maybe_nil(Compiler *c, int node, const char *op, Buf *b) {
 /* See codegen_internal.h. */
 int range_boxes_new(TyKind t) {
   return t == TY_RANGE || t == TY_FLOAT_RANGE || t == TY_STR_RANGE;
+}
+
+/* One id of File.chown / File#chown (#2987, #3104): nil leaves it as it is,
+   -1 to chown(2). A literal nil, and a value that may be nil (a variable or
+   parameter holding one, typed poly or optional), alike; an Integer is
+   itself. Only the literal was mapped, so a nil arriving in a variable
+   reached the Integer path and raised TypeError. */
+void emit_chown_id(Compiler *c, int node, Buf *b) {
+  if (nt_kind(c->nt, node) == NK_NilNode) { buf_puts(b, "-1LL"); return; }
+  if (infer_type(c, node) == TY_INT && repr_of(c, node).kind != RK_OPT) { emit_int_expr(c, node, b); return; }
+  int tv = ++g_tmp;
+  buf_printf(b, "({ sp_RbVal _t%d = ", tv);
+  emit_boxed(c, node, b);
+  buf_printf(b, "; sp_poly_nil_p(_t%d) ? (sp_int)-1 : sp_poly_to_int_arg(_t%d); })", tv, tv);
 }

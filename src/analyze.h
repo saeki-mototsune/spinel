@@ -19,6 +19,9 @@ int poly_ivar_set_reaches(Compiler *c, int call, int k);
    of them, or NULL when the analysis cannot bound them (analyze_scope.c) */
 /* Kernel#String uses its argument as the conversion's implicit receiver. */
 const int *poly_recv_classes(Compiler *c, int call, int *n);
+/* the same through the methods and attr readers the receiver call reaches (the Hash-origin walk's arms, strict
+   about what it cannot bound), for a rule that runs after the inference settled */
+const int *poly_recv_classes_followed(Compiler *c, int call, int *n);
 /* Does an instantiated class of the program that the boxed receiver of `call`
    can be (any, when the walk does not bound it) define a method `name`? */
 int poly_recv_defines(Compiler *c, int call, const char *name);
@@ -364,7 +367,7 @@ int elab_autoload_shadow(Compiler *c, int id);
 /* Whether a literal lambda block's constructor reaches builtin Kernel#lambda. */
 int elab_builtin_lambda(Compiler *c, int call, const int *parent);
 void elab_program(Compiler *c, struct HostStep *h);
-void elab_const_keys(Compiler *c);   /* each constant write and resolved read takes its entity's key (#10787); SPINEL_CONST_KEY_CHECK reports the changes */
+void elab_const_keys(Compiler *c);   /* each constant write and resolved read takes its entity's key (#10787)s */
 /* (the same from the node table alone: a key whose node a later pass
    renamed is stale) */
 static inline const char *nt_const_key(const NodeTable *nt, int node) {
@@ -634,6 +637,12 @@ int elab_word_singleton(Compiler *c, int id, int *levels);
    load: does one of its histories hold a protected def, alias or visibility
    word of it? 1 where the load is not recorded. */
 int elab_method_may_be_protected(Compiler *c, const char *name);
+/* ... or private or protected: a version of name in the load record
+   that is not public (1 where nothing is recorded) */
+int elab_method_may_be_hidden(Compiler *c, const char *name);
+/* does the load record hold a private or protected instance version recorded under a run-time condition (may) on class
+   cls's line (cls, a superclass or a subclass)? 0 where nothing is recorded */
+int elab_hidden_may_not_run(Compiler *c, int cls);
 /* Does the subtree at id write the variable nm of kind (a local, or a constant)? (codegen_stmt.c) */
 enum { VW_LOCAL, VW_CONST };
 int subtree_writes_var(Compiler *c, int id, const char *nm, int kind);
@@ -1524,6 +1533,7 @@ TyKind hash_merge_block_value_ty(Compiler *c, int id);
    type a yield, and the emitter joins it with the same tail to type the
    splice the yield reads -- one answer for one question. */
 TyKind block_next_value_ty(Compiler *c, int node);
+int block_leaving_jump(Compiler *c, int blk);
 int block_next_value_nullable(Compiler *c, int blk);
 TyKind block_store_value_ty(Compiler *c, int body, int tail, TyKind joined, TyKind elem, unsigned *num);
 
@@ -1730,6 +1740,16 @@ int method_recv_owner_unknown(Compiler *c, int recv);     /* may a Method expr h
 int bam_owner(Compiler *c, int mi, const char **name);     /* the owner a builtin's or accessor's wrapper stands for */
 int bam_main_singleton(Compiler *c, int mi);   /* does the wrapper stand for a method of main's singleton? */
 int bam_struct_member(Compiler *c, int mi);                 /* is it a Struct member's accessor wrapper */
+/* The kind of a builtin's Method wrapper, scope mi (`method(:name)` retargeted at a synthesized
+   `__bam_N`): the one its maker stamped on the def, BAM_KIND_NONE for every other scope, so a program's
+   own `__bam_x` method, or a parameter of that name, is no wrapper. */
+enum { BAM_KIND_NONE = 0, BAM_KIND_RECV, BAM_KIND_POLY, BAM_KIND_KERNEL };
+int bam_is_wrapper(const Compiler *c, int mi);       /* any kind */
+int bam_recv_wrapper(const Compiler *c, int mi);     /* binds a typed receiver in its first parameter */
+int bam_poly_wrapper(const Compiler *c, int mi);     /* binds a boxed receiver, read back as __bam_r[0] */
+int bam_kernel_wrapper(const Compiler *c, int mi);   /* a Kernel function's: its first parameter is an argument */
+int bam_binop_wrapper(const Compiler *c, int mi);    /* a fixed operand parameter follows its first */
+int bam_wrapper_symbol(const NodeTable *nt, int node);   /* does the literal name a wrapper the maker retargeted */
 int method_expr_is_unbound(Compiler *c, int recv);    /* instance_method with no #bind crossed */
 int proc_to_proc_method_nodes(Compiler *c, int recv, int **out); /* the method(:sym) nodes behind <method>.to_proc */
 int method_call_param_shift(Compiler *c, int mn, int mi); /* 1 when self carries param[0] (__bam wrapper) */

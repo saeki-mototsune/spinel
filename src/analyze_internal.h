@@ -86,7 +86,7 @@ const int *comp_parent_map(Compiler *c);
    per-list memo the walk keeps, freed once a pass is done with it. */
 typedef struct { int *pos; char *done; } DUPos;
 int *du_parent_map(const NodeTable *nt);
-int du_read_maybe_unset(const NodeTable *nt, const int *par, DUPos *dp, int rd, const char *nm);
+int du_read_maybe_unset(Compiler *c, const int *par, DUPos *dp, int rd, const char *nm);
 void du_memo_free(void);
 /* The edges an_value_dropped climbs: where a value is passed on to the
    statement or the block that holds it. */
@@ -258,6 +258,7 @@ int is_void_call(const char *name);
 /* The enclosing scope's own chain owns this receiverless call's name, so no
    Kernel arm may claim it (the codegen twin is bare_call_class_owned). */
 int an_bare_call_class_owned(Compiler *c, int id);
+int an_call_raises(Compiler *c, int id);     /* ...of those, a raise or fail (analyze_infer.c) */
 int an_call_diverges(Compiler *c, int id);   /* a bare raise / throw / exit that reaches Kernel's (analyze_infer.c) */
 /* Resolve a struct member from a literal key node: a SymbolNode names a
    member; an IntegerNode is a positional index. Returns the member index
@@ -307,6 +308,8 @@ int is_yield_or_blk_param_call(Compiler *c, int node);
 int ie_forwards_block_tail(Compiler *c, int node);
 /* 1 if the `return` is written in a lambda, which it leaves instead of the method. */
 int return_in_lambda(Compiler *c, int rid);
+/* 1 if a ReturnNode lies under `root`, other than under `skip` (-1: none); a def, class or module is a boundary. */
+int subtree_has_return(const NodeTable *nt, int root, int skip);
 /* 1 if scope `si` returns, other than at `guard_ret`, before it. */
 int return_before(Compiler *c, int si, int guard_ret);
 TyKind pinned_guard_unpin_ret(Compiler *c, int mi);
@@ -394,13 +397,6 @@ int pivs_enum_iter(const char *name, char *buf, size_t n);
 int subtree_has_side_effect(Compiler *c, int id);   /* codegen_util.c */
 int call_unused_block(Compiler *c, int id);   /* codegen_util.c */
 
-/* Shared cached local-write index (analyze_pass.c): bucket walk over
-   (scope, name) for "every write of local X in scope S" queries, instead of
-   a whole-table rescan per query. Callers must still confirm scope/name
-   (hash collisions) and node kind on each record. */
-int lw_shared_first(Compiler *c, const char *name, int scope);
-int lw_shared_node(int rec);
-int lw_shared_next(int rec);
 /* Nil narrowing (analyze.c): the facts for a round of the nullable marking,
    and the start of a type-inference round, whose facts are computed when
    first asked. */
@@ -875,13 +871,14 @@ int desugar_index_assign_user_recv(Compiler *c);
 int desugar_index_assign_value(Compiler *c);
 int desugar_io_console_modes(Compiler *c);
 int desugar_reader_index_write(Compiler *c);
-int desugar_body_module_eval(Compiler *c);
-int incl_give_self(NodeTable *nt, int node, const char *cname);
+int class_eval_on_body_self(Compiler *c, int call);   /* the block runs as the statements of the body the call stands in, self its class */
+int incl_give_self(Compiler *c, NodeTable *nt, int node, const char *cname);
+int cb_walk_give_self(Compiler *c, int frame);
 int desugar_sclass_hooks(Compiler *c);
 int desugar_toplevel_hooked_mixins(Compiler *c);
 int desugar_socket_constants(Compiler *c);
 int desugar_file_constants(Compiler *c);
-int desugar_instance_eval_defs(Compiler *c);
+int refuse_instance_eval_defs(Compiler *c);
 int desugar_user_send_others(Compiler *c);
 int desugar_method_missing_super(Compiler *c);
 int desugar_super_method_missing(Compiler *c);
@@ -895,6 +892,7 @@ const LowerRow *lower_row_nt(const NodeTable *nt, int id, int family);   /* the 
 int desugar_kernel_reopen(Compiler *c);
 int desugar_singleton_class_mixin(Compiler *c);
 int desugar_explicit_receiver_mixin(Compiler *c);
+int desugar_table_loop_const_sets(Compiler *c);
 int desugar_table_loop_defines(Compiler *c);
 int desugar_attr_const_splat(Compiler *c);
 int desugar_sclass_readers_through_class(Compiler *c);
@@ -906,6 +904,10 @@ int desugar_fiber_prepended_init(Compiler *c);
 int desugar_handle_reopen_self_recv(Compiler *c);
 int desugar_call_or_write_reopen(Compiler *c);
 int ct_method_defined(const NodeTable *nt, const char *meth);   /* the program defines `meth` anywhere (analyze_ct.c) */
+int ct_method_defined_for_class_values(const NodeTable *nt, const int *parent, const char *meth);   /* ...where a class or module value reaches it */
+int ct_loop_consts_given_elsewhere(const NodeTable *nt, const int *parent, int count, int loop,
+                                   const char *const *leaves, int n);   /* a const_set loop's names are given a value elsewhere (analyze_ct.c) */
+int ct_table_each_changed(const NodeTable *nt, const int *parent, int count, const char *cls, const char *meth);   /* the program changes cls#meth (analyze_ct.c) */
 int ct_in_walk_loop_block(const NodeTable *nt, const int *parent, int call);   /* a call in a loop the walk may run (analyze_ct.c) */
 
 /* ---- the lowering table (analyze_lower.c, #9898) ----
@@ -917,7 +919,7 @@ int ct_in_walk_loop_block(const NodeTable *nt, const int *parent, int call);   /
 
 /* the rows, in the order the stage runs them */
 enum {
-  LW_NIL_BLOCK_ARG, LW_CONST_SET_WRITE, LW_THREAD_START, LW_MARSHAL_RESTORE, LW_SOCKET_OPEN, LW_SYSTEM_OPTIONS, LW_IO_POPEN_BLOCK,
+  LW_NIL_BLOCK_ARG, LW_GUARDED_INCLUDE, LW_CONST_SET_WRITE, LW_THREAD_START, LW_MARSHAL_RESTORE, LW_SOCKET_OPEN, LW_SYSTEM_OPTIONS, LW_IO_POPEN_BLOCK,
   LW_USER_BACKTICK, LW_LITERAL_UNDEF_METHOD, LW_EXPLICIT_INITIALIZE_CALLS, LW_NOARG_DISPLAY_WRAPPERS, LW_BIND_ATTR_HELPERS,
   LW_PAREN_BLOCK_ARG, LW_PAREN_OPERANDS, LW_SEND_CLASS_MAKERS, LW_BODY_SEND_DECL, LW_BODY_CLASS_EXEC_ARGS, LW_BUILTIN_REOPEN_SELF_CALLS, LW_BUILTIN_IVARS, LW_SELF_SUPERCLASS, LW_STRUCT_SUBCLASS_NEW_WRITE,
   LW_REFUSE_SUPERCLASS_EXPRS, LW_RESCUE_BLOCK_BODIES, LW_BIND_MEMBER_HELPERS,
@@ -1015,7 +1017,12 @@ int elab_fire_after(Compiler *c, int list, int j);   /* analyze_elab.c: the hook
 int elab_walk_replace(Compiler *c, int old, int with);   /* ...and node with, spliced in place of entered statement old, takes its point */
 int elab_class_opening_body(Compiler *c, int cls, int i, int *header);   /* the i-th opening's statements of class cls the record holds (-1: none), -2 past the last; *header its header */
 int elab_stmt_list(Compiler *c, int node, int *frame);   /* the statement list statement node is an element of, *frame the class or module header around it (-1: main's); -1 for no statement */
-int desugar_static_class_eval(Compiler *c, HostStep *h);   /* analyze_desugar.c: the graft over every class and module body */
+int sce_walk_frame(Compiler *c, HostStep *h, int frame);
+void sce_pending_clear(void);   /* the texts' defs the folds ahead of the walk read are the walk's now */
+int enum_sites_after_graft(Compiler *c, HostStep *h, int body, int at, int n);   /* a grafted text's sites of a builtin's Ruby implementation take their copies */
+void host_lower_now(Compiler *c, HostStep *h, int owner, int body, int at, int n, int scope);
+void elab_rerecord_write(Compiler *c, int stmt);   /* a recorded statement a row made a global's write */
+int declare_class_eval_texts(Compiler *c, HostStep *h);   /* analyze_desugar.c: the defs of every class_eval text written in a class or module body, read for the folds ahead of the walk; the walk grafts the texts (sce_walk_frame) */
 int sce_span(Compiler *c, HostStep *h, int owner, int body, int at, int n, const char *locals, const char *gone);   /* ... over spliced statements */
 void sce_facts_free(struct SceFacts *f);
 int sce_graft_text(Compiler *c, HostStep *h, int owner, const char *text, int site, LoadPoint at, int **out, int *n);   /* a macro's computed class_eval text, grafted, not placed */
@@ -1029,6 +1036,8 @@ void lower_finish(Compiler *c, LowerCtx *lc);   /* frees; under the check, repor
 
 /* the rows' functions, in the files that own the rewrites */
 LowerFn desugar_nil_block_arg_at, desugar_nil_block_arg_left;               /* analyze_desugar.c */
+LowerFn desugar_guarded_include_at, desugar_guarded_include_left;         /* analyze_desugar.c */
+LowerGate desugar_guarded_include_gate;
 LowerGate desugar_thread_start_gate, desugar_marshal_restore_gate, desugar_socket_open_gate;   /* analyze.c */
 LowerGate desugar_system_options_gate, desugar_io_popen_block_gate;
 LowerFn desugar_thread_start_at, desugar_thread_start_left;
@@ -1108,11 +1117,13 @@ int desugar_masgn_class_setters(Compiler *c);
    nested target list? */
 int masgn_nests(const NodeTable *nt, int id);
 int widen_shared_cmp_params(Compiler *c);
+int widen_default_cmp_eq_params(Compiler *c);
 int widen_block_key_cmp_params(Compiler *c);
 int desugar_reduce_proc_arg(Compiler *c);
 int desugar_reduce_splat_args(Compiler *c);
 int desugar_block_capture_wrap(Compiler *c);
 int desugar_user_not_match(Compiler *c);
+int desugar_user_match_operand(Compiler *c);
 int desugar_exception_class_ctor(Compiler *c);
 /* Is node id a super (bare or not) in a class method `exception` of an
    Exception class (not a module)? desugar_exception_super_new spells the
@@ -1199,6 +1210,7 @@ int desugar_respond_to_missing(Compiler *c);
 int desugar_respond_to_probe(Compiler *c);
 int desugar_symbol_to_proc_call(Compiler *c);
 int desugar_call_op_write(Compiler *c);
+int desugar_program_name_op_write(Compiler *c);
 int desugar_reopened_op_write(Compiler *c);
 int desugar_array_at(Compiler *c);
 int desugar_unused_block_arg(Compiler *c);
@@ -1247,10 +1259,9 @@ int desugar_inline_struct_blocks(Compiler *c);
 int desugar_singleton_class_meta(Compiler *c);
 int desugar_class_new_blocks(Compiler *c, HostStep *h);
 int desugar_extend_enumerable(Compiler *c, HostStep *h);
-int desugar_included_hooks(Compiler *c, HostStep *h);
 /* An included / extended / prepended hook body spliced at its mixin
-   (desugar_included_hooks before the walk, elab_fire_after at the walk's
-   mixin event): what the cloned body is rewritten with, the hook's
+   (elab_fire_after, at the walk's mixin event): what the cloned body is
+   rewritten with, the hook's
    parameter, the including class's name (NULL: the class is self), the
    mixin's argument naming the module, the module node whose body defines
    the hook, and a node naming the including class that a read of the
@@ -1265,7 +1276,6 @@ void incl_detach_shell(NodeTable *nt, int node, const int *out, int no);   /* an
 char *incl_frame_add(char *fr, const char *locals);
 int incl_hook_called(const NodeTable *nt, int body, const char *param);
 int incl_hook_returns(const NodeTable *nt, int node);   /* a `return` that leaves the hook */
-int desugar_class_body_object_acts(Compiler *c);
 int desugar_struct_block_anonymous(Compiler *c);
 int desugar_eval_method_block(Compiler *c);
 int desugar_singleton_body_self(Compiler *c);

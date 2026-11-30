@@ -78,9 +78,23 @@ int sp_net_take_resolution_error(void) {
     return rc;
 }
 
-/* A DNS lookup can take seconds, so we leave the world while it runs and
-   the GC doesn't wait for us. The host is copied first, since a GC may
-   run meanwhile and nothing may be rooting it. */
+/* A DNS lookup can take seconds (a resolver that does not answer, an mDNS
+   name nobody has), so it runs on an offload thread (sp_offload_call) while
+   this thread waits for it as for I/O: the other threads of this worker run
+   meanwhile, and a collection does not wait for the lookup. getaddrinfo keeps
+   nothing per thread, so it may run on any. The host is copied first, since
+   a GC may run meanwhile and nothing may be rooting it; the copy and the
+   job live on this thread's stack, which waits for the lookup to finish. */
+struct sp_net_resolve_job {
+    const char *host, *port;
+    const struct addrinfo *hints;
+    struct addrinfo **res;
+    int rc;
+};
+static void sp_net_resolve_run(void *p) {
+    struct sp_net_resolve_job *j = p;
+    j->rc = getaddrinfo(j->host, j->port, j->hints, j->res);
+}
 static int sp_net_resolve(const char *host, const char *port,
                           const struct addrinfo *hints, struct addrinfo **res) {
     char buf[NI_MAXHOST];
@@ -89,11 +103,16 @@ static int sp_net_resolve(const char *host, const char *port,
         strcpy(buf, host);
         host = buf;
     }
-    sp_native_enter();
-    int rc = getaddrinfo(host, port, hints, res);
+    struct sp_net_resolve_job j = { host, port, hints, res, 0 };
+#if defined(SP_THREADS) && !defined(_WIN32)
+    sp_offload_call(sp_net_resolve_run, &j);
+#else
+    sp_native_enter();   /* (no offload threads here: leave the world for it) */
+    sp_net_resolve_run(&j);
     sp_native_leave();
-    sp_net_gai_error = rc;
-    return rc;
+#endif
+    sp_net_gai_error = j.rc;
+    return j.rc;
 }
 
 /* Self-pipe: the term handler writes a byte here so a blocked accept (via
@@ -303,7 +322,20 @@ int sp_net_sock_name(int fd, int peer, void *out, int cap) {
 /* The host name the local/peer address of a socket fd reverse-resolves to,
    into hostbuf: 0, or -1 when it has none (the caller then reports the
    numeric address, as CRuby does). A lookup may take seconds, so it runs
-   outside the world, as getaddrinfo does. */
+   on an offload thread, as getaddrinfo does (sp_net_resolve). */
+#ifdef NI_NAMEREQD
+struct sp_net_rname_job {
+    const struct sockaddr *sa;
+    socklen_t len;
+    char *host;
+    socklen_t cap;
+    int rc;
+};
+static void sp_net_rname_run(void *p) {
+    struct sp_net_rname_job *j = p;
+    j->rc = getnameinfo(j->sa, j->len, j->host, j->cap, NULL, 0, NI_NAMEREQD);
+}
+#endif
 int sp_net_sock_host(int fd, int peer, char *hostbuf, int cap) {
     struct sockaddr_storage ss;
     socklen_t len = sizeof(ss);
@@ -312,10 +344,15 @@ int sp_net_sock_host(int fd, int peer, char *hostbuf, int cap) {
     if (r != 0) return -1;
     if (ss.ss_family != AF_INET && ss.ss_family != AF_INET6) return -1;
 #ifdef NI_NAMEREQD
+    struct sp_net_rname_job j = { (struct sockaddr *)&ss, len, hostbuf, (socklen_t)cap, 0 };
+#if defined(SP_THREADS) && !defined(_WIN32)
+    sp_offload_call(sp_net_rname_run, &j);
+#else
     sp_native_enter();
-    int rc = getnameinfo((struct sockaddr *)&ss, len, hostbuf, (socklen_t)cap, NULL, 0, NI_NAMEREQD);
+    sp_net_rname_run(&j);
     sp_native_leave();
-    return rc == 0 ? 0 : -1;
+#endif
+    return j.rc == 0 ? 0 : -1;
 #else
     /* no reverse lookup on this platform (wasm32-wasi): the numeric address */
     (void)len; (void)hostbuf; (void)cap;
@@ -440,48 +477,32 @@ int sp_net_fd_family(int fd) {
     if (fd < 0 || getsockname(fd, (struct sockaddr *)&ss, &sl) != 0) return AF_UNSPEC;
     return (int)ss.ss_family;
 }
-/* First resolution matching `family` (any, when AF_UNSPEC). */
-static struct addrinfo *sp_net_udp_resolve(int fd, const char *host, int port,
-                                           int passive, struct addrinfo **head) {
+/* Where a datagram socket's bind, connect or send(mesg, flags, host, port)
+   goes: the first address `host` and `port` resolve to within `family`
+   (any, when AF_UNSPEC), copied into `to` (of `cap` bytes), and its length;
+   -1 when they do not resolve. `passive` takes the wildcard address for no
+   host, as a bind does. Apart from the call itself because the lookup
+   parks: the caller takes its use of the handle for the call alone, as a
+   use spans no park (sp_io.c). */
+int sp_net_udp_addr(int family, const char *host, int port, int passive, void *to, int cap) {SP_GC_ROOT_STR(host);
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family   = sp_net_fd_family(fd);
+    hints.ai_family   = family;
     hints.ai_socktype = SOCK_DGRAM;
     if (passive) hints.ai_flags = AI_PASSIVE;
     char portbuf[16];
     snprintf(portbuf, sizeof(portbuf), "%d", port);
-    *head = NULL;
-    if (sp_net_resolve((host && *host) ? host : NULL, portbuf, &hints, head) != 0) return NULL;
-    return *head;
-}
-int sp_net_udp_bind(int fd, const char *host, int port) {SP_GC_ROOT_STR(host);
-    if (fd < 0 || port < 0 || port > 65535) return -1;
     struct addrinfo *head = NULL;
-    struct addrinfo *ai = sp_net_udp_resolve(fd, host, port, (host && *host) ? 0 : 1, &head);
-    if (!ai) return -1;
-    int rc = bind(fd, ai->ai_addr, ai->ai_addrlen);
+    if (sp_net_resolve((host && *host) ? host : NULL, portbuf, &hints, &head) != 0) return -1;
+    if (!head || head->ai_addrlen > (socklen_t)cap) {
+        if (head) freeaddrinfo(head);
+        errno = EINVAL;
+        return -1;
+    }
+    int len = (int)head->ai_addrlen;
+    memcpy(to, head->ai_addr, (size_t)len);
     freeaddrinfo(head);
-    return rc;
-}
-/* #connect fixes the peer so #send / #write need no address. */
-int sp_net_udp_connect(int fd, const char *host, int port) {SP_GC_ROOT_STR(host);
-    if (fd < 0 || port < 0 || port > 65535) return -1;
-    struct addrinfo *head = NULL;
-    struct addrinfo *ai = sp_net_udp_resolve(fd, host, port, 0, &head);
-    if (!ai) return -1;
-    int rc = SP_SIG_BLOCKING(connect(fd, ai->ai_addr, ai->ai_addrlen));
-    freeaddrinfo(head);
-    return rc;
-}
-int sp_net_udp_send_to(int fd, const char *data, int len, int flags, const char *host, int port) {SP_GC_ROOT_STR(data);SP_GC_ROOT_STR(host);
-    if (fd < 0) return -1;
-    if (!host || !*host) return (int)send(fd, data, (size_t)len, flags);
-    struct addrinfo *head = NULL;
-    struct addrinfo *ai = sp_net_udp_resolve(fd, host, port, 0, &head);
-    if (!ai) return -1;
-    int rc = (int)sendto(fd, data, (size_t)len, flags, ai->ai_addr, ai->ai_addrlen);
-    freeaddrinfo(head);
-    return rc;
+    return len;
 }
 /* Reads one datagram into `buf`; fills the sender's IP/port when asked.
    Returns the byte count, or -1. A cap of 0 still takes the datagram (and

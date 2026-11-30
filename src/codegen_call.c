@@ -29,7 +29,7 @@ int g_sn_proc_node = -1;
 const char *bm_self_ctype(const Compiler *c, Scope *tm, int shift) {
   /* (a reopening of Object takes self boxed) */
   if (tm && repr_self_boxed(c, (int)(tm - c->scopes))) return "sp_RbVal";
-  if (!tm || shift != 1 || tm->nparams < 1 || !tm->pnames[0] || strcmp(tm->pnames[0], "__bam_r") != 0) return "void *";
+  if (!tm || shift != 1 || tm->nparams < 1 || !bam_is_wrapper(c, tm->idx)) return "void *";
   LocalVar *pp = scope_local(tm, tm->pnames[0]);
   if (!pp) return "void *";
   if (pp->type == TY_BOOL) return "sp_bool";
@@ -268,12 +268,10 @@ int emit_ctor_yield_inline(Compiler *c, int id, int ci, const char *rtid, Buf *b
   InlineBlockCtx caller_bc;
   inline_block_ctx_save(&caller_bc);
   int saved_nren = g_nren, saved_block = g_block_id;
-  int saved_bnren = g_block_nren, saved_yfbn = g_yield_block_fallback_nren;
+  int saved_bnren = g_block_nren;
   const char *saved_self = g_self;
   const char *saved_self_deref = g_self_deref;
   int saved_emcls = g_emitting_class_id;
-  const char *saved_bpn = g_block_param_name;
-  int saved_yfb = g_yield_block_fallback;
   int is_val = c->classes[ci].is_value_type;
   /* stack-local: this ctor inliner recurses (a constructor's block may itself
      construct), and g_self points into this buffer -- a shared static would be
@@ -289,9 +287,6 @@ int emit_ctor_yield_inline(Compiler *c, int id, int ci, const char *rtid, Buf *b
   const char *saved_self_fb = g_yield_self_fallback;
   const char *saved_deref_fb = g_yield_self_deref_fallback;
   int saved_emcls_fb = g_yield_emitting_class_fallback;
-  const char *saved_self_fb2 = g_yield_self_fallback2;
-  const char *saved_deref_fb2 = g_yield_self_deref_fallback2;
-  int saved_emcls_fb2 = g_yield_emitting_class_fallback2;
   if (!fwd_block) {
     /* a literal block runs under this call site's self; the block that was
        current keeps its own self one level out (see codegen_iter.c) */
@@ -308,6 +303,9 @@ int emit_ctor_yield_inline(Compiler *c, int id, int ci, const char *rtid, Buf *b
   /* a literal block's `return` leaves the method it is written in, which
      may itself be spliced into its caller (its `_yretN` funnel) */
   BlockRetHome saved_brh = block_ret_home_enter(g_block_id, saved_block);
+  /* a literal block's `break` leaves this `new` with its value: it
+     addresses the call site's wrapper, as an inlined call's block does */
+  inline_block_brk_bind(fwd_block);
   InlineBlockCtx callee_bc;
   inline_block_ctx_save(&callee_bc);
   inline_block_ctx_restore(&caller_bc);
@@ -538,19 +536,12 @@ int emit_ctor_yield_inline(Compiler *c, int id, int ci, const char *rtid, Buf *b
 
   block_ret_home_leave(fwd_block ? saved_block : block, saved_brh);
   g_nren = saved_nren;
-  g_block_id = saved_block;
-  g_block_nren = saved_bnren;
-  g_yield_block_fallback_nren = saved_yfbn;
   g_self = saved_self;
   g_self_deref = saved_self_deref;
   g_emitting_class_id = saved_emcls;
-  g_block_param_name = saved_bpn;
-  g_yield_block_fallback = saved_yfb;
-  g_yield_self_fallback = saved_self_fb;
-  g_yield_self_fallback2 = saved_self_fb2; g_yield_self_deref_fallback2 = saved_deref_fb2;
-  g_yield_emitting_class_fallback2 = saved_emcls_fb2;
-  g_yield_self_deref_fallback = saved_deref_fb;
-  g_yield_emitting_class_fallback = saved_emcls_fb;
+  /* the caller's block context, its break context among it (a `break`
+     after this `new` in the caller's block addresses the caller's wrapper) */
+  inline_block_ctx_restore(&caller_bc);
   view_bind_unpark(c, parked);
   return 1;
 }
@@ -2216,7 +2207,11 @@ static int emit_poly_cls_value_builtin(Compiler *c, int id, const char *name, in
      probe asked the call, whose type is the join of every arm's (poly where
      a class method of the name in the program answers nothing, as a stub
      that raises does), and the arm handed the bytes to the boxed slot. */
-  if (got == TY_POLY && argc == 0 && (is_class_name_name(name) || is_to_s_name(name) || is_inspect_name(name)))
+  /* ...and with arguments the reader raises the arity ArgumentError after
+     reading them (emit_class_name_reader_arity), a statement expression
+     whose value is the bytes' NULL: bytes too, boxed below */
+  if (got == TY_POLY && (is_class_name_name(name) || is_to_s_name(name) || is_inspect_name(name)) &&
+      (argc == 0 || class_name_reader_argc_raises(c, id, name, argc, argv)))
     got = TY_STRING;
   /* an answer that can itself raise NoMethodError is the Class emitter's
      own class-method switch (the program's methods of the name, then the
@@ -2761,8 +2756,7 @@ int method_scope_arity(Compiler *c, int target, int *out) {
      key on, but its one declared parameter IS a real argument, so the wrapper
      shape under-reports the builtin's arity. Read the builtin's real arity off
      the Kernel table (String 1, Integer -2, puts -1, ...) instead (#4395). */
-  if (c->scopes[target].name && strncmp(c->scopes[target].name, "__bam_", 6) == 0 &&
-      c->scopes[target].body >= 0) {
+  if (bam_is_wrapper(c, target) && c->scopes[target].body >= 0) {
     /* one that reaches the program's def of the name instead (a reopen's)
        has that def's arity */
     int rd = cplan_bam_reopen_target(c, target);
@@ -2796,7 +2790,7 @@ int method_scope_arity(Compiler *c, int target, int *out) {
     nt_arr(nt, pn, "requireds", &n_req);
     nt_arr(nt, pn, "optionals", &n_opt);
     nt_arr(nt, pn, "posts", &n_post);
-    if (c->scopes[target].name && strncmp(c->scopes[target].name, "__bam_", 6) == 0 && n_req > 0)
+    if (bam_is_wrapper(c, target) && n_req > 0)
       n_req--;
     int rp = nt_ref(nt, pn, "rest");
     if (rp >= 0) {
@@ -8237,7 +8231,7 @@ int method_legacy_int_abi(Compiler *c, int mi, int recv_bound, char *out_sig, si
      __bam_r IS a real argument: only a receiver-bound wrapper's first
      parameter rides the self slot (recv_bound is the bind site's "this
      Method carries a receiver" flag). */
-  int is_bam = m->name && strncmp(m->name, "__bam_", 6) == 0;
+  int is_bam = bam_is_wrapper(c, mi);
   int pstart = (is_bam && recv_bound && m->nparams > 0) ? 1 : 0;
   /* both casts pass that receiver as `void *`; an Integer one holding its nil
      is an sp_oint, two registers, and only the thunk passes it as one */
@@ -8324,7 +8318,7 @@ int method_poly_abi(Compiler *c, int mi, int recv_bound, int *out_fixed, int *ou
   if (out_ret) *out_ret = 0;
   if (mi < 0) return 0;
   Scope *m = &c->scopes[mi];
-  int is_bam = m->name && strncmp(m->name, "__bam_", 6) == 0;
+  int is_bam = bam_is_wrapper(c, mi);
   int pstart = (is_bam && recv_bound && m->nparams > 0) ? 1 : 0;
   /* both casts pass that receiver as `void *`; an Integer one holding its nil
      is an sp_oint, two registers, and only the thunk passes it as one */
@@ -16169,6 +16163,18 @@ static void emit_dproc_block_locals(Compiler *c, int blk, const char *hp, const 
    one (a method's `&b` given no block) is no default proc. The block-literal
    arm splices a body, and a block argument has none: its default answered
    nil. */
+/* The Hash variant of a Hash.new that is the value of a local's write typed
+   a Hash, where the node itself was not: `h = Hash.new(0).tap { }` is
+   lowered to the write of the receiver and the block's statements after it,
+   and the variant pinned on the tap went to the write, not to the receiver.
+   TY_UNKNOWN for a node not such a value. */
+static TyKind hash_new_local_write_ty(Compiler *c, int id) {
+  const int *par = comp_parent_map(c);
+  int p = par ? par[id] : -1;
+  if (p < 0 || nt_kind(c->nt, p) != NK_LocalVariableWriteNode || nt_ref(c->nt, p, "value") != id) return TY_UNKNOWN;
+  TyKind t = comp_ntype(c, p);
+  return ty_is_hash(t) ? t : TY_UNKNOWN;
+}
 static int emit_hash_new_block_arg(Compiler *c, int id, int argc, Buf *b) {
   const NodeTable *nt = c->nt;
   int blk = nt_ref(nt, id, "block");
@@ -16999,12 +17005,15 @@ static int emit_new_call_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
       { *out = 1; return 1; }
     }
     /* Hash.new / Hash.new(default) whose variant was pinned on the node
-       (argument position pins PolyPoly): construct that variant directly. */
+       (argument position pins PolyPoly): construct that variant directly.
+       `Hash.new(0).tap { }` is lowered to a local's write of the receiver,
+       which holds the variant: the constructor takes it from there
+       (hash_new_local_write_ty). */
     if (cn && sp_streq(cn, "Hash") && nt_ref(nt, id, "block") < 0 &&
         (ty_is_hash(comp_ntype(c, id)) ||
-         ty_is_hash(write_slot_ty(c, id)))) {
+         ty_is_hash(write_slot_ty(c, id)) || ty_is_hash(hash_new_local_write_ty(c, id)))) {
       TyKind ht = ty_is_hash(comp_ntype(c, id)) ? comp_ntype(c, id)
-                                                : write_slot_ty(c, id);
+                : ty_is_hash(write_slot_ty(c, id)) ? write_slot_ty(c, id) : hash_new_local_write_ty(c, id);
       const char *hcn = ty_hash_cname(ht);
       if (argc == 0 || nt_kind(nt, argv[0]) == NK_NilNode) buf_printf(b, "sp_%sHash_new()", hcn);
       else emit_hash_new_with_default(c, ht, argv[0], b);
@@ -17047,7 +17056,8 @@ static int emit_new_call_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
          self, so pass NULL there. (#1379) */
       int dp_self = (g_emitting_class_id >= 0 && g_self && sp_streq(g_self, "self") &&
                      g_self_deref && sp_streq(g_self_deref, "->"));
-      const char *dp_cls = dp_self ? c->classes[g_emitting_class_id].name : NULL;
+      /* (the struct is named by the class's C name: a long name is hashed) */
+      const char *dp_cls = dp_self ? c->classes[g_emitting_class_id].c_name : NULL;
       buf_printf(pb, "static sp_RbVal _sp_hash_dproc_%s(sp_PolyPolyHash *_self_h, sp_RbVal _key, void *_dproc_self) {\n", dn);
       if (dp_self) buf_printf(pb, "  sp_%s *self = (sp_%s *)_dproc_self; (void)self;\n", dp_cls, dp_cls);
       else buf_puts(pb, "  (void)_dproc_self;\n");
@@ -18236,6 +18246,12 @@ static int emit_case_eq_call(Compiler *c, int id, Buf *b) {
            always-false fallback below). So does an object slot that may be nil
            (Repr.may_nil), which is all `nil == a[1]` reaches here. */
         buf_puts(b, "(("); emit_expr(c, other, b); buf_printf(b, ") %s 0)", eq ? "==" : "!=");
+      }
+      /* a Class slot holds its nil as the nil class value (a nil-defaulted
+         parameter given a Class elsewhere): its own test, where the
+         fallback below answered false for the nil */
+      else if (ot == TY_CLASS) {
+        buf_puts(b, eq ? "sp_class_nil_p(" : "(!sp_class_nil_p("); emit_expr(c, other, b); buf_puts(b, eq ? ")" : "))");
       }
       else { buf_puts(b, "(("); emit_expr_for_effect(c, other, b); buf_printf(b, "), %d)", eq ? 0 : 1); }
       if (r_niltyped) buf_puts(b, ")");
@@ -23379,23 +23395,6 @@ const char *bam_builtin_sym(Compiler *c, int mi, const char *dflt) {
   return s ? s : dflt;
 }
 
-/* The synthesized wrapper a bound builtin's Method resolves to
-   (`"a b".method(:split)`): its parameter list holds the receiver alone, and
-   the builtin's own arguments pass through it unlisted, so no count can be
-   read off it. */
-static int bam_wrapper(const Scope *tm) {
-  return tm->name && strncmp(tm->name, "__bam_", 6) == 0;
-}
-
-/* A binop wrapper (`__bam_r <op> __bam_a`): its one operand is a real
-   parameter, unlike the arguments a method wrapper forwards. The wrapper
-   whose call sites disagree names its rest `*__bam_a` too, but a rest takes
-   any count, zero included (`s.method(:split).call`), so it is not one. */
-int bam_binop_wrapper(const Scope *tm) {
-  return bam_wrapper(tm) && tm->rest_idx < 0 && tm->nparams >= 2 && tm->pnames &&
-         tm->pnames[1] && sp_streq(tm->pnames[1], "__bam_a");
-}
-
 static void emit_call_unwrapped(Compiler *c, int id, Buf *b);
 static int array_hash_reopen_mi(Compiler *c, int id, TyKind rt, const char *nm, int *aci_out);
 /* A copy of the receiver carries its instance variables (BOPF_COPY_CLASS:
@@ -23468,7 +23467,8 @@ static int emit_bivar_copy_wrap(Compiler *c, int id, Buf *b) {
     ret = rt;
     dboxed = 0;
   }
-  emit_ctype(c, ret, b); buf_printf(b, " %s = %s", dn, call.p ? call.p : "");
+  /* (a String copy the site keeps as its handle: the copy arm answers bytes) */
+  emit_ctype(c, ret, b); buf_printf(b, ret == TY_STRBUF ? " %s = SP_STR_HDL(%s)" : " %s = %s", dn, call.p ? call.p : "");
   free(pre.p); free(guard.p); free(call.p);
   buf_printf(b, dboxed ? "; SP_GC_ROOT_RBVAL(%s); " : "; SP_GC_ROOT(%s); ", dn);
   if (boxed_copy == 2 && !is_object_copy(nm))
@@ -26438,6 +26438,37 @@ int emit_unresolved_call(Compiler *c, int id, Buf *b) {
       view_pop(c, vw);
       view_unbind(g_n_argov - 1);
       return 1;
+    }
+    {
+      /* the same with a literal block, hoisted to a proc: an Enumerable walk
+         with a block on a receiver only the run time knows that nothing
+         above claimed (`h = Hash.new(0); h.min_by { |k, v| v }`, a Hash no
+         store typed) was this site's NoMethodError (#12772). It comes
+         after the Hash face's re-dispatch above, which takes the names a
+         Hash answers itself. */
+      const char *fpn = nt_str(nt, id, "name");
+      const char *fpop = fpn ? poly_enum_op_for(fpn) : NULL;
+      int flb = nt_ref(nt, id, "block");
+      /* (no argument, which the walk would drop, and no `&.`, whose guard
+         re-enters the call) */
+      if (fpop && recv >= 0 && grt == TY_POLY && flb >= 0 && nt_kind(nt, flb) == NK_BlockNode && argc == 0 &&
+          !nt_safe_nav(nt, id)) {
+        int fbt = hoist_call_block_proc(c, id);
+        if (fbt >= 0) {
+          Buf fpr; memset(&fpr, 0, sizeof fpr); emit_boxed(c, recv, &fpr);
+          Buf fcall; memset(&fcall, 0, sizeof fcall);
+          buf_puts(&fcall, "({ ");
+          emit_poly_iter_recv_reject(c, id, fpn, &fpr, &fcall, 0);
+          buf_printf(&fcall, "sp_poly_enum_proc(%s, %s, _t%d); })", fpr.p ? fpr.p : "sp_box_nil()", fpop, fbt);
+          free(fpr.p);
+          Repr fretr = repr_of(c, id);
+          TyKind fret = fretr.as_ty;
+          if (fretr.kind == RK_BOXED || fret == TY_UNKNOWN) buf_puts(b, fcall.p);
+          else emit_unbox_text(c, fret, fcall.p, b);
+          free(fcall.p);
+          return 1;
+        }
+      }
     }
     /* Every builtin container and scalar has a closed method table, so an
        unresolved call on one is a real NoMethodError rather than a typo worth
@@ -29729,7 +29760,11 @@ static void emit_nil_target_head_r(Compiler *c, int id, Buf *b, const char *lead
          NULL handle is nil to the test below. One nothing runs after
          keeps its bytes.) */
       hstr = !ko && ob.p && ty[i] == TY_STRING &&
-             (rest_runs || later_operand_runs(c, node, n, -1, i));
+             (rest_runs || later_operand_runs(c, node, n, -1, i) ||
+              /* a call answers its String as the handle when the callee is
+                 spliced in (repr_call_result_storage): held as one too,
+                 where a bytes temp took the handle for its bytes */
+              nt_kind(c->nt, node[i]) == NK_CallNode);
       if (hstr) buf_puts(b, "sp_String *");
       else if (ko) buf_puts(b, oint_ctype(ty[i])); else emit_ctype(c, ty[i], b);
       /* (one representation: the handle temp takes a value of either face,
@@ -32621,6 +32656,10 @@ static void emit_call_inner(Compiler *c, int id, Buf *b) {
   if (emit_call_on_held_self_answer(c, id, b)) return;
   if (emit_main_text_call(c, id, b)) return;
   refuse_prepass_at_emit(c, id);
+  /* a define_method of a name it cannot read, which the scope walk left as
+     its raise (dm_name): the plan's refusal, where the method it is in can
+     run (a macro form expands it for no name) */
+  if (nt_str(c->nt, id, "dm_name")) refuse_from_plan(c, id, CRF_LIMIT, "refuse-limit");
   if (emit_call_recv_held_first(c, id, b)) return;
   if (g_plan_check) ucall_emitted(id);
   if (g_repr_check) repr_check_ask(c, id);
@@ -34029,9 +34068,9 @@ int emit_method_tramp_fn(Compiler *c, Scope *tm, int shift, const char *fname,
      wrapper for a different receiver. Give that wrapper the same boxed
      call path as the captured String methods. */
   int site = (int)nt_int(nt, tm->def_node, "bam_site", 0) - 1;
-  int fixed_boxed_wrapper = boxed_src && nt_int(nt, tm->def_node, "bam_poly", 0) &&
-                           cplan_bam_string_guard(c, site, (int)(tm - c->scopes)) >= 0;
-  int bind = !tm->cs_synth && (!bam_wrapper(tm) || tm->rest_idx >= 0 || fixed_boxed_wrapper);
+  int fixed_boxed_wrapper = boxed_src && bam_poly_wrapper(c, tm->idx) &&
+                           cplan_bam_string_guard(c, site, tm->idx) >= 0;
+  int bind = !tm->cs_synth && (!bam_is_wrapper(c, tm->idx) || tm->rest_idx >= 0 || fixed_boxed_wrapper);
   int nreq = 0, nfixed = 0;
   for (int k = shift; k < np && bind; k++) {
     if (k == tm->rest_idx || k == tm->kwrest_idx) continue;
@@ -34122,7 +34161,7 @@ int emit_method_tramp_fn(Compiler *c, Scope *tm, int shift, const char *fname,
      CRuby raises ArgumentError), as the direct `.call` route refuses it;
      a unary wrapper has none (its own args pass through unlisted) and is
      not judged. */
-  if (bam_binop_wrapper(tm)) {
+  if (bam_binop_wrapper(c, tm->idx)) {
     buf_puts(pb, "  if (argc < 1) ");
     emit_arity_raise(pb, "argc", 1, 2, NULL);
     buf_puts(pb, ";\n");
@@ -36160,6 +36199,18 @@ int respond_to_static_answer(Compiler *c, int id, int recv, TyKind rt, const cha
   if (!resolved && recv >= 0 && builtin_reopen_vis_class(c, -1, rt, qm) >= 0) {
     if (!foldable) return -1;
     resolved = 1; yes = include_all;
+  }
+  /* a boxed receiver that may hold a blank slate's object (class X <
+     BasicObject) lacking the name: Object's universal names are not its,
+     so the run time answers (sp_poly_responds_builtin, which asks the
+     generated sp_blank_slate_rt). `defined?(b.freeze)` where b may be such
+     an object or a Hash answered "method" for the object (#12789). */
+  if (!resolved && (rt == TY_POLY || rt == TY_UNKNOWN) && !basicobject_own_method(qm) && program_has_blank_slate(c)) {
+    int in_uni = 0;
+    for (int u = 0; uni[u] && !in_uni; u++) in_uni = sp_streq(qm, uni[u]);
+    for (int k = 0; in_uni && k < c->nclasses; k++)
+      if (class_is_blank_slate(c, k) && !comp_class_is_module(c, &c->classes[k]) &&
+          call_target(c, -1, k, qm, 0, NULL) < 0 && !call_attr_target(c, -1, k, qm, CT_ATTR, NULL)) return -1;
   }
   for (int u = 0; !resolved && uni[u]; u++) if (sp_streq(qm, uni[u])) { yes = resolved = 1; break; }
   /* an Array (Hash) subclass instance answers Array's (Hash's) names (#7449) */

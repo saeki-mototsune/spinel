@@ -1466,6 +1466,9 @@ int emit_call_reflection_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
      one visibility. inherit=false restricts the lookup to own definitions. */
   int md_mask = method_defined_vis_mask(name), md_family = md_mask != 0;
   int md_pub = md_mask & 1, md_prot = (md_mask & 2) != 0, md_priv = (md_mask & 4) != 0;
+  /* an object whose class defines the name itself (an options object's
+     accessor) answers through that method, as its const_get does */
+  if (md_family && recv >= 0 && obj_defines_own(c, id, recv, name)) md_family = 0;
   /* a constant path receiver (`CGI::EscapeExt.method_defined?`, cgi/escape.rb)
      names its class by the leaf, as constant paths resolve here */
   if (md_family && recv >= 0 && argc >= 1 && nt_type(nt, recv) &&
@@ -1580,6 +1583,9 @@ int emit_call_reflection_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
       self_cls = scope_self_cls_text(c, encl, selfbuf, sizeof selfbuf);
     }
     TyKind nty = infer_type(c, argv[0]);
+    /* a splat (`*args` in a synthesized wrapper) is not a name: the array
+       its elements make is no Symbol or String */
+    if (nt_kind(nt, argv[0]) == NK_SplatNode) nty = TY_UNKNOWN;
     /* a literal name on a literal class the table does not cover (a builtin
        class, which the literal branch above left) is refused below, as
        refl_md_dynamic_used, which writes the table, does not count it */
@@ -1588,6 +1594,9 @@ int emit_call_reflection_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
     if (inherit_lit >= 0 && (recv >= 0 || self_cls) && (nty == TY_SYMBOL || nty == TY_STRING || nty == TY_POLY) &&
         !refl_md_literal_call(nt, recv, argv[0])) {
       int mask = (md_pub ? 1 : 0) | (md_prot ? 2 : 0) | (md_priv ? 4 : 0), t = 0;
+      /* the answer is a C int; where the call's value is boxed (a program method
+         of the name beside this one lets the dispatch answer anything), box it */
+      int boxed = repr_of(c, id).kind == RK_BOXED;
       /* the classes whose call there takes the entry: their cells (the plan's list, cplan_presence_list), the
          reflection table for any other */
       CplanPresList pl;
@@ -1600,6 +1609,7 @@ int emit_call_reflection_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
         emit_presence_arms(c, &pl, key, &arms);
         cplan_presence_list_free(&pl);
       }
+      if (boxed) buf_puts(b, "sp_box_bool(");
       if (t) buf_printf(b, "({ sp_Class _c%d = ", t);
       else buf_puts(b, "sp_refl_method_defined(");
       /* a class held boxed (out of an Array, say) is unboxed to its sp_Class */
@@ -1621,7 +1631,7 @@ int emit_call_reflection_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
         buf_puts(b, nty == TY_SYMBOL ? ", sp_sym_to_s_frozen(" : ", (");
         emit_expr(c, argv[0], b);
       }
-      buf_printf(b, "), %d, %d)%s", mask, inherit_lit, t ? "; })" : "");
+      buf_printf(b, "), %d, %d)%s%s", mask, inherit_lit, t ? "; })" : "", boxed ? ")" : "");
       return 1;
     }
   }
@@ -2512,12 +2522,14 @@ static int emit_setter_assign_value(Compiler *c, int id, const int *argv, Buf *b
       if (at == TY_POLY) buf_printf(decl, "SP_GC_ROOT_RBVAL(lv_%s); ", svn);
       else if (needs_root(at) && !comp_ty_value_obj(c, at)) buf_printf(decl, "SP_GC_ROOT(lv_%s); ", svn);
       if (g_pre) { buf_puts(g_pre, "\n"); buf_puts(b, "({ "); }
-      nt_node_set_arr((NodeTable *)nt, argsn, "arguments", one, 1);
+      /* (a swap the table undoes: the load record places the read and is
+         not built again, as it was for every such setter) */
+      int held_n = 0;
+      int *held = nt_node_swap_arr((NodeTable *)nt, argsn, "arguments", one, 1, &held_n);
       buf_puts(b, "(void)(");
       emit_setter_call_for_effect(c, id, shr, b);
       buf_puts(b, "); ");
-      int back[1] = { saved0 };
-      nt_node_set_arr((NodeTable *)nt, argsn, "arguments", back, 1);
+      nt_node_restore_arr((NodeTable *)nt, argsn, "arguments", held, held_n);
       /* the assignment's value is the argument as written, nil
          included: its oint where the consumer takes one */
       if (shr && !hv) {
@@ -4088,6 +4100,8 @@ int emit_call_new_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const c
      exception layout and state for an exception subclass. */
   if (recv >= 0 && sp_streq(name, "allocate")) {
     int oc = allocate_on_own_class(c, id);
+    if (oc >= 0 && c->classes[oc].is_native_class)
+      unsupported_feature(c, id, "Class#allocate on a class whose instances are a native struct (StringIO, a package's native_struct class): the C it names has no pool. Construct the object with new.");
     if (oc >= 0 && !class_is_exc_subclass(c, oc)) { emit_own_class_alloc(c, id, oc, b); return 1; }
   }
   if (recv >= 0 && sp_streq(name, "allocate") && argc == 0 && comp_ntype(c, recv) == TY_CLASS &&
@@ -4102,6 +4116,10 @@ int emit_call_new_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const c
       buf_printf(b, "(sp_raise_cls(\"NoMethodError\", sp_stage_recv_msg(\"undefined method 'allocate' for module %s\", sp_box_class((sp_Class){%d}))), sp_box_nil())", mn, acid);
       return 1;
     }
+    /* a native struct's class has no pool for allocate to draw from: the
+       C named one and did not build */
+    if (acid >= 0 && c->classes[acid].is_native_class)
+      unsupported_feature(c, id, "Class#allocate on a class whose instances are a native struct (StringIO, a package's native_struct class): the C it names has no pool. Construct the object with new.");
     if (acid >= 0) {
       char rcb[256];
       emit_obj_alloc_expr(c, acid, ctor_recv_rtid(c, acid, recv, rcb, sizeof rcb), b);
@@ -6132,6 +6150,30 @@ int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
         int oc = allocate_on_own_class(c, id);
         if (oc >= 0 && !class_is_exc_subclass(c, oc)) { emit_own_class_alloc(c, id, oc, b); return 1; }
       }
+      /* a subclass's instance where the call's slot is the ancestor's (an
+         ancestor's class method run with a subclass as self, nokogiri's
+         XML::Document.parse for HTML5::Document): the pointer as that slot
+         spells it, which C asks for although the layouts agree (#3418) */
+      /* (the call being wrapped, not a bare `new` among its arguments,
+         which takes its own cast) */
+      static int s_new_upcast = -1;
+      if (is_new_name(name) && user_new < 0 && s_new_upcast != id) {
+        TyKind nt_ty = comp_ntype(c, id);
+        int sc = ty_is_object(nt_ty) ? ty_object_class(nt_ty) : -1;
+        int below = 0;
+        for (int k = sc >= 0 && sc != new_cls ? c->classes[new_cls].parent : -1; k >= 0; k = c->classes[k].parent)
+          if (k == sc) { below = 1; break; }
+        if (below && !c->classes[sc].is_value_type && !c->classes[new_cls].is_value_type) {
+          Buf inner; memset(&inner, 0, sizeof inner);
+          int sv_upcast = s_new_upcast;
+          s_new_upcast = id;
+          int done = emit_call_class_method_arms(c, id, &inner, nt, name, recv, argc, argv);
+          s_new_upcast = sv_upcast;
+          if (done) buf_printf(b, "((sp_%s *)%s)", c->classes[sc].c_name, inner.p ? inner.p : "");
+          free(inner.p);
+          if (done) return 1;
+        }
+      }
       if (is_new_name(name) && user_new < 0) {
         ClassInfo *ncls = &c->classes[new_cls];
         /* a native class's bare `new` uses the declared constructor, exactly
@@ -6180,7 +6222,7 @@ int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
           if (initm >= 0 && ctor_needs_self_defaults_argv(c, initm, dargv, dargc)) {
             int subs = 0, plain = nt_ref(nt, id, "block") < 0;
             for (int k = 0; k < c->nclasses; k++) {
-              if (k == new_cls || !is_descendant(c, k, new_cls)) continue;
+              if (k == new_cls || !is_descendant(c, k, new_cls) || !cplan_cmethod_may_run_on(c, encl, k)) continue;
               ClassInfo *kc = &c->classes[k];
               int ik = cplan_hook_target(c, -1, k, "initialize", NULL);
               if (kc->is_value_type || kc->is_struct || kc->is_native_class || ik < 0 || c->scopes[ik].yields ||
@@ -6194,14 +6236,29 @@ int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
               if (arms) {
                 buf_puts(b, "(");
                 for (int k = 0; k < c->nclasses; k++) {
-                  if (k == new_cls || !is_descendant(c, k, new_cls)) continue;
+                  if (k == new_cls || !is_descendant(c, k, new_cls) || !cplan_cmethod_may_run_on(c, encl, k)) continue;
+                  int ik = cplan_hook_target(c, -1, k, "initialize", NULL);
+                  char amsg[512];
+                  if (ik >= 0 && call_static_arity_error(c, &c->scopes[ik], dargc, dargv, amsg, sizeof amsg)) {
+                    buf_printf(b, "%s == %d ? (sp_raise_cls(\"ArgumentError\", ", skey, k);
+                    buf_puts(b, "\"");
+                    emit_c_escaped_n(b, amsg, strlen(amsg));
+                    buf_puts(b, "\"");
+                    buf_printf(b, "), (sp_%s *)NULL) : ", ncls->c_name);
+                    continue;
+                  }
                   buf_printf(b, "%s == %d ? (sp_%s *)", skey, k, ncls->c_name);
-                  emit_ctor_alloc_init(c, k, cplan_hook_target(c, -1, k, "initialize", NULL),
-                                       nt_ref(nt, id, "arguments"), id, scls, b);
+                  emit_ctor_alloc_init(c, k, ik, nt_ref(nt, id, "arguments"), id, scls, b);
                   buf_puts(b, " : ");
                 }
               }
-              emit_ctor_alloc_init(c, new_cls, initm, nt_ref(nt, id, "arguments"), id, scls, b);
+              char bmsg[512];
+              if (arms && call_static_arity_error(c, &c->scopes[initm], dargc, dargv, bmsg, sizeof bmsg)) {
+                buf_puts(b, "(sp_raise_cls(\"ArgumentError\", \"");
+                emit_c_escaped_n(b, bmsg, strlen(bmsg));
+                buf_printf(b, "\"), (sp_%s *)NULL)", ncls->c_name);
+              }
+              else emit_ctor_alloc_init(c, new_cls, initm, nt_ref(nt, id, "arguments"), id, scls, b);
               if (arms) buf_puts(b, ")");
               return 1;
             }
@@ -6221,7 +6278,8 @@ int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
             if (subtree_has_side_effect(c, av0[a])) plain = 0;
           int nsub = 0;
           for (int k = 0; plain && k < c->nclasses; k++) {
-            if (k == new_cls || !is_descendant(c, k, new_cls) || !class_has_ctor(&c->classes[k])) continue;
+            if (k == new_cls || !is_descendant(c, k, new_cls) || !class_has_ctor(&c->classes[k]) ||
+                !cplan_cmethod_may_run_on(c, encl, k)) continue;
             ClassInfo *kc = &c->classes[k];
             int ik = cplan_hook_target(c, -1, k, "initialize", NULL);
             if (kc->is_value_type || kc->is_struct || kc->is_native_class ||
@@ -6232,16 +6290,15 @@ int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
           if (plain && nsub > 0) {
             buf_puts(b, "(");
             for (int k = 0; k < c->nclasses; k++) {
-              if (k == new_cls || !is_descendant(c, k, new_cls) || !class_has_ctor(&c->classes[k])) continue;
+              if (k == new_cls || !is_descendant(c, k, new_cls) || !class_has_ctor(&c->classes[k]) ||
+                  !cplan_cmethod_may_run_on(c, encl, k)) continue;
               int ik = cplan_hook_target(c, -1, k, "initialize", NULL);
               /* (a subclass whose initialize cannot take the call's
-                 arguments raises CRuby's ArgumentError in its own arm: the
-                 filler's raise is a statement ahead of the dispatch, which
-                 would run for every class) */
-              char amsg[256];
-              int na = 0;
-              call_args(nt, id, &na);
-              if (ik >= 0 && arity_count_error(c, &c->scopes[ik], na, amsg, sizeof amsg)) {
+                 arguments raises CRuby's ArgumentError in its own arm, and any
+                 runtime splat/kw check or temp hoisted by emit_args_filled
+                 stays inside that arm rather than running ahead of dispatch) */
+              char amsg[512];
+              if (ik >= 0 && call_static_arity_error(c, &c->scopes[ik], nargs0, av0, amsg, sizeof amsg)) {
                 buf_printf(b, "%s == %d ? (sp_raise_cls(\"ArgumentError\", ", skey, k);
                 buf_puts(b, "\"");
                 emit_c_escaped_n(b, amsg, strlen(amsg));
@@ -6249,19 +6306,52 @@ int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
                 buf_printf(b, "), (sp_%s *)NULL) : ", ncls->c_name);
                 continue;
               }
-              buf_printf(b, "%s == %d ? (sp_%s *)sp_%s_new(", skey, k, ncls->c_name, c->classes[k].c_name);
-              const char *klead = emit_ctor_rt_arg(c, k, scls, b);
-              if (ik >= 0) emit_args_filled(c, ik, nt_ref(nt, id, "arguments"), klead, b);
-              /* (an initialize that takes its block as a proc takes it in
-                 each arm, as the static constructor below does) */
-              if (ik >= 0) emit_ctor_block_slot(c, id, ik, c->scopes[ik].nparams > 0 ? ", " : klead, b);
-              buf_puts(b, ") : ");
+              buf_printf(b, "%s == %d ? (sp_%s *)", skey, k, ncls->c_name);
+              if (ik >= 0 && ctor_needs_self_defaults_argv(c, ik, av0, nargs0)) {
+                emit_ctor_alloc_init(c, k, ik, nt_ref(nt, id, "arguments"), id, scls, b);
+              }
+              else {
+                Buf apre, acall;
+                memset(&apre, 0, sizeof apre);
+                memset(&acall, 0, sizeof acall);
+                Buf *sv_pre = g_pre; int sv_ind = g_indent;
+                g_pre = &apre; g_indent = 0;
+                buf_printf(&acall, "sp_%s_new(", c->classes[k].c_name);
+                const char *klead = emit_ctor_rt_arg(c, k, scls, &acall);
+                if (ik >= 0) emit_args_filled(c, ik, nt_ref(nt, id, "arguments"), klead, &acall);
+                /* (an initialize that takes its block as a proc takes it in
+                   each arm, as the static constructor below does) */
+                if (ik >= 0) emit_ctor_block_slot(c, id, ik, c->scopes[ik].nparams > 0 ? ", " : klead, &acall);
+                buf_puts(&acall, ")");
+                g_pre = sv_pre; g_indent = sv_ind;
+                if (apre.p && apre.len) buf_printf(b, "({ %s%s; })", apre.p, acall.p);
+                else buf_puts(b, acall.p);
+                free(apre.p); free(acall.p);
+              }
+              buf_puts(b, " : ");
             }
-            buf_printf(b, "sp_%s_new(", ncls->c_name);
-            const char *nlead = emit_ctor_rt_arg(c, new_cls, scls, b);
-            if (initm >= 0) emit_args_filled(c, initm, nt_ref(nt, id, "arguments"), nlead, b);
-            if (initm >= 0) emit_ctor_block_slot(c, id, initm, c->scopes[initm].nparams > 0 ? ", " : nlead, b);
-            buf_puts(b, "))");
+            char bmsg[512];
+            if (initm >= 0 && call_static_arity_error(c, &c->scopes[initm], nargs0, av0, bmsg, sizeof bmsg)) {
+              buf_puts(b, "(sp_raise_cls(\"ArgumentError\", \"");
+              emit_c_escaped_n(b, bmsg, strlen(bmsg));
+              buf_printf(b, "\"), (sp_%s *)NULL))", ncls->c_name);
+            }
+            else {
+              Buf apre, acall;
+              memset(&apre, 0, sizeof apre);
+              memset(&acall, 0, sizeof acall);
+              Buf *sv_pre = g_pre; int sv_ind = g_indent;
+              g_pre = &apre; g_indent = 0;
+              buf_printf(&acall, "sp_%s_new(", ncls->c_name);
+              const char *nlead = emit_ctor_rt_arg(c, new_cls, scls, &acall);
+              if (initm >= 0) emit_args_filled(c, initm, nt_ref(nt, id, "arguments"), nlead, &acall);
+              if (initm >= 0) emit_ctor_block_slot(c, id, initm, c->scopes[initm].nparams > 0 ? ", " : nlead, &acall);
+              buf_puts(&acall, ")");
+              g_pre = sv_pre; g_indent = sv_ind;
+              if (apre.p && apre.len) buf_printf(b, "({ %s%s; }))", apre.p, acall.p);
+              else buf_printf(b, "%s)", acall.p);
+              free(apre.p); free(acall.p);
+            }
             return 1;
           }
         }

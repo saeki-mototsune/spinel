@@ -1149,8 +1149,10 @@ static int const_visibility_names(const NodeTable *nt, int call, const char *nm)
 int const_path_private(Compiler *c, int id, char *msg, size_t msg_n) {
   const NodeTable *nt = c->nt;
   if (nt_kind(nt, id) != NK_ConstantPathNode || !c->node_cbody) return 0;
-  /* (a path that is `Object.const_get("P::A")` rewritten reads it) */
-  if (nt_int(nt, id, "const_get_read", 0)) return 0;
+  /* (a path that is `Object.const_get("P::A")` rewritten reads it, and so
+     does one the reopening of a builtin class spelled bare and the desugar
+     qualified: that read is lexical, inside the class) */
+  if (nt_int(nt, id, "const_get_read", 0) || nt_int(nt, id, "lexical_read", 0)) return 0;
   int par = nt_ref(nt, id, "parent");
   NodeKind pk = par >= 0 ? nt_kind(nt, par) : NK_NilNode;
   if (pk != NK_ConstantReadNode && pk != NK_ConstantPathNode) return 0;
@@ -1328,7 +1330,19 @@ const char *superclass_builtin_exc_name(const Compiler *c, const NodeTable *nt, 
       }
     }
   }
-  return is_builtin_exception_name(leaf) ? leaf : NULL;
+  if (is_builtin_exception_name(leaf)) return leaf;
+  /* a constant the program assigned from one (`MyErr = StandardError;
+     class E < MyErr`): the alias chain is followed to the builtin it
+     names, at most once per constant (a cycle ends); without it the class
+     was taken for a plain object and `raise E` was the TypeError */
+  if (is_read) {
+    const char *src = leaf;
+    for (int d = 0; src && d <= c->nconsts; d++) {
+      src = const_alias_source((Compiler *)c, src);
+      if (src && is_builtin_exception_name(src)) return src;
+    }
+  }
+  return NULL;
 }
 int class_inherits_builtin_exception(Compiler *c, int ci) {
   for (int k = ci; k >= 0; k = c->classes[k].parent)
@@ -2502,12 +2516,8 @@ static int hash_new_default_arg_compute(Compiler *c, int recv) {
     Scope *sc = comp_scope_of(c, recv);
     if (!sc) return -1;
     int found = -1;
-    for (int r = lw_shared_first(c, vn, (int)(sc - c->scopes)); r >= 0;
-         r = lw_shared_next(r)) {
-      int w = lw_shared_node(r);
+    for (int w = comp_lvw_first_valued(c, (int)(sc - c->scopes), vn); w >= 0; w = comp_lvw_next_valued(c, w, (int)(sc - c->scopes), vn)) {
       if (nt_kind(nt, w) != NK_LocalVariableWriteNode) continue;
-      const char *wn = nt_str(nt, w, "name");
-      if (!wn || !sp_streq(wn, vn) || comp_scope_of(c, w) != sc) continue;
       int val = nt_ref(nt, w, "value");
       int dn = val >= 0 ? hash_new_default_arg(c, val) : -1;
       if (dn < 0) return -1;                 /* a non-matching write: dynamic */
@@ -3252,11 +3262,8 @@ int hash_new_blockless(Compiler *c, int recv) {
     Scope *sc = vn ? comp_scope_of(c, recv) : NULL;
     if (!sc) return 0;
     int found = 0;
-    for (int r = lw_shared_first(c, vn, (int)(sc - c->scopes)); r >= 0; r = lw_shared_next(r)) {
-      int w = lw_shared_node(r);
+    for (int w = comp_lvw_first_valued(c, (int)(sc - c->scopes), vn); w >= 0; w = comp_lvw_next_valued(c, w, (int)(sc - c->scopes), vn)) {
       if (nt_kind(nt, w) != NK_LocalVariableWriteNode) continue;
-      const char *wn = nt_str(nt, w, "name");
-      if (!wn || !sp_streq(wn, vn) || comp_scope_of(c, w) != sc) continue;
       int val = nt_ref(nt, w, "value");
       if (val < 0 || !hash_new_blockless(c, val)) return 0;
       found = 1;
@@ -3366,6 +3373,27 @@ int return_in_lambda(Compiler *c, int rid) {
       const char *cn = nt_str(nt, par[n], "name");
       if (cn && is_lambda_constructor(cn) && nt_ref(nt, par[n], "receiver") < 0) return 1;
     }
+  }
+  return 0;
+}
+/* Does any node under `root`, other than the subtree rooted at `skip` (-1:
+   none), carry a ReturnNode? A def, class or module is a boundary, its
+   return leaves it; a block or a lambda is not. Used to reject a method with
+   more than one return shape, and a block body a `return` may decide. */
+int subtree_has_return(const NodeTable *nt, int root, int skip) {
+  if (root < 0 || root == skip) return 0;
+  NodeKind k = nt_kind(nt, root);
+  if (k == NK_ReturnNode) return 1;
+  if (k == NK_DefNode || k == NK_ClassNode || k == NK_ModuleNode) return 0;
+  int nr = nt_num_refs(nt, root);
+  for (int i = 0; i < nr; i++)
+    if (subtree_has_return(nt, nt_ref_at(nt, root, i), skip)) return 1;
+  int na = nt_num_arrs(nt, root);
+  for (int i = 0; i < na; i++) {
+    int n = 0;
+    const int *ids = nt_arr_at(nt, root, i, &n);
+    for (int j = 0; j < n; j++)
+      if (subtree_has_return(nt, ids[j], skip)) return 1;
   }
   return 0;
 }
@@ -3893,6 +3921,11 @@ static int yvt_poly_recv_may_reach(Compiler *c, int cid, int mi) {
   return infer_type(c, crecv) == TY_POLY;
 }
 
+/* the yield_value_type query in progress: its method, and whether that method
+   is an initialize that yields. yvt_reaches reads the answer for that method
+   alone, and asks itself for any other (a collector nested in the query,
+   yield_block_tails through a receiver's inference, asks of its own). */
+static int g_yvt_mi_init = -1, g_yvt_mi_init_mi = -1;
 static int yvt_reaches(Compiler *c, int cid, int mi) {
   /* A `new` on a cycle of constructors hands its block to the initialize's
      proc-form clone as a proc (ctor_site_on_cycle), so it is no site of the
@@ -3907,8 +3940,10 @@ static int yvt_reaches(Compiler *c, int cid, int mi) {
   /* the rest is a `new` reaching an initialize: the method's side first,
      before the site's fields are read (every site asks this of every
      yielding method) */
+  int known = mi == g_yvt_mi_init_mi ? g_yvt_mi_init : -1;
+  if (known == 0) return 0;
   const char *mn = c->scopes[mi].name;
-  if (!mn || !is_initialize_name(mn) || !c->scopes[mi].yields) return 0;
+  if (known < 0 && (!mn || !is_initialize_name(mn) || !c->scopes[mi].yields)) return 0;
   const NodeTable *nt = c->nt;
   const char *cn = nt_str(nt, cid, "name");
   int crecv = nt_ref(nt, cid, "receiver");
@@ -3963,6 +3998,15 @@ TyKind block_next_value_ty(Compiler *c, int node) {
     }
   }
   return r;
+}
+
+/* The jump a literal block's body ends in (`break`, `redo`, `retry`,
+   `return`: nt_block_tail_jump) where no `next` in the body hands the block
+   a value (block_next_value_ty), so that the block never completes with one;
+   -1 otherwise. `{ next 7 if f; return :r }` can still hand 7. */
+int block_leaving_jump(Compiler *c, int blk) {
+  int j = nt_block_tail_jump(c->nt, blk);
+  return j >= 0 && block_next_value_ty(c, nt_ref(c->nt, blk, "body")) == TY_UNKNOWN ? j : -1;
 }
 
 /* Is `t` a kind block_store_value_ty answers: a concrete one that is not
@@ -4204,26 +4248,21 @@ TyKind yield_value_type(Compiler *c, int mi) {
   int pf_fwd = 0, poly_site = 0;
   YvtIndex *y = yvt_get(c);
   YvtIt yit; yvt_it_init(c, &yit, mi);
-  /* The call sites are taken in the program's order (prog_sort): where the
-     first site's block answers (a method specialized per site keeps one), it
-     is the site the program reaches first, whichever file holds it, not the
-     one the node table happens to number first. */
+  /* The call sites that reach the method are taken in the program's order
+     (prog_sort): where the first site's block answers (a method specialized
+     per site keeps one), it is the site the program reaches first, whichever
+     file holds it, not the one the node table happens to number first. The
+     sites of the name that do not reach it, nearly all of the list on a
+     large program (every `each` is a site of every each), are dropped first:
+     sorting them all for each method's value was a third of a Rails
+     program's fixpoint. */
   int nsite = 0, csite = 0, si = 0, *site = NULL;
+  int mi_init = is_initialize_name(c->scopes[mi].name ? c->scopes[mi].name : "") && c->scopes[mi].yields;
+  int saved_init = g_yvt_mi_init, saved_init_mi = g_yvt_mi_init_mi;
+  g_yvt_mi_init = mi_init; g_yvt_mi_init_mi = mi;
   for (int ii; (ii = yvt_it_next(&yit)) >= 0; ) {
-    if (nsite == csite) {
-      csite = csite ? csite * 2 : 16;
-      site = realloc(site, sizeof(int) * (size_t)csite);
-      if (!site) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
-    }
-    site[nsite++] = ii;
-  }
-  prog_sort(c, site, nsite, y->ids);
-  for (int ii; (ii = si < nsite ? site[si++] : -1) >= 0; ) {
     int cid = y->ids[ii];
-    /* A `callee(...)` forward carries its block implicitly inside the `...`
-       (no explicit block node); treat it as a forwarded block too. */
     if (!yvt_may_reach(c, ii, mi)) continue;
-    int fwd_args = y->fwd ? y->fwd[ii] : yvt_call_forwards_block(nt, cid);
     /* skip calls that live inside method mi itself (recursive self-calls);
        only external call sites provide a concrete block value type */
     if ((int)(comp_scope_of(c, cid) - c->scopes) == mi) continue;
@@ -4231,6 +4270,20 @@ TyKind yield_value_type(Compiler *c, int mi) {
       if (yvt_poly_recv_may_reach(c, cid, mi)) poly_site = 1;
       continue;
     }
+    if (nsite == csite) {
+      csite = csite ? csite * 2 : 16;
+      site = realloc(site, sizeof(int) * (size_t)csite);
+      if (!site) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    }
+    site[nsite++] = ii;
+  }
+  g_yvt_mi_init = saved_init; g_yvt_mi_init_mi = saved_init_mi;
+  prog_sort(c, site, nsite, y->ids);
+  for (int ii; (ii = si < nsite ? site[si++] : -1) >= 0; ) {
+    int cid = y->ids[ii];
+    /* A `callee(...)` forward carries its block implicitly inside the `...`
+       (no explicit block node); treat it as a forwarded block too. */
+    int fwd_args = y->fwd ? y->fwd[ii] : yvt_call_forwards_block(nt, cid);
     /* read once the site is known to reach: the sites that do not are
        nearly all of the list */
     int blk = nt_ref(nt, cid, "block");
@@ -4259,6 +4312,12 @@ TyKind yield_value_type(Compiler *c, int mi) {
       result = ty_unify(result, ft);
       continue;
     }
+    /* a block that leaves only by `break`, `redo` or `retry` (no `next`
+       hands it a value: block_leaving_jump) hands the yield no value: it
+       types nothing, and the next site's block does (a `return` is typed as
+       its value, yvt_literal_block_value) */
+    { int j = nt_kind(nt, blk) == NK_BlockNode ? block_leaving_jump(c, blk) : -1;
+      if (j >= 0 && nt_kind(nt, j) != NK_ReturnNode) continue; }
     TyKind bt = yvt_literal_block_value(c, blk);
     /* A yield-inlined (or self-recursive-lowered) method is specialized per
        call site, so its internal block type is the first concrete block. A
@@ -4903,6 +4962,11 @@ TyKind dispatch_ret_over(Compiler *c, int cid, const char *name, int cmeth, int 
   int nd = 0;
   const int *ds = call_id >= 0 && cplan_pinned(c, call_id) ? NULL : comp_descendants(c, cid, &nd);
   for (int i = 0; i < nd; i++) {
+    /* (a descendant no reached code names has no instance, and the dispatch
+       has no arm for it, as dispatch_impl_count counts: its override does not
+       widen the answer, or a call the plan binds to the one method left
+       answered that method's object as a boxed value) */
+    if (c->classes[ds[i]].unreferenced) continue;
     int kmi = call_target(c, call_id, ds[i], name, cmeth ? CT_CMETHOD : 0, NULL);
     if (kmi < 0 || kmi == base_mi) continue;
     r = ty_unify(r, call_id >= 0 && c->scopes[kmi].yields ? method_call_ret(c, kmi, call_id)
@@ -5193,6 +5257,16 @@ static int hash_new_body_needs_frame(Compiler *c, int id, const char *hp, const 
     if (!nm || !((hp && sp_streq(nm, hp)) || (kp && sp_streq(nm, kp)))) return 1;
   }
   if (ty_k == NK_LambdaNode) return 1;
+  /* self, or a bare call on it, in a class method: the receiving class the
+     method runs for (`_sp_cls`, where subclasses call it too) is a parameter
+     of the method's function, which the bare function never had -- it took the
+     instance self alone (#1379); the proc captures the class as it captures
+     the instance (ActiveRecord::Base._load_from_sql's `Hash.new do |h, type|
+     h[type] = discriminate_class_for_record(inheritance_column => type) end`) */
+  if (ty_k == NK_SelfNode || (ty_k == NK_CallNode && nt_ref(nt, id, "receiver") < 0)) {
+    Scope *es = comp_scope_of(c, id);
+    if (es && es->is_cmethod) return 1;
+  }
   /* a nested default block that stays bare is a function of its own, its
      parameters its own; one that does not is a proc made here */
   if (is_hash_new_block(nt, id)) return hash_new_block_is_proc(c, id);
@@ -5286,6 +5360,8 @@ int is_handler_proc_block(Compiler *c, int id) {
   const char *name = nt_str(nt, id, "name");
   int recv = nt_ref(nt, id, "receiver");
   if (!name) return 0;
+  /* the block of a bare `fork` runs in the child as the proc it is (sp_kernel_fork_blk) */
+  if (sp_streq(name, "fork") && recv < 0) return 1;
   if (sp_streq(name, "at_exit") || sp_streq(name, "trap")) {
     if (recv < 0) return 1;
     NodeKind hrk = nt_kind(nt, recv);
@@ -5741,6 +5817,15 @@ static int method_obj_lookup(Compiler *c, int node, int *cls, int *sg) {
                        ? nt_str(nt, recv, "name") : NULL;
       /* (the class the receiver names: an alias's, a class body's self) */
       k = recv >= 0 && (rn || nt_kind(nt, recv) == NK_SelfNode) ? class_recv_static_ci(c, recv) : -1;
+      /* self in a class method, bare or `self.`: the class, whose copy of a
+         mixin's class method runs there (not a self an instance_eval
+         rebinds); bare in a class body: that class */
+      if (k < 0 && (recv < 0 || nt_kind(nt, recv) == NK_SelfNode) && ie_class_of(c, node) == -1 &&
+          !(recv >= 0 && (nt_int(nt, recv, "ie_rself", 0) || nt_int(nt, recv, "ie_self", 0)))) {
+        const Scope *ss = comp_scope_of(c, node);
+        if (ss && ss->is_cmethod && ss->class_id >= 0) k = ss->class_id;
+        else if (recv < 0) { int cb = self_class_body(c, node); k = cb >= 0 && cb < c->nclasses && c->classes[cb].name ? cb : -1; }
+      }
       goto found;
     }
   }
@@ -5784,7 +5869,9 @@ static int method_obj_lookup(Compiler *c, int node, int *cls, int *sg) {
   /* a receiver whose method() was retargeted at a synthesized __bam_* wrapper
      (desugar_builtin_method_obj) -- for an object accessor the wrapper is a
      TOP-LEVEL def, not in the object's own class chain, so resolve it there. */
-  if (sym[0] == '_' && sym[1] == '_' && sym[2] == 'b' && sym[3] == 'a' && sym[4] == 'm')
+  int an = 0;
+  const int *av = call_args(nt, node, &an);
+  if (an >= 1 && bam_wrapper_symbol(nt, av[0]))
     return call_target(c, node, -1, sym, CT_CAPTURE | CT_TOP, NULL);
   if (ty_is_object(rt)) { k = ty_object_class(rt); goto found; }
   /* Klass.method(:cmeth) / Module.method(:mf): the class-side method */
@@ -6191,6 +6278,36 @@ int bam_struct_member(Compiler *c, int mi) {
   return comp_member_index(&c->classes[ci], ivn) >= 0;
 }
 
+/* The kind of builtin's Method wrapper scope mi is (desugar_builtin_method_obj
+   stamps it on the def): a receiver-bound one over a typed receiver, over a
+   boxed one, or a Kernel function's. A scope that no maker made is none,
+   whatever it or its parameters are named. */
+static int bam_wrapper_kind(const Compiler *c, int mi) {
+  int dn = mi >= 0 && mi < c->nscopes ? c->scopes[mi].def_node : -1;
+  return dn >= 0 ? (int)nt_int(c->nt, dn, "bam_kind", BAM_KIND_NONE) : BAM_KIND_NONE;
+}
+int bam_is_wrapper(const Compiler *c, int mi) { return bam_wrapper_kind(c, mi) != BAM_KIND_NONE; }
+int bam_recv_wrapper(const Compiler *c, int mi) { return bam_wrapper_kind(c, mi) == BAM_KIND_RECV; }
+int bam_poly_wrapper(const Compiler *c, int mi) { return bam_wrapper_kind(c, mi) == BAM_KIND_POLY; }
+int bam_kernel_wrapper(const Compiler *c, int mi) { return bam_wrapper_kind(c, mi) == BAM_KIND_KERNEL; }
+
+/* Does the Symbol literal node name a Method's wrapper: one the maker
+   retargeted (it stamps the builtin's own name, bam_sym, where it sets the
+   wrapper's in `value`)? A String literal the maker stamps still spells the
+   builtin's name in `content`, which every reader of it reads, so it names
+   no wrapper; nor does a program's literal `:__bam_x`. */
+int bam_wrapper_symbol(const NodeTable *nt, int node) {
+  return node >= 0 && nt_kind(nt, node) == NK_SymbolNode && nt_str(nt, node, "bam_sym") != NULL;
+}
+
+/* A wrapper with a real operand parameter after its first (`__bam_r <op>
+   __bam_a`, or the receiver's method taking a fixed count): not the one
+   whose call sites disagree, which names its rest `*__bam_a` and takes any
+   count, zero included (`s.method(:split).call`). */
+int bam_binop_wrapper(const Compiler *c, int mi) {
+  return bam_is_wrapper(c, mi) && c->scopes[mi].rest_idx < 0 && c->scopes[mi].nparams >= 2;
+}
+
 /* The method a local's write w makes a Method of: its target, or -1 */
 static int method_write_target(Compiler *c, int w) {
   int mn = method_recv_node(c, nt_ref(c->nt, w, "value"));
@@ -6202,7 +6319,7 @@ static int method_write_target(Compiler *c, int w) {
    Each of its writes must make one, by a `method(:sym)` node with a
    target: one with none raises NameError at the bind, where CRuby may
    find the method (a module function's instance copy, a name
-   respond_to_missing? answers), a boxed receiver's wrapper (bam_poly)
+   respond_to_missing? answers), a boxed receiver's wrapper (bam_poly_wrapper)
    names no method until its receiver's class is known, and of a builtin's
    wrapper (bam_sym) only an accessor's (bam_accessor) and a method_missing
    Method's (cplan_missing_guard: none) have a known position: whether
@@ -6218,7 +6335,7 @@ int method_recv_stamped(Compiler *c, int recv) {
     if (comp_scope_of(c, w) != sc || !wn || !vn || !sp_streq(wn, vn)) continue;
     int mi = method_write_target(c, w);
     int dn = mi >= 0 ? c->scopes[mi].def_node : -1;
-    if (dn < 0 || nt_int(nt, dn, "bam_poly", 0) ||
+    if (dn < 0 || bam_poly_wrapper(c, mi) ||
         (nt_str(nt, dn, "bam_sym") && !nt_int(nt, dn, "bam_accessor", 0) && cplan_missing_guard(c, mi) < 0)) return 0;
     n++;
   }
@@ -6354,16 +6471,7 @@ int scope_has_return(Compiler *c, int scope_idx) {
     c->scope_ret_sgen = sgen;
     c->scope_ret_built = 1;
   }
-  int ans = c->scope_ret_has[scope_idx] ? 1 : 0;
-  if (comp_cache_check_on()) {
-    int ref = scope_has_return_scan(c, scope_idx);
-    if (ans != ref) {
-      fprintf(stderr, "spinel-cache-check: scope_has_return mismatch for scope %d: cached=%d scan=%d\n",
-              scope_idx, ans, ref);
-      abort();
-    }
-  }
-  return ans;
+  return c->scope_ret_has[scope_idx] ? 1 : 0;
 }
 
 /* Resolve a block-bearing CallNode to an INLINE-ABLE yielding user method:

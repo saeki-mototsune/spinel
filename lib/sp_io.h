@@ -11,7 +11,7 @@
 
 #include <errno.h>
 #include <stdio.h>
-#if !defined(__APPLE__) && !defined(__GLIBC__)
+#if !defined(__APPLE__) && !defined(__GLIBC__) && !defined(__FreeBSD__) && !defined(__NetBSD__)
 #include <stdio_ext.h>  /* musl __freadahead: pending stdio read-buffer bytes */
 #endif
 #include "sp_types.h"   /* sp_int, sp_bool */
@@ -140,6 +140,7 @@ const char *sp_io_to_s(sp_File *f);
 sp_File *sp_File_open(const char *path, const char *mode);
 /* pipe(2) wrapper. 0 ok, -1 error. */
 int sp_io_make_pipe(int fds[2]);
+void sp_io_pipe_or_raise(int fds[2]);   /* the pipe, or CRuby's Errno for one the system refuses */
 /* IO.pipe end: wrap a raw pipe fd in a GC-managed sp_File. */
 sp_File *sp_io_fdopen(int fd, const char *mode);
 sp_File *sp_io_fdopen_ex(int fd, const char *mode, int owns_fd);
@@ -171,7 +172,12 @@ int sp_io_fd_use(sp_File *f);         /* the descriptor, with a use of the handl
 void sp_io_fd_unuse(sp_File *f);      /* drop it; errno is kept */
 void sp_io_flush_for_size(sp_File *f); /* File#size's flush, raising as a write does */
 void sp_io_stdout_check_frozen(void);
-void sp_io_wait_readable(sp_File *f);
+/* Parks until a read on f would not block. 0 when the wait was a terminal's
+   VTIME (VMIN 0) and no byte came in it: the read's answer is then nothing, as
+   the terminal's own read would have answered after the same wait, and the
+   caller answers its end-of-stream form without reading (a read would start
+   the terminal's VTIME over). 1 otherwise. */
+int sp_io_wait_readable(sp_File *f);
 void sp_io_wait_fd_readable(int fd);
 /* Held around a fork that execs, and around a pipe whose close-on-exec flag
    is set after it is made (no pipe2): no child inherits a half-made pipe */
@@ -196,9 +202,14 @@ int sp_io_read_errno(sp_File *f);
 SP_NORETURN void sp_io_raise_read_error(sp_File *f, int e, int fillbuf);
 void sp_io_check_ferror(sp_File *f, int fillbuf);
 /* An error flag a write or an earlier read left on the stream is cleared
-   before a stdio read, so the flag after the read is that read's own. */
+   before a stdio read, so the flag after the read is that read's own. So is
+   its end-of-file flag: a read that found no byte (a file read to its end
+   that grows, a terminal in a polling mode with no key yet) does not end
+   the handle, and the next read asks the descriptor again, as CRuby's
+   reads do; stdio answered every read after it from the flag, so a
+   `getbyte` that once found nothing found nothing ever after. */
 static inline void sp_io_clear_stale(FILE *fp) {
-  if (ferror(fp)) clearerr(fp);
+  if (ferror(fp) || feof(fp)) clearerr(fp);
 }
 /* Readers of an IO handle's stream call these instead of stdio: each is the
    stdio call of the same name on the handle's FILE, or, for a handle with
@@ -272,8 +283,18 @@ static inline size_t sp_io_pending(sp_File *f) {
   if (!fp) return 0;
 #if defined(__GLIBC__)
   return fp->_IO_read_end > fp->_IO_read_ptr ? (size_t)(fp->_IO_read_end - fp->_IO_read_ptr) : 0;
-#elif defined(__APPLE__)
-  return fp->_r > 0 ? (size_t)fp->_r : 0;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__)
+  /* while the ungetc buffer _ub is in use, _r counts its bytes and _ur the
+     buffered bytes after them; NetBSD keeps _ub first in the extension _ext
+     points to */
+  size_t n = fp->_r > 0 ? (size_t)fp->_r : 0;
+#if defined(__NetBSD__)
+  const struct __sbuf *ub = (const struct __sbuf *)fp->_ext._base;
+  if (ub && ub->_base && fp->_ur > 0) n += (size_t)fp->_ur;
+#else
+  if (fp->_ub._base && fp->_ur > 0) n += (size_t)fp->_ur;
+#endif
+  return n;
 #else
   return __freadahead(fp);   /* musl */
 #endif
@@ -379,6 +400,7 @@ sp_int sp_sock_connect(sp_File *f, const char *host, sp_int port);
 sp_int sp_sock_bind_sa(sp_File *f, const char *sa, sp_int salen);
 sp_int sp_sock_connect_sa(sp_File *f, const char *sa, sp_int salen);
 sp_int sp_sock_send(sp_File *f, const char *data, sp_int len, sp_int flags, const char *host, sp_int port);
+sp_int sp_sock_send_sa(sp_File *f, const char *data, sp_int len, sp_int flags, const char *sa);
 sp_int sp_sock_shutdown(sp_File *f, sp_int how);
 sp_int sp_sock_const(const char *n);
 sp_bool sp_sock_const_defined(const char *n);
@@ -429,6 +451,8 @@ sp_bool sp_File_tty_p(sp_File *f);     /* #tty? / #isatty -- isatty(fileno) */
 sp_int sp_File_fileno(sp_File *f);     /* #fileno */
 sp_IntArray *sp_File_winsize(sp_File *f); /* #winsize -> [rows, cols] (ioctl, or [0,0]) */
 sp_int sp_File_tty_mode(sp_File *f, sp_int kind);   /* IO#raw (1) / IO#noecho (2): set, answer the saved slot */
+sp_int sp_File_tty_mode_opts(sp_File *f, sp_int kind, sp_int intr, sp_int vmin, sp_int vtime);   /* ... raw(intr:, min:, time:) */
+sp_int sp_File_tty_set(sp_File *f, sp_int kind, sp_int intr, sp_int vmin, sp_int vtime);   /* raw!: the mode set, no slot kept */
 sp_int sp_File_tty_restore(sp_File *f, sp_int slot); /* ... and back */
 sp_IntArray *sp_File_set_winsize(sp_File *f, sp_IntArray *size); /* #winsize= [rows, cols(, xpx, ypx)] (ioctl; Errno on a non-tty) */
 
@@ -491,6 +515,7 @@ SP_NORETURN void sp_io_raise_path_errno(sp_File *f, const char *func);
 void sp_pread_check(sp_File *f, sp_int len, sp_bool outbuf);
 /* Reject nil and embedded NUL before passing a path to a syscall.
    The multi-path File.delete checks every path first. */
+void sp_file_path_nil(const char *path);
 void sp_file_path_check(const char *path);
 
 #include <dirent.h>

@@ -278,15 +278,70 @@ static int ct_const_given_elsewhere(const NodeTable *nt, const int *parent, int 
   return 0;
 }
 
-/* `n` names one of the classes and modules `anc` lists (CRuby's ancestors
-   of a core class, space-separated, as core_class_ancestors gives them): a
-   constant read or a path whose last name is one of them */
-static int ct_names_one(const NodeTable *nt, int n, const char *anc) {
-  NodeKind k = n >= 0 ? nt_kind(nt, n) : NK_UnsupportedNode;
-  const char *nm = nt_str(nt, n, "name");
-  if ((k != NK_ConstantReadNode && k != NK_ConstantPathNode) || !nm) return 0;
-  size_t l = strlen(nm);
-  for (const char *p = anc; p && *p; ) {
+/* Does const_set `id`, whose name the scan can't spell, stand in a class
+   body's table loop (`T.each { |n| const_set(n, ..) }`)? Such a loop is
+   unrolled with its own names (desugar_table_loop_const_sets), or stays a
+   call Spinel refuses. */
+static int ct_in_body_table_loop(const NodeTable *nt, const int *parent, int id) {
+  for (int a = parent[id]; a >= 0; a = parent[a]) {
+    NodeKind k = nt_kind(nt, a);
+    if (k == NK_DefNode || k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode) return 0;
+    if (k != NK_BlockNode) continue;
+    int call = parent[a];
+    const char *cn = call >= 0 && nt_kind(nt, call) == NK_CallNode ? nt_str(nt, call, "name") : NULL;
+    if (!cn || nt_ref(nt, call, "block") != a || !(sp_streq(cn, "each") || sp_streq(cn, "each_pair"))) return 0;
+    int st = parent[call];
+    if (st < 0 || nt_kind(nt, st) != NK_StatementsNode || parent[st] < 0) return 0;
+    return nt_kind(nt, parent[st]) == NK_ClassNode || nt_kind(nt, parent[st]) == NK_ModuleNode;
+  }
+  return 0;
+}
+/* For the desugar's unroll of a class body's const_set loop `loop`
+   (dmu_unroll_one): is one of the constants the loop sets, `leaves[0..n)`
+   under the loop's lexical path, given a value elsewhere in the program
+   (ct_const_given_elsewhere's question: a class or module of the name, a
+   write, a const_set naming it), so that the loop stays as written? Not by
+   a const_set the scan can't spell in another class body's table loop,
+   which unrolls with its own names or stays a call Spinel refuses, nor by
+   a call of const_set with fewer than its two arguments, a method of the
+   program's. 1 too where the loop's path can't be spelled. */
+int ct_loop_consts_given_elsewhere(const NodeTable *nt, const int *parent, int count, int loop,
+                                   const char *const *leaves, int n) {
+  char own[1024];
+  if (n <= 0 || !ct_lexical_path(nt, parent, loop, own, sizeof own)) return 1;
+  char **full = (char **)malloc(sizeof *full * (size_t)n);
+  if (!full) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  for (int i = 0; i < n; i++) {
+    size_t l = strlen(own) + strlen(leaves[i]) + 3;
+    full[i] = (char *)malloc(l);
+    if (!full[i]) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    snprintf(full[i], l, "%s%s%s", own, own[0] ? "::" : "", leaves[i]);
+  }
+  int r = 0;
+  for (int id = 0; id < count && !r; id++) {
+    if (!ct_gives_const(nt, parent, id, full, n, loop, own)) continue;
+    if (nt_kind(nt, id) == NK_CallNode) {
+      int an = 0, args = nt_ref(nt, id, "arguments"), splat = 0;
+      const int *av = args >= 0 ? nt_arr(nt, args, "arguments", &an) : NULL;
+      for (int i = 0; i < an; i++) splat |= nt_kind(nt, av[i]) == NK_SplatNode;
+      /* Module#const_set takes a name and a value: a call of fewer arguments
+         (an options object's `opts.const_set`, reading an entry) is a
+         method of the program's, which sets no constant */
+      if (an < 2 && !splat) continue;
+      if ((an < 1 || !ct_lit_name(nt, av[0])) && ct_in_body_table_loop(nt, parent, id)) continue;
+    }
+    r = 1;
+  }
+  for (int i = 0; i < n; i++) free(full[i]);
+  free(full);
+  return r;
+}
+
+/* is `nm` one of the classes and modules `anc` lists (CRuby's ancestors of
+   a core class, space-separated, as core_class_ancestors gives them) */
+static int ct_name_in(const char *nm, const char *anc) {
+  size_t l = nm ? strlen(nm) : 0;
+  for (const char *p = anc; nm && p && *p; ) {
     const char *e = strchr(p, ' ');
     size_t pl = e ? (size_t)(e - p) : strlen(p);
     if (pl == l && !strncmp(p, nm, l)) return 1;
@@ -294,26 +349,44 @@ static int ct_names_one(const NodeTable *nt, int n, const char *anc) {
   }
   return 0;
 }
+/* `n` names one of the classes and modules `anc` lists: a constant read or
+   a path whose last name is one of them */
+static int ct_names_one(const NodeTable *nt, int n, const char *anc) {
+  NodeKind k = n >= 0 ? nt_kind(nt, n) : NK_UnsupportedNode;
+  if (k != NK_ConstantReadNode && k != NK_ConstantPathNode) return 0;
+  return ct_name_in(nt_str(nt, n, "name"), anc);
+}
 
-/* the class, module or singleton class whose body `node` is in, or -1 at
-   the top level */
+/* the class, module or singleton class whose body `node` is in, -1 at the
+   top level, or -2 for a node the program no longer holds: one a graft
+   replaced in its body (a class_eval text's call, sce_body) has no parent,
+   as the program node has, and is nobody's, not the top level's */
 static int ct_owner(const NodeTable *nt, const int *parent, int node) {
-  for (int a = parent[node]; a >= 0; a = parent[a]) {
-    NodeKind k = nt_kind(nt, a);
-    if (k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode) return a;
+  int a = node;
+  for (; parent[a] >= 0; a = parent[a]) {
+    NodeKind k = nt_kind(nt, parent[a]);
+    if (k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode) return parent[a];
   }
-  return -1;
+  return nt_kind(nt, a) == NK_ProgramNode ? -1 : -2;
 }
 
 /* is owner `o` (ct_owner) one of `names` (ct_names_one): a class or module
-   of that name, the singleton class of one, or the top level (Object,
-   always among them) */
+   of that name, the singleton class of one, or the top level (Object's,
+   where Object is among them); a node out of the program is nobody's */
 static int ct_owned_by(const NodeTable *nt, int o, const char *names) {
-  if (o < 0) return 1;
+  if (o == -2) return 0;
+  if (o < 0) return ct_name_in("Object", names);
   int p = nt_ref(nt, o, nt_kind(nt, o) == NK_SingletonClassNode ? "expression" : "constant_path");
   return ct_names_one(nt, p, names);
 }
 
+/* Are a and b one name: reads of one variable, or literals of one text */
+static int ct_same_name_node(const NodeTable *nt, int a, int b) {
+  NodeKind ka = nt_kind(nt, a), kb = nt_kind(nt, b);
+  if (ka != kb) return 0;
+  if (ka == NK_LocalVariableReadNode) return ct_eq(nt_str(nt, a, "name"), nt_str(nt, b, "name"));
+  return ct_eq(ct_lit_name(nt, a), ct_lit_name(nt, b));
+}
 /* Does definer call `call` give or take a method `meth`: 1 when one of the
    names it spells is `meth` or one is not spelled (a variable). A send of a
    literal name (`send(:define_method, :inherited)`) is read as the call it
@@ -325,6 +398,10 @@ static int ct_call_names(const NodeTable *nt, int call, const char *meth) {
   const char *namer = call_sent_name(nt, call, &from);
   if (!namer || !is_method_naming_call(namer)) return 0;
   if (an <= from) return 1;
+  /* `alias_method m, m`, the new name the old (a library's way of silencing
+     CRuby's redefinition warning): no method gets a definition it did not
+     have, whatever m holds */
+  if (sp_streq(namer, "alias_method") && an - from == 2 && ct_same_name_node(nt, av[from], av[from + 1])) return 0;
   for (int i = from; i < an; i++) {
     NodeKind k = nt_kind(nt, av[i]);
     if (k == NK_TrueNode || k == NK_FalseNode) continue;   /* attr's writer flag names no method */
@@ -335,15 +412,128 @@ static int ct_call_names(const NodeTable *nt, int call, const char *meth) {
   return 0;
 }
 
+/* The classes a reopening of which may put a method ahead of cls#meth in an
+   instance's lookup: cls alone where cls defines meth itself (an own row of
+   core_class_methods.inc, core_method_vis without inheritance: Array#each)
+   -- an ancestor's def, an include anywhere and a prepend into an ancestor
+   all come after the class's own method -- else cls and CRuby's ancestors of
+   it (core_class_ancestors): Class#const_set is Module's, which a
+   reopening of Module changes. */
+static int ct_ran_own(const CtRan *r) { return core_method_vis(r->cls, r->meth, 0, NULL) > 0; }
+static const char *ct_ran_reach(const CtRan *r) {
+  return ct_ran_own(r) ? r->cls : core_class_ancestors(r->cls);
+}
+/* Does definer call `call` spell `meth` among the methods it names
+   (ct_call_names, but a name the scan can't read spells nothing) */
+static int ct_call_spells(const NodeTable *nt, int call, const char *meth) {
+  int an = 0, from = 0;
+  const int *av = call_args(nt, call, &an);
+  const char *namer = call_sent_name(nt, call, &from);
+  if (!namer || !is_method_naming_call(namer)) return 0;
+  for (int i = from; i < an; i++) {
+    const char *lit = ct_lit_name(nt, av[i]);
+    if (lit && ct_eq(lit, meth)) return 1;
+    if (!is_method_list_call(namer)) break;   /* define_method / alias_method: the first names the method */
+  }
+  return 0;
+}
+/* Does the text of literal `node` (a String, a Symbol, the literal parts of
+   an interpolated one) hold `meth`: the text of an eval that may define it */
+static int ct_literal_holds(const NodeTable *nt, int node, const char *meth) {
+  if (node < 0) return 0;
+  NodeKind k = nt_kind(nt, node);
+  const char *s = k == NK_StringNode ? nt_str(nt, node, "content") : k == NK_SymbolNode ? nt_str(nt, node, "value") : NULL;
+  if (s) return strstr(s, meth) != NULL;
+  if (k != NK_InterpolatedStringNode && k != NK_InterpolatedSymbolNode) return 0;
+  int pn = 0; const int *parts = nt_arr(nt, node, "parts", &pn);
+  for (int i = 0; i < pn; i++) if (ct_literal_holds(nt, parts[i], meth)) return 1;
+  return 0;
+}
+/* Does the subtree under `node` spell a definition of `meth`: a def or an
+   alias of the name, a definer that spells it (ct_call_spells), an eval of
+   a text that holds it? The block of a class_eval through a receiver the
+   scan cannot place, the body of a module such a receiver prepends. */
+static int ct_subtree_spells_def(const NodeTable *nt, int node, const char *meth) {
+  if (node < 0) return 0;
+  NodeKind k = nt_kind(nt, node);
+  if (k == NK_DefNode && ct_eq(nt_str(nt, node, "name"), meth)) return 1;
+  if (k == NK_AliasMethodNode && ct_eq(nt_str(nt, nt_ref(nt, node, "new_name"), "value"), meth)) return 1;
+  if (k == NK_CallNode) {
+    if (ct_call_spells(nt, node, meth)) return 1;
+    const char *sent = call_sent_name(nt, node, NULL);
+    if (sent && is_class_eval_family(sent)) {
+      int an = 0; const int *av = call_args(nt, node, &an);
+      for (int i = 0; i < an; i++) if (ct_literal_holds(nt, av[i], meth)) return 1;
+    }
+  }
+  for (int j = 0; j < nt_num_refs(nt, node); j++) if (ct_subtree_spells_def(nt, nt_ref_at(nt, node, j), meth)) return 1;
+  for (int j = 0; j < nt_num_arrs(nt, node); j++) {
+    int an = 0; const int *ids = nt_arr_at(nt, node, j, &an);
+    for (int m = 0; m < an; m++) if (ct_subtree_spells_def(nt, ids[m], meth)) return 1;
+  }
+  return 0;
+}
+/* Does a module or class the program defines under the last name `leaf`
+   spell a definition of `meth` (ct_subtree_spells_def) */
+static int ct_named_body_spells_def(const NodeTable *nt, int count, const char *leaf, const char *meth) {
+  for (int id = 0; id < count; id++) {
+    NodeKind k = nt_kind(nt, id);
+    if (k != NK_ModuleNode && k != NK_ClassNode) continue;
+    if (!ct_eq(nt_str(nt, nt_ref(nt, id, "constant_path"), "name"), leaf)) continue;
+    if (ct_subtree_spells_def(nt, nt_ref(nt, id, "body"), meth)) return 1;
+  }
+  return 0;
+}
+/* is receiver `r` a singleton class (`singleton_class.define_method`): its
+   methods are a class's or one object's, never a fresh instance's */
+static int ct_singleton_recv(const NodeTable *nt, int r) {
+  return r >= 0 && nt_kind(nt, r) == NK_CallNode && ct_eq(nt_str(nt, r, "name"), "singleton_class") &&
+         nt_ref(nt, r, "arguments") < 0;
+}
+/* Does change call `id` (`sent`: the name it finally calls, a change call)
+   through a receiver the scan cannot place -- a variable, a call's answer --
+   reach a method `meth`? Where it spells the name: a definer that names it,
+   a literal block that defines it, a text that holds it, a module named by
+   a constant whose body defines it. One that spells nothing changes no
+   method of the compiled program: a definer or eval the run time names, an
+   include or prepend on an explicit receiver, is refused where it runs
+   (docs/limitations.md), and one the walk places runs on a class whose
+   reopening the scan reads in its place. */
+static int ct_unplaced_change_reaches(const NodeTable *nt, int count, int id, const char *sent, const char *meth) {
+  if (is_method_naming_call(sent)) return ct_call_spells(nt, id, meth);
+  int an = 0, from = 0;
+  const int *av = call_args(nt, id, &an);
+  (void)call_sent_name(nt, id, &from);
+  if (sp_streq(sent, "include") || sp_streq(sent, "prepend")) {
+    for (int i = from; i < an; i++) {
+      NodeKind k = nt_kind(nt, av[i]);
+      if ((k == NK_ConstantReadNode || k == NK_ConstantPathNode) &&
+          ct_named_body_spells_def(nt, count, nt_str(nt, av[i], "name"), meth)) return 1;
+    }
+    return 0;
+  }
+  if (is_class_eval_family(sent)) {
+    int blk = nt_ref(nt, id, "block");
+    if (blk >= 0 && nt_kind(nt, blk) == NK_BlockNode && ct_subtree_spells_def(nt, nt_ref(nt, blk, "body"), meth)) return 1;
+    for (int i = from; i < an; i++) if (ct_literal_holds(nt, av[i], meth)) return 1;
+    return 0;
+  }
+  return 0;
+}
+
 /* Does the program change one of the core methods `ran[0..n)` (cls#meth) as
-   instances of cls see it: a def, alias or definer call of that name in cls
-   or one of its ancestors (a reopening, its singleton class, or the top
-   level for Object), a mixin, class_eval, send or other change in one of
-   them that the scan can't name, a refinement of one, or such a change
-   through a receiver that may hold one of them (a variable)? The ancestors
-   are CRuby's (core_class_ancestors); a class that table does not hold
-   counts as changed. One walk of the table's nodes [0, count), which parent
-   maps, for all of them. */
+   a fresh instance of cls sees it: a def, alias or definer call of that name
+   in a body the instance's lookup reaches ahead of the builtin
+   (ct_ran_reach: the class's own reopening for a method it defines itself,
+   an ancestor's too for one it inherits, the singleton class of one, the top
+   level where Object is among them), a prepend, class_eval, send or other
+   change there that the scan can't name, a refinement of one, or a change
+   through a receiver the scan cannot place that spells the method
+   (ct_unplaced_change_reaches)? An include comes after the class's own
+   method, and a singleton class's methods are no fresh instance's. The
+   ancestors are CRuby's (core_class_ancestors); a class that table does not
+   hold counts as changed. One walk of the table's nodes [0, count), which
+   parent maps, for all of them. */
 static int ct_core_method_changed(const NodeTable *nt, const int *parent, int count, const CtRan *ran, int n) {
   for (int i = 0; i < n; i++) if (!core_class_ancestors(ran[i].cls)) return 1;
   for (int id = 0; id < count; id++) {
@@ -353,14 +543,14 @@ static int ct_core_method_changed(const NodeTable *nt, const int *parent, int co
       const char *dn = k == NK_DefNode ? nm : nt_str(nt, nt_ref(nt, id, "new_name"), "value");
       int r = k == NK_DefNode ? nt_ref(nt, id, "receiver") : -1;
       for (int i = 0; i < n; i++) {
-        const char *names = core_class_ancestors(ran[i].cls);
+        const char *names = ct_ran_reach(&ran[i]);
         if (!ct_eq(dn, ran[i].meth)) continue;
         if (r >= 0 && nt_kind(nt, r) != NK_SelfNode ? ct_names_one(nt, r, names)
                                                      : ct_owned_by(nt, ct_owner(nt, parent, id), names)) return 1;
       }
     }
     else if (k == NK_SingletonClassNode) {
-      for (int i = 0; i < n; i++) if (ct_names_one(nt, nt_ref(nt, id, "expression"), core_class_ancestors(ran[i].cls))) return 1;
+      for (int i = 0; i < n; i++) if (ct_names_one(nt, nt_ref(nt, id, "expression"), ct_ran_reach(&ran[i]))) return 1;
     }
     else if (k == NK_CallNode) {
       int r = nt_ref(nt, id, "receiver");
@@ -369,30 +559,258 @@ static int ct_core_method_changed(const NodeTable *nt, const int *parent, int co
       if (is_refine_name(nm)) {
         int an = 0, args = nt_ref(nt, id, "arguments");
         const int *av = args >= 0 ? nt_arr(nt, args, "arguments", &an) : NULL;
-        for (int i = 0; i < n && an; i++) if (ct_names_one(nt, av[0], core_class_ancestors(ran[i].cls))) return 1;
+        for (int i = 0; i < n && an; i++) if (ct_names_one(nt, av[0], ct_ran_reach(&ran[i]))) return 1;
         continue;
       }
       if (!naming && !change) continue;
+      /* a singleton class's methods (`singleton_class.define_method(..)`,
+         define_singleton_method) are a class's or one object's */
+      if (ct_singleton_recv(nt, r) || ct_eq(nm, "define_singleton_method")) continue;
       int mine = 0;
       for (int i = 0; i < n; i++) {
-        const char *names = core_class_ancestors(ran[i].cls);
+        const char *names = ct_ran_reach(&ran[i]);
         if (!(self_recv ? ct_owned_by(nt, ct_owner(nt, parent, id), names) : ct_names_one(nt, r, names))) continue;
         mine = 1;
+        /* a module included here comes after a method the class defines itself */
+        if (ct_eq(nm, "include") && ct_ran_own(&ran[i])) continue;
         if (naming ? ct_call_names(nt, id, ran[i].meth) : 1) return 1;
       }
-      /* a class held in a variable may be one of them: a send counts when
-         it names a changing method; one named at run time reaches only the
-         methods the program defines */
+      /* through a receiver the scan cannot place (a variable, a call's
+         answer): where the call spells the method */
       if (!mine && !self_recv && nt_kind(nt, r) != NK_ConstantReadNode && nt_kind(nt, r) != NK_ConstantPathNode &&
           !(nt_kind(nt, r) == NK_CallNode && is_new_name(nt_str(nt, r, "name")))) {
         const char *sent = call_sent_name(nt, id, NULL);
-        if (sent && is_core_change_call(sent)) return 1;
+        if (sent && is_core_change_call(sent))
+          for (int i = 0; i < n; i++) if (ct_unplaced_change_reaches(nt, count, id, sent, ran[i].meth)) return 1;
       }
     }
   }
   return 0;
 }
 
+
+/* the frame the local variables of `node` belong to: the def, class, module
+   or singleton class body around it, or -1 at the top level */
+static int ct_local_frame(const NodeTable *nt, const int *parent, int node) {
+  for (int a = parent[node]; a >= 0; a = parent[a]) {
+    NodeKind k = nt_kind(nt, a);
+    if (k == NK_DefNode || k == NK_SingletonClassNode || class_def_opens_frame(nt, a)) return a;
+  }
+  return -1;
+}
+static int ct_name_can_be(const NodeTable *nt, const int *parent, int count, int node, const char *meth, int depth);
+/* Can the text an interpolated String or Symbol `node` makes be `meth`:
+   where meth holds its literal parts in order, the first at its start and
+   the last at its end (`"#{name}_default"` makes no const_set) */
+static int ct_interp_can_be(const NodeTable *nt, int node, const char *meth) {
+  int pn = 0; const int *parts = nt_arr(nt, node, "parts", &pn);
+  size_t ml = strlen(meth), pos = 0;
+  for (int i = 0; i < pn; i++) {
+    if (nt_kind(nt, parts[i]) != NK_StringNode) continue;   /* an embedded expression: any text */
+    const char *s = nt_str(nt, parts[i], "content");
+    if (!s) return 1;
+    size_t sl = strlen(s);
+    if (pn == 1) return ct_eq(s, meth);
+    if (i == 0) {
+      if (sl > ml || strncmp(meth, s, sl) != 0) return 0;
+      pos = sl;
+    }
+    else if (i == pn - 1) {
+      if (sl > ml - pos || strcmp(meth + ml - sl, s) != 0) return 0;
+      pos = ml;
+    }
+    else {
+      const char *f = strstr(meth + pos, s);
+      if (!f) return 0;
+      pos = (size_t)(f - meth) + sl;
+    }
+  }
+  return 1;
+}
+/* Can required parameter `i` of def `d` be `meth` at a call? Every plain
+   call of the def's name (its one def in the program, no alias of it, no
+   Method object of it) passes at its place a name read by ct_name_can_be;
+   a splat ahead of the place passes anything. A send whose name the scan
+   can't read passes the arguments it is given, which the scan reads at
+   the send: it is not read as a caller of every method. */
+static int ct_param_can_be(const NodeTable *nt, const int *parent, int count, int d, int i, const char *meth, int depth) {
+  static const char *const refs[] = { "method", "public_method", "instance_method", "public_instance_method",
+                                      "singleton_method", NULL };
+  const char *dn = nt_str(nt, d, "name");
+  if (!dn) return 1;
+  int defs = 0;
+  for (int id = 0; id < count; id++) if (nt_kind(nt, id) == NK_DefNode && ct_eq(nt_str(nt, id, "name"), dn)) defs++;
+  if (defs != 1) return 1;
+  for (int id = 0; id < count; id++) {
+    NodeKind k = nt_kind(nt, id);
+    if (k == NK_AliasMethodNode) {
+      if (ct_eq(nt_str(nt, nt_ref(nt, id, "old_name"), "value"), dn)) return 1;
+      continue;
+    }
+    if (k != NK_CallNode) continue;
+    const char *cn = nt_str(nt, id, "name");
+    int an = 0, from = 0;
+    const int *av = call_args(nt, id, &an);
+    if (cn && an >= 1 && ct_eq(ct_lit_name(nt, av[0]), dn))
+      for (int r = 0; refs[r]; r++) if (ct_eq(cn, refs[r])) return 1;
+    const char *sent = call_sent_name(nt, id, &from);
+    if (!sent) continue;
+    if (ct_eq(sent, "alias_method") && an - from == 2 && ct_eq(ct_lit_name(nt, av[from + 1]), dn)) return 1;
+    if (!ct_eq(sent, dn)) continue;
+    for (int a = from; a <= from + i && a < an; a++) {
+      NodeKind ak = nt_kind(nt, av[a]);
+      if (ak == NK_SplatNode || ak == NK_KeywordHashNode || ak == NK_BlockArgumentNode) return 1;
+    }
+    if (from + i >= an) continue;   /* too few arguments: not a call of this def */
+    if (ct_name_can_be(nt, parent, count, av[from + i], meth, depth + 1)) return 1;
+  }
+  return 0;
+}
+/* Can the method name `node` gives a definer be `meth`? A literal: its
+   text. An interpolated String or Symbol: by its literal parts
+   (ct_interp_can_be). A local: every value written to it in its frame,
+   and, a parameter of the def, every argument the def's calls pass at its
+   place (ct_param_can_be); one a block takes, or a multiple assignment or
+   an operator write gives, is any name. Anything else -- a call's answer,
+   a splat -- is any name. */
+static int ct_name_can_be(const NodeTable *nt, const int *parent, int count, int node, const char *meth, int depth) {
+  if (node < 0 || depth > 3) return 1;
+  NodeKind k = nt_kind(nt, node);
+  const char *lit = ct_lit_name(nt, node);
+  if (lit) return ct_eq(lit, meth);
+  if (k == NK_InterpolatedStringNode || k == NK_InterpolatedSymbolNode) return ct_interp_can_be(nt, node, meth);
+  if (k != NK_LocalVariableReadNode) return 1;
+  const char *vn = nt_str(nt, node, "name");
+  int frame = ct_local_frame(nt, parent, node), seen = 0;
+  for (int id = 0; id < count; id++) {
+    NodeKind w = nt_kind(nt, id);
+    int write = w == NK_LocalVariableWriteNode || w == NK_LocalVariableOrWriteNode || w == NK_LocalVariableAndWriteNode;
+    int any = w == NK_LocalVariableOperatorWriteNode || w == NK_LocalVariableTargetNode ||
+              w == NK_RequiredParameterNode || w == NK_OptionalParameterNode || w == NK_RestParameterNode ||
+              w == NK_RequiredKeywordParameterNode || w == NK_OptionalKeywordParameterNode ||
+              w == NK_KeywordRestParameterNode || w == NK_BlockParameterNode;
+    if (!write && !any) continue;
+    if (!ct_eq(nt_str(nt, id, "name"), vn) || ct_local_frame(nt, parent, id) != frame) continue;
+    seen = 1;
+    if (write) {
+      if (ct_name_can_be(nt, parent, count, nt_ref(nt, id, "value"), meth, depth + 1)) return 1;
+      continue;
+    }
+    /* a required parameter of the def itself: read at the def's calls */
+    if (w == NK_RequiredParameterNode && frame >= 0 && nt_kind(nt, frame) == NK_DefNode) {
+      int ps = nt_ref(nt, frame, "parameters"), rn = 0, at = -1;
+      const int *rq = ps >= 0 ? nt_arr(nt, ps, "requireds", &rn) : NULL;
+      for (int j = 0; j < rn; j++) if (rq[j] == id) at = j;
+      if (at >= 0) {
+        if (ct_param_can_be(nt, parent, count, frame, at, meth, depth)) return 1;
+        continue;
+      }
+    }
+    return 1;
+  }
+  return seen ? 0 : 1;   /* a name never written here: the scan can't say */
+}
+/* Does definer call `call` name `meth`, or a name that may be it: ct_call_names
+   with a name the scan can't read at once read down to its texts (ct_name_can_be) */
+static int ct_call_may_name(const NodeTable *nt, const int *parent, int count, int call, const char *meth) {
+  int an = 0, from = 0;
+  const int *av = call_args(nt, call, &an);
+  const char *namer = call_sent_name(nt, call, &from);
+  if (!namer || !is_method_naming_call(namer)) return 0;
+  if (an <= from) return 1;
+  if (sp_streq(namer, "alias_method") && an - from == 2 && ct_same_name_node(nt, av[from], av[from + 1])) return 0;
+  for (int i = from; i < an; i++) {
+    NodeKind k = nt_kind(nt, av[i]);
+    if (k == NK_TrueNode || k == NK_FalseNode) continue;   /* attr's writer flag names no method */
+    if (ct_name_can_be(nt, parent, count, av[i], meth, 0)) return 1;
+    if (!is_method_list_call(namer)) break;   /* define_method / alias_method: the first names the method */
+  }
+  return 0;
+}
+
+/* Does the program define a method `meth` where a class or module value
+   could reach it: a def, an alias, or a definer call that names it or names
+   a method the scan can't read down to texts that are not it
+   (ct_call_may_name: an interpolated name's literal parts, a local's writes,
+   a parameter's arguments at the def's calls) -- at
+   the top level (Object's), in a reopening of Module, Class, Object,
+   BasicObject or Kernel or on one of them, in a module's body (one any class
+   may extend), in a singleton class's or on an explicit receiver (`def
+   self.m` in any body, `def X.m`, `define_singleton_method`,
+   `singleton_class.m`), in a
+   class below Module or Class or below a class of the program's, or named in
+   a definer on a receiver the scan cannot place? A def in the body of a
+   plain class (one below a builtin other than Module and Class, or none) is
+   its instances' alone, which no class or module value is: an options
+   object's `def const_set = self[:const_set]` leaves the class bodies'
+   const_set Module's. A definer whose name is not spelled, on a receiver
+   that is not a constant (`klass.define_method(name)`), defines a method of
+   that receiver's instances, which reach a class value only were the
+   variable to hold Module or Class itself: not counted. */
+int ct_method_defined_for_class_values(const NodeTable *nt, const int *parent, const char *meth) {
+  static const char *const roots[] = { "Module", "Class", "Object", "BasicObject", "Kernel", NULL };
+  for (int id = 0; id < nt->count; id++) {
+    NodeKind k = nt_kind(nt, id);
+    int recv = -1;
+    if (k == NK_DefNode) {
+      if (!ct_eq(nt_str(nt, id, "name"), meth)) continue;
+      /* a def on a receiver, self among them: a singleton method, the
+         class's own where the body is a class's */
+      if (nt_ref(nt, id, "receiver") >= 0) return 1;
+    }
+    else if (k == NK_AliasMethodNode) {
+      if (!ct_eq(nt_str(nt, nt_ref(nt, id, "new_name"), "value"), meth)) continue;
+    }
+    else if (k == NK_CallNode) {
+      if (!ct_call_may_name(nt, parent, nt->count, id, meth)) continue;
+      recv = nt_ref(nt, id, "receiver");
+      const char *cn = nt_str(nt, id, "name");
+      int sing = (cn && ct_eq(cn, "define_singleton_method")) ||
+                 (recv >= 0 && nt_kind(nt, recv) == NK_CallNode && ct_eq(nt_str(nt, recv, "name"), "singleton_class"));
+      if (sing) return 1;
+      if (recv >= 0 && nt_kind(nt, recv) != NK_SelfNode) {
+        /* on a constant: one of the roots is changed; another class's
+           instances are not class values. On anything else: counted only
+           where the name is spelled (`klass.define_method(:const_set)`) */
+        if (nt_kind(nt, recv) == NK_ConstantReadNode || nt_kind(nt, recv) == NK_ConstantPathNode) {
+          const char *rn = nt_str(nt, recv, "name");
+          for (int i = 0; roots[i]; i++) if (rn && ct_eq(rn, roots[i])) return 1;
+          continue;
+        }
+        int an = 0, from = 0;
+        const int *av = call_args(nt, id, &an);
+        (void)call_sent_name(nt, id, &from);
+        int spelled = 0;
+        for (int i = from; i < an; i++) { const char *lit = ct_lit_name(nt, av[i]); if (lit && ct_eq(lit, meth)) spelled = 1; }
+        if (spelled) return 1;
+        continue;
+      }
+    }
+    else continue;
+    /* on self: the frame the definition stands in */
+    int a = parent[id];
+    while (a >= 0 && !class_def_opens_frame(nt, a) && nt_kind(nt, a) != NK_SingletonClassNode) a = parent[a];
+    if (a < 0 || nt_kind(nt, a) != NK_ClassNode) return 1;   /* the top level, a module, a singleton class, a builder */
+    const char *cn = class_def_bare_name(nt, a);
+    if (!cn) return 1;
+    for (int i = 0; roots[i]; i++) if (ct_eq(cn, roots[i])) return 1;
+    int sup = nt_ref(nt, a, "superclass");
+    if (sup < 0) continue;
+    const char *sn = nt_kind(nt, sup) == NK_ConstantReadNode || nt_kind(nt, sup) == NK_ConstantPathNode ? nt_str(nt, sup, "name") : NULL;
+    if (!sn || ct_eq(sn, "Module") || ct_eq(sn, "Class") || !is_builtin_class_name(sn)) return 1;
+  }
+  return 0;
+}
+
+/* For the desugar's unroll of a class body's table loop (dmu_unroll_one):
+   does the program change cls#meth (`Array#each`, `Hash#each_pair`) as the
+   table sees it, so that the loop stays as written? ct_core_method_changed's
+   question, of one method. */
+int ct_table_each_changed(const NodeTable *nt, const int *parent, int count, const char *cls, const char *meth) {
+  CtRan ran;
+  ran.cls = cls; ran.meth = meth;
+  return ct_core_method_changed(nt, parent, count, &ran, 1);
+}
 
 /* Does the program define a method `meth` anywhere, on any receiver: a def,
    an alias, or a definer call that names it or names a method the scan
@@ -1255,7 +1673,7 @@ static int ct_bind(CtBind *b, int id, int lv, int par, int gpar) {
   case NK_CallNode:   /* block_given? there asks of the macro call, not of the defined method */
     if (is_local_reflection(nt_str(nt, id, "name")) || is_block_given_name(nt_str(nt, id, "name"))) return 0;
     /* a local's value calls self's name, to_s or inspect: in a class body
-       they are written on self, as desugar_class_body_object_acts writes
+       they are written on self, as cb_walk_give_self writes
        the body's own */
     if (b->value && b->apply && nt_ref(nt, id, "receiver") < 0) {
       nt_set_self_receiver(nt, id, ct_node(nt, "SelfNode"));
@@ -1500,7 +1918,7 @@ static int ct_fx_stmt(CtBind *b, Compiler *c, int list, int call, const CtFx *f)
    (sce_graft_text), into *ids (*n): 0 where it may not run there. Only a
    class's body, not a module's. Only defs of
    self's methods (and `NAME = <literal>`, the text's const_set), each unasked by a folded definition query and none a
-   hook (desugar_included_hooks reads those), nor a class method `extend
+   hook (the walk fires those at the mixin), nor a class method `extend
    Enumerable` routes (desugar_extend_enumerable reads those), nor one
    singleton_method_added would see. In their bodies: no class, module,
    singleton class, nested def, alias or undef; no constant

@@ -33,6 +33,8 @@ static void emit_spawn_fd_options(Compiler *c, Buf *b, int tkv, int tfd, int tth
       "    sp_PolyArray_push(_t%d, sp_box_int(sp_File_fileno((sp_File*)_v.v.p))); "
       "  }\nelse if (sp_rbval_is_string(_v)) { "
       "    sp_PolyArray_push(_t%d, sp_box_int(sp_process_open_redirect(sp_rbval_string_bytes(_v), %d, _t%d))); "
+      "  }\nelse if (sp_rbval_is_array(_v) && sp_poly_length(_v) >= 1 && sp_rbval_is_string(sp_poly_arr_get(_v, 0))) { "
+      "    sp_PolyArray_push(_t%d, sp_box_int(sp_process_open_redirect_array(_v, %d, _t%d))); "
       "  }\nelse if (_v.tag == SP_TAG_OBJ && _v.cls_id == SP_BUILTIN_POLY_ARRAY) { "
       "    sp_PolyArray *_a = (sp_PolyArray*)_v.v.p; "
       "    if (_a->len >= 2 && _a->data[0].tag == SP_TAG_SYM "
@@ -54,7 +56,10 @@ static void emit_spawn_fd_options(Compiler *c, Buf *b, int tkv, int tfd, int tth
       "    }\nelse { "
       "      sp_process_spawn_fail(_t%d, \"ArgumentError\", \"bad child-array shape\"); "
       "    } "
+      "  }\nelse if (_v.tag == SP_TAG_SYM && _v.v.i == sp_sym_intern(\"close\")) { "
+      "    sp_PolyArray_push(_t%d, sp_box_int(-2)); "   /* :close: the child's descriptor is closed (SP_SPAWN_FD_CLOSE) */
       "  }\nelse { "
+      "    sp_process_fd_range_box(_v); "   /* (a Bignum, past a C int: RangeError, where sp_int is 32 bits too) */
       "    sp_process_spawn_fail(_t%d, \"ArgumentError\", \"bad redirect type\"); "
       "  } "
       "}}\nelse { sp_PolyArray_push(_t%d, sp_box_int(-1)); } }",
@@ -65,12 +70,14 @@ static void emit_spawn_fd_options(Compiler *c, Buf *b, int tkv, int tfd, int tth
       topts,
       topts,
       topts, i, town,
+      topts, i, town,
       topts,
       topts,
       town,
       topts,
       town,
       town,
+      topts,
       town,
       topts);
   }
@@ -401,8 +408,7 @@ int emit_call_file_dir_time_arms(Compiler *c, int id, Buf *b, const NodeTable *n
       buf_puts(b, "sp_file_chown("); emit_path_expr(c, argv[2], b); buf_puts(b, ", ");
       for (int ci = 0; ci < 2; ci++) {
         if (ci) buf_puts(b, ", ");
-        if (nt_kind(nt, argv[ci]) == NK_NilNode) buf_puts(b, "-1LL");
-        else emit_int_expr(c, argv[ci], b);
+        emit_chown_id(c, argv[ci], b);
       }
       buf_puts(b, ")"); return 1;
     }
@@ -1381,6 +1387,14 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
       return 1;
     }
   }
+  /* Encoding.compatible?(a, b): the encoding their concatenation would take,
+     or nil (sp_encoding_compatible) */
+  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode && argc == 2 &&
+      sp_streq(name, "compatible?") && nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Encoding") &&
+      !nt_argv_has_splat(nt, argv, argc)) {
+    buf_puts(b, "sp_encoding_compatible("); emit_boxed(c, argv[0], b); buf_puts(b, ", "); emit_boxed(c, argv[1], b); buf_puts(b, ")");
+    return 1;
+  }
   if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode && argc == 0 &&
       sp_streq(name, "list") && nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Encoding")) {
     buf_puts(b, "sp_encoding_list()");
@@ -1469,6 +1483,19 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
     if (sp_streq(name, "euid") && argc == 0) { buf_puts(b, "((sp_int)geteuid())"); return 1; }
     if (sp_streq(name, "egid") && argc == 0) { buf_puts(b, "((sp_int)getegid())"); return 1; }
     if (sp_streq(name, "getpgrp") && argc == 0) { buf_puts(b, "((sp_int)getpgrp())"); return 1; }
+    /* the process group calls and the title (lib/sp_cold.c) */
+    if (sp_streq(name, "getpgid") && argc == 1) {
+      buf_puts(b, "sp_process_getpgid("); emit_int_expr(c, argv[0], b); buf_puts(b, ")"); return 1;
+    }
+    if (sp_streq(name, "setpgid") && argc == 2) {
+      buf_puts(b, "sp_process_setpgid("); emit_int_expr(c, argv[0], b); buf_puts(b, ", ");
+      emit_int_expr(c, argv[1], b); buf_puts(b, ")"); return 1;
+    }
+    if (sp_streq(name, "setsid") && argc == 0) { buf_puts(b, "sp_process_setsid()"); return 1; }
+    if (sp_streq(name, "setproctitle") && argc == 1) {
+      buf_puts(b, "sp_process_setproctitle(sp_poly_arg_str_handle("); emit_boxed(c, argv[0], b); buf_puts(b, "))"); return 1;
+    }
+    if (sp_streq(name, "argv0") && argc == 0) { buf_puts(b, "sp_process_argv0()"); return 1; }
     if (sp_streq(name, "getsid") && argc <= 1) {
       buf_puts(b, "((sp_int)getsid(");
       if (argc == 1) emit_int_expr(c, argv[0], b); else buf_puts(b, "0");
@@ -1763,11 +1790,15 @@ else {
     }
     if (sp_streq(name, "ldexp") && argc == 2) {
       /* a Bignum exponent overflows a C long -> RangeError (CRuby), not a
-         pointer-to-int cast that silently truncates to Infinity (#2616) */
+         pointer-to-int cast that silently truncates to Infinity (#2616);
+         one whose value fits (`z.bit_length - 100` under promote, a Bignum
+         by its type) is that value */
       if (repr_of(c, argv[1]).big) {
-        buf_puts(b, "((void)("); emit_math_arg(c, argv[0], b); buf_puts(b, "), (void)(");
-        emit_expr_for_effect(c, argv[1], b);
-        buf_puts(b, "), (sp_raise_cls(\"RangeError\", \"bignum too big to convert into `long'\"), 0.0))");
+        buf_puts(b, "({ sp_float _sp_lx = "); emit_math_arg(c, argv[0], b);
+        buf_puts(b, "; sp_Bigint *_sp_le = "); emit_expr(c, argv[1], b);
+        buf_puts(b, "; if (!sp_bigint_fits_int(_sp_le)) sp_raise_cls(\"RangeError\", \"bignum too big to convert into `long'\");"
+                    " int64_t _sp_li = sp_bigint_to_int(_sp_le);"
+                    " ldexp(_sp_lx, _sp_li > 2147483647 ? 2147483647 : _sp_li < -2147483647 ? -2147483647 : (int)_sp_li); })");
         return 1;
       }
       buf_puts(b, "ldexp(");
@@ -2185,9 +2216,8 @@ int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable 
       int last_is_opts = 0;
       if (extra >= 1 && nt_kind(nt, argv[argc - 1]) != NK_SplatNode) {
         TyKind ltk = repr_of(c, argv[argc - 1]).as_ty;
-        if (ltk == TY_SYM_POLY_HASH || ltk == TY_STR_POLY_HASH ||
-            ltk == TY_POLY_POLY_HASH || ltk == TY_UNKNOWN ||
-            ltk == TY_POLY) {
+        /* (a Hash of any typing: `7 => w.fileno` is one of Integers) */
+        if (ty_is_hash(ltk) || ltk == TY_UNKNOWN || ltk == TY_POLY) {
           last_is_opts = 1;
         }
       }
@@ -2261,6 +2291,8 @@ int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable 
       buf_printf(b, " int _t%d[3] = { -1, -1, -1 };", town);
       int tunset = ++g_tmp;
       buf_printf(b, " sp_RbVal _t%d = sp_box_nil(); SP_GC_ROOT_RBVAL(_t%d);", tunset, tunset);
+      int tpast = ++g_tmp;
+      buf_printf(b, " sp_RbVal _t%d = sp_box_nil(); SP_GC_ROOT_RBVAL(_t%d);", tpast, tpast);
       if (last_is_opts) {
         int tth = ++g_tmp;
         int tkv = ++g_tmp;
@@ -2268,6 +2300,10 @@ int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable 
         buf_printf(b, " sp_RbVal _t%d = ", tth);
         emit_boxed(c, argv[argc - 1], b);
         buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d);", tth);
+        /* The descriptors past 2 (`3 => w`), read from the options at run
+           time, before a slot below opens a file: a raise here leaves none
+           open. */
+        buf_printf(b, " _t%d = sp_process_redirect_past_std(_t%d);", tpast, tth);
         buf_printf(b, " { sp_bool _t%d; _t%d = sp_poly_hash_get_pair_val(_t%d, "
                       "sp_box_sym(sp_sym_intern(\"unsetenv_others\")), &_t%d); }", tfd, tunset, tth, tfd);
         /* For the three fd slots (in/out/err): look up the value and
@@ -2338,6 +2374,8 @@ int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable 
       if (tenv) buf_printf(b, " sp_PolyArray_push(_t%d, _t%d);", topts, tenv);
       else buf_printf(b, " sp_PolyArray_push(_t%d, sp_box_nil());", topts);
       buf_printf(b, " sp_PolyArray_push(_t%d, _t%d);", topts, tunset);
+      /* Slot 10: the redirections of the descriptors past 2 (`3 => w`) */
+      buf_printf(b, " sp_PolyArray_push(_t%d, _t%d);", topts, tpast);
       if (is_exec)   /* Kernel#exec: the process becomes the command, with the options applied to it, or raises its Errno */
         buf_printf(b, " sp_process_exec(_t%d, sp_box_poly_array(_t%d), sp_box_poly_array(_t%d)); sp_int _r = 0;", tcmd, targs, topts);
       else
@@ -2663,7 +2701,7 @@ int emit_call_enum_random_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
       return 1;
     }
     /* dup / clone copy the generator: the same state, a distinct object */
-    if ((is_copy_alias(name)) && argc == 0) {
+    if (is_object_copy(name) && argc == 0) {
       if (sp_streq(name, "clone")) {
         /* clone keeps a frozen receiver's frozen bit; dup does not */
         int ro = ++g_tmp, rd = ++g_tmp;

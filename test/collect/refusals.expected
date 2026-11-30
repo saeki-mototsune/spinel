@@ -148,6 +148,12 @@ spinel: test/reject/alias_of_extended_super_behind_redef_two_modules.rb:16: B.n:
 spinel: test/reject/alias_rebinds_after_class_body_call.rb:8: `a` is called in the class body before an alias rebinds it: an alias binds for the whole program here, so the call would run the aliased body, not the `def a` Ruby runs at that point. Call it after the alias, or give the alias another name
 == test/reject/alias_rebinds_after_class_body_call.rb [promote] rc=1
 spinel: test/reject/alias_rebinds_after_class_body_call.rb:8: `a` is called in the class body before an alias rebinds it: an alias binds for the whole program here, so the call would run the aliased body, not the `def a` Ruby runs at that point. Call it after the alias, or give the alias another name
+== test/reject/allocate_native_struct_class.rb [default] rc=1
+spinel: test/reject/allocate_native_struct_class.rb:5: Class#allocate on a class whose instances are a native struct (StringIO, a package's native_struct class): the C it names has no pool. Construct the object with new.
+spinel: 1 refusal, nothing written
+== test/reject/allocate_native_struct_class.rb [promote] rc=1
+spinel: test/reject/allocate_native_struct_class.rb:5: Class#allocate on a class whose instances are a native struct (StringIO, a package's native_struct class): the C it names has no pool. Construct the object with new.
+spinel: 1 refusal, nothing written
 == test/reject/anon_superclass_ancestors_beside_class_method.rb [default] rc=1
 spinel: test/reject/anon_superclass_ancestors_beside_class_method.rb:13: unsupported `ancestors` that can reach a class whose superclass is an anonymous class (Class.new, Struct.new or Data.define as the superclass): spinel has no class object for the anonymous class
 spinel: 1 refusal, nothing written
@@ -400,6 +406,10 @@ spinel: 1 refusal, nothing written
 spinel: test/reject/class_attribute_writer_redefines_reader.rb:9: Module#define_singleton_method in a method body with a block that reads or writes a local from outside it, where the definer is inside another definer's block is not supported (see docs/limitations.md)
 == test/reject/class_attribute_writer_redefines_reader.rb [promote] rc=1
 spinel: test/reject/class_attribute_writer_redefines_reader.rb:9: Module#define_singleton_method in a method body with a block that reads or writes a local from outside it, where the definer is inside another definer's block is not supported (see docs/limitations.md)
+== test/reject/class_basicsocket_io_no_socket.rb [default] rc=1
+spinel: test/reject/class_basicsocket_io_no_socket.rb:3: class BasicSocket < IO: subclassing IO is not supported yet (a subclass would answer differently from CRuby); wrap an IO in an instance variable instead
+== test/reject/class_basicsocket_io_no_socket.rb [promote] rc=1
+spinel: test/reject/class_basicsocket_io_no_socket.rb:3: class BasicSocket < IO: subclassing IO is not supported yet (a subclass would answer differently from CRuby); wrap an IO in an instance variable instead
 == test/reject/class_body_block_next.rb [default] rc=1
 spinel: test/reject/class_body_block_next.rb:7: next in a block that is a class body (the block of Class.new, Module.new, Struct.new or Data.define): the definitions after it would be made or not at run time
 == test/reject/class_body_block_next.rb [promote] rc=1
@@ -542,6 +552,24 @@ spinel: 1 refusal, nothing written
 == test/reject/class_macro_after_attr_name_another_form_makes.rb [promote] rc=1
 spinel: test/reject/class_macro_after_attr_name_another_form_makes.rb:6: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_block_parameter_written_then_passed_on.rb [default] rc=1
+spinel: test/reject/class_macro_after_block_parameter_written_then_passed_on.rb:7: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_block_parameter_written_then_passed_on.rb [promote] rc=1
+spinel: test/reject/class_macro_after_block_parameter_written_then_passed_on.rb:7: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_call_of_a_defining_def_further_down.rb [default] rc=1
+spinel: test/reject/class_macro_after_call_of_a_defining_def_further_down.rb:7: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_call_of_a_defining_def_further_down.rb [promote] rc=1
+spinel: test/reject/class_macro_after_call_of_a_defining_def_further_down.rb:7: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_class_body_call_passing_a_proc_to_a_yielding_method.rb [default] rc=1
+spinel: test/reject/class_macro_after_class_body_call_passing_a_proc_to_a_yielding_method.rb:8: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_class_body_call_passing_a_proc_to_a_yielding_method.rb [promote] rc=1
+spinel: test/reject/class_macro_after_class_body_call_passing_a_proc_to_a_yielding_method.rb:8: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
 == test/reject/class_macro_after_computed_send_of_a_defining_method.rb [default] rc=1
 spinel: test/reject/class_macro_after_computed_send_of_a_defining_method.rb:5: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
@@ -584,6 +612,18 @@ spinel: 1 refusal, nothing written
 == test/reject/class_macro_after_sent_inject_of_a_defining_name.rb [promote] rc=1
 spinel: test/reject/class_macro_after_sent_inject_of_a_defining_name.rb:6: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_super_to_a_defining_method.rb [default] rc=1
+spinel: test/reject/class_macro_after_super_to_a_defining_method.rb:6: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_super_to_a_defining_method.rb [promote] rc=1
+spinel: test/reject/class_macro_after_super_to_a_defining_method.rb:6: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_yield_to_a_defining_block.rb [default] rc=1
+spinel: test/reject/class_macro_after_yield_to_a_defining_block.rb:7: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_yield_to_a_defining_block.rb [promote] rc=1
+spinel: test/reject/class_macro_after_yield_to_a_defining_block.rb:7: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
 == test/reject/class_macro_called_at_run_time.rb [default] rc=1
 spinel: test/reject/class_macro_called_at_run_time.rb:5: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
@@ -618,6 +658,10 @@ spinel: 1 refusal, nothing written
 spinel: test/reject/class_named_like_monitor_path.rb:4: unsupported class name 'Monitor': collides with the builtin class of that name
 == test/reject/class_named_like_monitor_path.rb [promote] rc=1
 spinel: test/reject/class_named_like_monitor_path.rb:4: unsupported class name 'Monitor': collides with the builtin class of that name
+== test/reject/class_new_basicsocket_builder.rb [default] rc=1
+spinel: test/reject/class_new_basicsocket_builder.rb:4: class Socket < BasicSocket: subclassing BasicSocket is not supported yet (a subclass would answer differently from CRuby); wrap a BasicSocket in an instance variable instead
+== test/reject/class_new_basicsocket_builder.rb [promote] rc=1
+spinel: test/reject/class_new_basicsocket_builder.rb:4: class Socket < BasicSocket: subclassing BasicSocket is not supported yet (a subclass would answer differently from CRuby); wrap a BasicSocket in an instance variable instead
 == test/reject/class_new_captured_attr_reader.rb [default] rc=1
 spinel: test/reject/class_new_captured_attr_reader.rb:6: Class.new or Module.new with a block that captures outer locals is not supported; see docs/limitations.md
 spinel: 1 refusal, nothing written
@@ -824,6 +868,10 @@ spinel: test/reject/class_reopens_sized_queue.rb:3: reopening the builtin class 
 spinel: test/reject/class_subclasses_monitor.rb:5: class A::Monitor < Monitor: subclassing Monitor is not supported yet (a subclass would answer differently from CRuby); wrap a Monitor in an instance variable instead
 == test/reject/class_subclasses_monitor.rb [promote] rc=1
 spinel: test/reject/class_subclasses_monitor.rb:5: class A::Monitor < Monitor: subclassing Monitor is not supported yet (a subclass would answer differently from CRuby); wrap a Monitor in an instance variable instead
+== test/reject/class_subclasses_tcpsocket.rb [default] rc=1
+spinel: test/reject/class_subclasses_tcpsocket.rb:5: class MySock < TCPSocket: subclassing TCPSocket is not supported yet (a subclass would answer differently from CRuby); wrap a TCPSocket in an instance variable instead
+== test/reject/class_subclasses_tcpsocket.rb [promote] rc=1
+spinel: test/reject/class_subclasses_tcpsocket.rb:5: class MySock < TCPSocket: subclassing TCPSocket is not supported yet (a subclass would answer differently from CRuby); wrap a TCPSocket in an instance variable instead
 == test/reject/class_superclass_method_call.rb [default] rc=1
 spinel: test/reject/class_superclass_method_call.rb:10: unsupported superclass expression (a call other than Struct.new, Data.define, a Struct subclass's new or a blockless Class.new(Constant)): write the superclass as a constant
 == test/reject/class_superclass_method_call.rb [promote] rc=1
@@ -976,6 +1024,12 @@ spinel: 1 refusal, nothing written
 == test/reject/const_set_ambiguous_receiver.rb [promote] rc=1
 spinel: test/reject/const_set_ambiguous_receiver.rb:11: const_set(:X, ...) on a receiver whose class or module is known only at run time is not supported when more than one module holds a constant X: constants are compile-time globals, and which module's X this sets is not known at compile time. Write `Mod.const_set(:X, v)` or `Mod::X = v` (see docs/limitations.md)
 spinel: 1 refusal, nothing written
+== test/reject/const_set_left_in_body.rb [default] rc=1
+spinel: test/reject/const_set_left_in_body.rb:14: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/const_set_left_in_body.rb [promote] rc=1
+spinel: test/reject/const_set_left_in_body.rb:14: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
 == test/reject/const_value_not_a_class.rb [default] rc=1
 spinel: test/reject/const_value_not_a_class.rb:5: A is not a class: it is assigned a value on line 5, and declared with class on line 7
 == test/reject/const_value_not_a_class.rb [promote] rc=1
@@ -1124,6 +1178,12 @@ spinel: 1 refusal, nothing written
 == test/reject/define_method_struct_block_runtime_cond_in_class.rb [promote] rc=1
 spinel: test/reject/define_method_struct_block_runtime_cond_in_class.rb:7: a method defined under a condition only the run time decides is not answered for by respond_to?, method_defined?, instance_methods and their kin (it would answer as if the branch had run); see docs/limitations.md
 spinel: 1 refusal, nothing written
+== test/reject/define_method_unread_name_in_body_call.rb [default] rc=1
+spinel: test/reject/define_method_unread_name_in_body_call.rb:12: unsupported call: node N (CallNode `declare`) recv=-/ty-1 argc=1 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/define_method_unread_name_in_body_call.rb [promote] rc=1
+spinel: test/reject/define_method_unread_name_in_body_call.rb:12: unsupported call: node N (CallNode `declare`) recv=-/ty-1 argc=1 arg0ty6
+spinel: 1 refusal, nothing written
 == test/reject/defined_super_builtin_singleton.rb [default] rc=1
 spinel: test/reject/defined_super_builtin_singleton.rb:6: unsupported defined?(super) where the method super reaches is not known at compile time: node N (DefinedNode)
 spinel: 1 refusal, nothing written
@@ -1258,6 +1318,12 @@ spinel: 1 refusal, nothing written
 == test/reject/fwd_new_class_value_record_tap_splat.rb [promote] rc=1
 spinel: test/reject/fwd_new_class_value_record_tap_splat.rb:11: `...` forwarded to `new` on a class value, where an initialize takes keywords and a Struct or Data class could be constructed
 spinel: 1 refusal, nothing written
+== test/reject/hash_values_obj_array_arg_runs_code.rb [default] rc=1
+spinel: test/reject/hash_values_obj_array_arg_runs_code.rb:14: unsupported call: node N (CallNode `last`) recv=CallNode/ty1000002 argc=1 arg0ty3
+spinel: 1 refusal, nothing written
+== test/reject/hash_values_obj_array_arg_runs_code.rb [promote] rc=1
+spinel: test/reject/hash_values_obj_array_arg_runs_code.rb:14: unsupported call: node N (CallNode `last`) recv=CallNode/ty1000002 argc=1 arg0ty3
+spinel: 1 refusal, nothing written
 == test/reject/include_module_from_expression.rb [default] rc=1
 spinel: test/reject/include_module_from_expression.rb:9: `include` of a module named by an expression, not a constant, is not supported (the mixin is resolved at compile time)
 == test/reject/include_module_from_expression.rb [promote] rc=1
@@ -1280,26 +1346,18 @@ spinel: 1 refusal, nothing written
 == test/reject/initialize_versions_defaults.rb [promote] rc=1
 spinel: test/reject/initialize_versions_defaults/first.rb:2: an initialize with optional parameters defined more than once, where the load order the program runs leaves which definition the class ends with to run time: `new` would run the first one; give the definitions the same parameters with no defaults, or load the files in one order
 spinel: 1 refusal, nothing written
-== test/reject/instance_eval_def_beside_statements.rb [default] rc=1
-spinel: test/reject/instance_eval_def_beside_statements.rb:6: a method defined in an instance_eval block, other than one of defs only on a class or module the program defines and without arguments, is not supported: name the receiver (`def Klass.m`) instead
-== test/reject/instance_eval_def_beside_statements.rb [promote] rc=1
-spinel: test/reject/instance_eval_def_beside_statements.rb:6: a method defined in an instance_eval block, other than one of defs only on a class or module the program defines and without arguments, is not supported: name the receiver (`def Klass.m`) instead
 == test/reject/instance_eval_def_shadowed_path.rb [default] rc=1
-spinel: test/reject/instance_eval_def_shadowed_path.rb:10: a method defined in an instance_eval block, other than one of defs only on a class or module the program defines and without arguments, is not supported: name the receiver (`def Klass.m`) instead
+spinel: test/reject/instance_eval_def_shadowed_path.rb:10: a method defined in an instance_eval block on a receiver other than a class or module the program names is not supported: name the receiver (`def Klass.m`) instead
 == test/reject/instance_eval_def_shadowed_path.rb [promote] rc=1
-spinel: test/reject/instance_eval_def_shadowed_path.rb:10: a method defined in an instance_eval block, other than one of defs only on a class or module the program defines and without arguments, is not supported: name the receiver (`def Klass.m`) instead
+spinel: test/reject/instance_eval_def_shadowed_path.rb:10: a method defined in an instance_eval block on a receiver other than a class or module the program names is not supported: name the receiver (`def Klass.m`) instead
 == test/reject/instance_eval_def_unnamed_receiver.rb [default] rc=1
-spinel: test/reject/instance_eval_def_unnamed_receiver.rb:8: a method defined in an instance_eval block, other than one of defs only on a class or module the program defines and without arguments, is not supported: name the receiver (`def Klass.m`) instead
+spinel: test/reject/instance_eval_def_unnamed_receiver.rb:8: a method defined in an instance_eval block on a receiver other than a class or module the program names is not supported: name the receiver (`def Klass.m`) instead
 == test/reject/instance_eval_def_unnamed_receiver.rb [promote] rc=1
-spinel: test/reject/instance_eval_def_unnamed_receiver.rb:8: a method defined in an instance_eval block, other than one of defs only on a class or module the program defines and without arguments, is not supported: name the receiver (`def Klass.m`) instead
+spinel: test/reject/instance_eval_def_unnamed_receiver.rb:8: a method defined in an instance_eval block on a receiver other than a class or module the program names is not supported: name the receiver (`def Klass.m`) instead
 == test/reject/instance_eval_def_value_constant.rb [default] rc=1
-spinel: test/reject/instance_eval_def_value_constant.rb:12: a method defined in an instance_eval block, other than one of defs only on a class or module the program defines and without arguments, is not supported: name the receiver (`def Klass.m`) instead
+spinel: test/reject/instance_eval_def_value_constant.rb:12: a method defined in an instance_eval block on a receiver other than a class or module the program names is not supported: name the receiver (`def Klass.m`) instead
 == test/reject/instance_eval_def_value_constant.rb [promote] rc=1
-spinel: test/reject/instance_eval_def_value_constant.rb:12: a method defined in an instance_eval block, other than one of defs only on a class or module the program defines and without arguments, is not supported: name the receiver (`def Klass.m`) instead
-== test/reject/instance_exec_def_with_argument.rb [default] rc=1
-spinel: test/reject/instance_exec_def_with_argument.rb:8: a method defined in an instance_eval block, other than one of defs only on a class or module the program defines and without arguments, is not supported: name the receiver (`def Klass.m`) instead
-== test/reject/instance_exec_def_with_argument.rb [promote] rc=1
-spinel: test/reject/instance_exec_def_with_argument.rb:8: a method defined in an instance_eval block, other than one of defs only on a class or module the program defines and without arguments, is not supported: name the receiver (`def Klass.m`) instead
+spinel: test/reject/instance_eval_def_value_constant.rb:12: a method defined in an instance_eval block on a receiver other than a class or module the program names is not supported: name the receiver (`def Klass.m`) instead
 == test/reject/instance_exec_default_ivar_write.rb [default] rc=1
 spinel: test/reject/instance_exec_default_ivar_write.rb:6: an instance variable written in a block that instance_exec or instance_eval runs on a value with no instance variable layout (nil, a builtin value, Object.new): the value has no slot to hold it at run time
 spinel: 1 refusal, nothing written
@@ -1384,10 +1442,6 @@ spinel: test/reject/macro_block_write.rb:7: unsupported send with a runtime meth
 spinel: test/reject/macro_const_added_hook.rb:4: unsupported send with a runtime method name (AOT needs a compile-time-known name): node N (CallNode `public_send`) recv=SelfNode/ty49 argc=1 arg0ty6
 == test/reject/macro_const_added_hook.rb [promote] rc=1
 spinel: test/reject/macro_const_added_hook.rb:4: unsupported send with a runtime method name (AOT needs a compile-time-known name): node N (CallNode `public_send`) recv=SelfNode/ty49 argc=1 arg0ty6
-== test/reject/macro_eval_string_write.rb [default] rc=1
-spinel: test/reject/macro_eval_string_write.rb:9: unsupported send with a runtime method name (AOT needs a compile-time-known name): node N (CallNode `public_send`) recv=SelfNode/ty49 argc=1 arg0ty6
-== test/reject/macro_eval_string_write.rb [promote] rc=1
-spinel: test/reject/macro_eval_string_write.rb:9: unsupported send with a runtime method name (AOT needs a compile-time-known name): node N (CallNode `public_send`) recv=SelfNode/ty49 argc=1 arg0ty6
 == test/reject/macro_extend_in_branch.rb [default] rc=1
 spinel: test/reject/macro_extend_in_branch.rb:5: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty50
 spinel: test/reject/macro_extend_in_branch.rb:12: warning: uninitialized constant Calc::SIZE: defined nowhere in the program (raises NameError when reached)
@@ -1502,6 +1556,18 @@ spinel: 1 refusal, nothing written
 == test/reject/map_bang_with_index_untyped_proc.rb [promote] rc=1
 spinel: test/reject/map_bang_with_index_untyped_proc.rb:6: map!.with_index with a block whose value is untyped, on a typed Array
 spinel: 1 refusal, nothing written
+== test/reject/masgn_from_undefined_call.rb [default] rc=1
+spinel: test/reject/masgn_from_undefined_call.rb:7: undefined method 'popen2e' for a Class: no class in the program defines a class method 'popen2e' (NoMethodError)
+spinel: 1 refusal, nothing written
+== test/reject/masgn_from_undefined_call.rb [promote] rc=1
+spinel: test/reject/masgn_from_undefined_call.rb:7: undefined method 'popen2e' for a Class: no class in the program defines a class method 'popen2e' (NoMethodError)
+spinel: 1 refusal, nothing written
+== test/reject/masgn_from_undefined_self_call.rb [default] rc=1
+spinel: test/reject/masgn_from_undefined_self_call.rb:3: unsupported call: node N (CallNode `expand_info`) recv=-/ty-1 argc=1 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/masgn_from_undefined_self_call.rb [promote] rc=1
+spinel: test/reject/masgn_from_undefined_self_call.rb:3: unsupported call: node N (CallNode `expand_info`) recv=-/ty-1 argc=1 arg0ty6
+spinel: 1 refusal, nothing written
 == test/reject/merge_boxed_block_param_shapes.rb [default] rc=1
 spinel: test/reject/merge_boxed_block_param_shapes.rb:5: a merge! conflict block with a default, keyword, post-rest or fourth required parameter over a boxed Hash
 spinel: test/reject/merge_boxed_block_param_shapes.rb:9: a merge! conflict block with a default, keyword, post-rest or fourth required parameter over a boxed Hash
@@ -1546,6 +1612,10 @@ spinel: 1 refusal, nothing written
 == test/reject/method_of_package_native_func.rb [promote] rc=1
 spinel: test/reject/method_of_package_native_func.rb:8: Base64.method(:strict_decode64) is not supported: a Method object of a package's native function has no compiled function to bind. Call Base64.strict_decode64 directly, or wrap it in a lambda
 spinel: 1 refusal, nothing written
+== test/reject/module_function_after_a_block_passed_on_that_redefines.rb [default] rc=1
+spinel: test/reject/module_function_after_a_block_passed_on_that_redefines.rb:13: M.item: a module_function that runs after the load (in a method, a block or a lambda), where more than one def of the method may be live, is not supported
+== test/reject/module_function_after_a_block_passed_on_that_redefines.rb [promote] rc=1
+spinel: test/reject/module_function_after_a_block_passed_on_that_redefines.rb:13: M.item: a module_function that runs after the load (in a method, a block or a lambda), where more than one def of the method may be live, is not supported
 == test/reject/module_function_body_call_between.rb [default] rc=1
 spinel: test/reject/module_function_body_call_between.rb:14: M.m: a module_function that runs after the load (in a method, a block or a lambda), where more than one def of the method may be live, is not supported
 == test/reject/module_function_body_call_between.rb [promote] rc=1
@@ -2104,6 +2174,26 @@ spinel: 1 refusal, nothing written
 spinel: test/reject/stringio_subclass_initialize_no_super.rb:7: NoSuper#initialize does not call super: the StringIO it is would be left unset, where CRuby raises IOError (uninitialized stream) on its first use; call super in initialize
 == test/reject/stringio_subclass_initialize_no_super.rb [promote] rc=1
 spinel: test/reject/stringio_subclass_initialize_no_super.rb:7: NoSuper#initialize does not call super: the StringIO it is would be left unset, where CRuby raises IOError (uninitialized stream) on its first use; call super in initialize
+== test/reject/struct_aset_const_class_value_unbounded.rb [default] rc=1
+spinel: test/reject/struct_aset_const_class_value_unbounded.rb:29: a String stored into a Struct member by `[]=` through a boxed receiver, or by a key that is no literal, is mutated in place, and the member holds a copy (a String is not yet shared by reference through a Struct's `[]=` into a member of another fixed type, or a String member nothing shares). Store it with the member's writer on a receiver typed as the Struct.
+== test/reject/struct_aset_const_class_value_unbounded.rb [promote] rc=1
+spinel: test/reject/struct_aset_const_class_value_unbounded.rb:29: a String stored into a Struct member by `[]=` through a boxed receiver, or by a key that is no literal, is mutated in place, and the member holds a copy (a String is not yet shared by reference through a Struct's `[]=` into a member of another fixed type, or a String member nothing shares). Store it with the member's writer on a receiver typed as the Struct.
+== test/reject/struct_aset_reader_builtin_name.rb [default] rc=1
+spinel: test/reject/struct_aset_reader_builtin_name.rb:14: a String stored into a Struct member by `[]=` through a boxed receiver, or by a key that is no literal, is mutated in place, and the member holds a copy (a String is not yet shared by reference through a Struct's `[]=` into a member of another fixed type, or a String member nothing shares). Store it with the member's writer on a receiver typed as the Struct.
+== test/reject/struct_aset_reader_builtin_name.rb [promote] rc=1
+spinel: test/reject/struct_aset_reader_builtin_name.rb:14: a String stored into a Struct member by `[]=` through a boxed receiver, or by a key that is no literal, is mutated in place, and the member holds a copy (a String is not yet shared by reference through a Struct's `[]=` into a member of another fixed type, or a String member nothing shares). Store it with the member's writer on a receiver typed as the Struct.
+== test/reject/struct_aset_reader_init_arg.rb [default] rc=1
+spinel: test/reject/struct_aset_reader_init_arg.rb:16: a String stored into a Struct member by `[]=` through a boxed receiver, or by a key that is no literal, is mutated in place, and the member holds a copy (a String is not yet shared by reference through a Struct's `[]=` into a member of another fixed type, or a String member nothing shares). Store it with the member's writer on a receiver typed as the Struct.
+== test/reject/struct_aset_reader_init_arg.rb [promote] rc=1
+spinel: test/reject/struct_aset_reader_init_arg.rb:16: a String stored into a Struct member by `[]=` through a boxed receiver, or by a key that is no literal, is mutated in place, and the member holds a copy (a String is not yet shared by reference through a Struct's `[]=` into a member of another fixed type, or a String member nothing shares). Store it with the member's writer on a receiver typed as the Struct.
+== test/reject/struct_aset_reader_method_and_attr.rb [default] rc=1
+spinel: test/reject/struct_aset_reader_method_and_attr.rb:18: a String stored into a Struct member by `[]=` through a boxed receiver, or by a key that is no literal, is mutated in place, and the member holds a copy (a String is not yet shared by reference through a Struct's `[]=` into a member of another fixed type, or a String member nothing shares). Store it with the member's writer on a receiver typed as the Struct.
+== test/reject/struct_aset_reader_method_and_attr.rb [promote] rc=1
+spinel: test/reject/struct_aset_reader_method_and_attr.rb:18: a String stored into a Struct member by `[]=` through a boxed receiver, or by a key that is no literal, is mutated in place, and the member holds a copy (a String is not yet shared by reference through a Struct's `[]=` into a member of another fixed type, or a String member nothing shares). Store it with the member's writer on a receiver typed as the Struct.
+== test/reject/struct_aset_sg_reader_unbounded.rb [default] rc=1
+spinel: test/reject/struct_aset_sg_reader_unbounded.rb:17: a String stored into a Struct member by `[]=` through a boxed receiver, or by a key that is no literal, is mutated in place, and the member holds a copy (a String is not yet shared by reference through a Struct's `[]=` into a member of another fixed type, or a String member nothing shares). Store it with the member's writer on a receiver typed as the Struct.
+== test/reject/struct_aset_sg_reader_unbounded.rb [promote] rc=1
+spinel: test/reject/struct_aset_sg_reader_unbounded.rb:17: a String stored into a Struct member by `[]=` through a boxed receiver, or by a key that is no literal, is mutated in place, and the member holds a copy (a String is not yet shared by reference through a Struct's `[]=` into a member of another fixed type, or a String member nothing shares). Store it with the member's writer on a receiver typed as the Struct.
 == test/reject/struct_new_hash_const_alias_after_read.rb [default] rc=1
 spinel: test/reject/struct_new_hash_const_alias_after_read.rb:5: Data.define with member names known only at run time (a splat of a list the compiler cannot read): write the names, or a constant of literal symbols
 == test/reject/struct_new_hash_const_alias_after_read.rb [promote] rc=1
@@ -2222,6 +2312,48 @@ spinel: test/reject/systemcallerror_subclass_errno_const.rb:5: an Errno constant
 spinel: test/reject/systemcallerror_subclass_errno_const_nested.rb:5: an Errno constant defined in a subclass of SystemCallError (its errno is read from the Errno class above it)
 == test/reject/systemcallerror_subclass_errno_const_nested.rb [promote] rc=1
 spinel: test/reject/systemcallerror_subclass_errno_const_nested.rb:5: an Errno constant defined in a subclass of SystemCallError (its errno is read from the Errno class above it)
+== test/reject/table_loop_array_class_path_defined.rb [default] rc=1
+spinel: test/reject/table_loop_array_class_path_defined.rb:9: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/table_loop_array_class_path_defined.rb [promote] rc=1
+spinel: test/reject/table_loop_array_class_path_defined.rb:9: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/table_loop_array_computed_name.rb [default] rc=1
+spinel: test/reject/table_loop_array_computed_name.rb:8: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/table_loop_array_computed_name.rb [promote] rc=1
+spinel: test/reject/table_loop_array_computed_name.rb:8: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/table_loop_array_each_class_eval.rb [default] rc=1
+spinel: test/reject/table_loop_array_each_class_eval.rb:10: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/table_loop_array_each_class_eval.rb [promote] rc=1
+spinel: test/reject/table_loop_array_each_class_eval.rb:10: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/table_loop_array_each_prepended.rb [default] rc=1
+spinel: test/reject/table_loop_array_each_prepended.rb:14: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/table_loop_array_each_prepended.rb [promote] rc=1
+spinel: test/reject/table_loop_array_each_prepended.rb:14: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/table_loop_array_each_redefined.rb [default] rc=1
+spinel: test/reject/table_loop_array_each_redefined.rb:10: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/table_loop_array_each_redefined.rb [promote] rc=1
+spinel: test/reject/table_loop_array_each_redefined.rb:10: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/table_loop_array_entry_changed.rb [default] rc=1
+spinel: test/reject/table_loop_array_entry_changed.rb:7: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/table_loop_array_entry_changed.rb [promote] rc=1
+spinel: test/reject/table_loop_array_entry_changed.rb:7: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/table_loop_array_other_receiver.rb [default] rc=1
+spinel: test/reject/table_loop_array_other_receiver.rb:8: unsupported call: node N (CallNode `const_set`) recv=ConstantReadNode/ty49 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/table_loop_array_other_receiver.rb [promote] rc=1
+spinel: test/reject/table_loop_array_other_receiver.rb:8: unsupported call: node N (CallNode `const_set`) recv=ConstantReadNode/ty49 argc=2 arg0ty6
+spinel: 1 refusal, nothing written
 == test/reject/table_loop_class_intersection.rb [default] rc=1
 spinel: test/reject/table_loop_class_intersection.rb:7: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty6
 spinel: 1 refusal, nothing written
