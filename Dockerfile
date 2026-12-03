@@ -38,9 +38,10 @@ RUN apt-get update \
 WORKDIR /src
 
 # The vendored parsers (prism, rbs) on a layer of their own: `make deps` reads
-# nothing but the Makefile, so the download is redone only when it changes.
-# The prism gem is the Makefile's PRISM_VERSION too.
+# nothing but the Makefile and the fragments it includes, so the download is
+# redone only when they change. The prism gem is the Makefile's PRISM_VERSION too.
 COPY Makefile common.mk ./
+COPY mk/ mk/
 RUN make deps \
  && gem install --no-document prism \
       -v "$(sed -n 's/^PRISM_VERSION ?= *//p' Makefile)"
