@@ -77,7 +77,7 @@ const char *(*sp_poly_to_s_fn)(sp_RbVal) = NULL;
 sp_RbVal (*sp_obj_to_hash_fn)(sp_RbVal) = NULL;
 /* A user class's own #to_json, keyed by cls_id: the json package asks for it
    before falling back to the generic field reflection. */
-const char *(*sp_obj_to_json_fn)(sp_RbVal) = NULL;
+const char *(*sp_obj_to_json_fn)(sp_RbVal, void *) = NULL;
 sp_RbVal (*sp_obj_to_h_fn)(sp_RbVal) = NULL;
 sp_RbVal (*sp_obj_struct_values_fn)(sp_RbVal) = NULL;
 const char *const *sp_poly_root_lacks_names = NULL;
@@ -107,7 +107,7 @@ sp_RbVal (*sp_class_cmp_fn)(sp_RbVal a, sp_RbVal b) = NULL;
 int (*sp_class_kind_of_name_fn)(int cls, const char *name) = NULL;
 int (*sp_class_is_module_fn)(sp_Class c) = NULL;
 SP_TLS int sp_poly_bsub_ran = 0;
-SP_THREAD_LOCAL int sp_builtin_hook_depth = 0;
+SP_TLS int sp_builtin_hook_depth = 0;
 sp_marshal_vt sp_marshal_v = {0};   /* filled by the generated TU (sp_tu_init) */
 
 /* The concurrent sweep (sp_sched.c): start takes the lists the barrier

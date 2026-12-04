@@ -362,42 +362,36 @@ int elab_autoload_shadow(Compiler *c, int id);
 /* Whether a literal lambda block's constructor reaches builtin Kernel#lambda. */
 int elab_builtin_lambda(Compiler *c, int call, const int *parent);
 void elab_program(Compiler *c, struct HostStep *h);
-void elab_const_keys(Compiler *c);   /* each constant write and resolved read takes its entity's key (#10787)s */
-/* (the same from the node table alone: a key whose node a later pass
-   renamed is stale) */
-static inline const char *nt_const_key(const NodeTable *nt, int node) {
-  const char *k = node >= 0 ? nt_str(nt, node, "ckey") : NULL;
-  if (!k) return NULL;
-  const char *at = nt_str(nt, node, "ckey_at"), *n = nt_str(nt, node, "name");
-  return at && n && sp_streq(at, n) ? k : NULL;
-}
-static inline const char *nt_const_key_or_name(const NodeTable *nt, int node) {
-  const char *k = nt_const_key(nt, node);
-  return k ? k : nt_key_name(nt, node);
-}
+void elab_const_keys(Compiler *c);   /* assign opaque ConstIds to value-constant writes and resolved reads */
+int elab_const_node_id(Compiler *c, int node);   /* ConstId (0..nckey-1) of a value constant write/read, or -1 */
+int elab_const_id_differs(Compiler *c, int cid); /* 1 if ConstId's canonical key differs from its written leaf */
+int elab_const_leaf_collides(Compiler *c, const char *leaf); /* 1 if some value constant of this leaf collided */
 const char *elab_const_node_key(Compiler *c, int node);   /* the key of the value constant entity a write is of or a read names; NULL for none */
 const char *elab_const_owned_key(Compiler *c, int cls, const char *name);   /* the key of the value constant class cls (LR_MAIN: Object's own) holds under leaf name; NULL for none */
 int elab_const_descendant_writes(Compiler *c, int cls, const char *name);   /* does a descendant of cls write leaf name as its own */
 int elab_const_write_owner(Compiler *c, int node);   /* the class a constant write puts its constant on; -2 for none */
 int elab_const_write_on_singleton(Compiler *c, int node);   /* does a constant write put its constant on a singleton's table */
 int elab_const_keys_gen(Compiler *c);   /* bumped each time elab_const_keys keys the entities: a cache by key is of one */
-/* Did the keys give the node a slot other than the name it carries (what a
-   rename to the key did, which qc_orig_name then recorded)? */
+/* Did elab_const_keys bind the node to a value constant whose canonical key
+   differs from the leaf name it carries? */
 static inline int const_key_differs(Compiler *c, int node) {
-  const char *k = elab_const_node_key(c, node), *n = nt_str(c->nt, node, "name");
-  return k && n && !sp_streq(k, n);
+  int cid = elab_const_node_id(c, node);
+  return cid >= 0 && elab_const_id_differs(c, cid);
 }
 /* Was the leaf of a constant path bound to one member's slot (the record
    keyed it, const_key_differs, or the qualifying pass renamed it,
    qc_orig_name)? Such a read is that member's: no run-time question of
    which class the path's receiver holds (analyze_infer.c, codegen_expr.c). */
 static inline int const_leaf_bound(Compiler *c, int node) {
-  return nt_str(c->nt, node, "qc_orig_name") != 0 || const_key_differs(c, node);
+  return nt_str(c->nt, node, "qc_orig_name") != 0 || comp_node_explicit_class(c, node) >= 0 || const_key_differs(c, node);
 }
 /* the name a constant node's slot goes by: its entity's key, else the name it carries */
 static inline const char *const_key_at(Compiler *c, int node) {
   const char *k = elab_const_node_key(c, node);
-  return k ? k : nt_key_name(c->nt, node);
+  if (k) return k;
+  int ec = comp_node_explicit_class(c, node);
+  if (ec >= 0 && c->classes[ec].name) return c->classes[ec].name;
+  return nt_key_name(c->nt, node);
 }
 /* The value constant slot the node names (its entity's key, const_key_at),
    or NULL for none registered: the analysis readers ask by node (#10787
@@ -437,6 +431,7 @@ int elab_main_chain_at(Compiler *c, const char *name, LoadPoint p, int from_obje
    hook (`inherited`, `included`, `method_added`, ...) is asked as the
    singleton method it is: sg = 1. */
 int elab_method_at(Compiler *c, int cls, const char *name, int sg, LoadPoint p, const LrDef **out);
+int elab_stmt_may_redefine(Compiler *c, const char *name, int stmt);   /* may stmt, run, make a def of name (a statement a macro's run leaves as written) */
 /* ...and whether the program gives cls's instance side a method `name` of its own at p, or through a prepend: what shadows the class's own core method (an ancestor's, a Numeric's or Object's, does not, nor an include's); ELAB_YES also for one removed, ELAB_UNKNOWN for one that may not have run (under a condition) */
 int elab_own_method_at(Compiler *c, int cls, const char *name, LoadPoint p);
 /* ...and whether cls's instance side reaches a method `name` at p from its own part of the lookup: its prepends, its own entries (a visibility change of the name too) and its includes, not its superclass; ELAB_YES also for one removed */
@@ -791,6 +786,18 @@ unsigned long elab_mixin_gen(Compiler *c);
 int elab_plan_enter(Compiler *c, int id);
 int elab_accessor_first(Compiler *c, int node, const char *name, int cls);
 unsigned long elab_hgen(Compiler *c);   /* bumped by every change to the histories and the mixins */
+/* The state of the record an answer read through it is of, for a memo kept
+   before the node-class map is ready (const_node_class_ref): the histories'
+   generation, the map's builds, the hold, the provisional classes, the
+   map's size; under the registration's walk also the walk's statements
+   and the nodes placed. 1 once the record is made, outside the call
+   plan's frame; 2 inside it (whose map is the copy it made once,
+   elab_plan_enter); 3 under the walk, inside one lookup of a constant
+   reference it asks (lr_class_ref_at), and only there; 0 where no answer
+   may be kept: otherwise before the record is made, or under
+   SPINEL_ELAB_CHECK */
+#define ELAB_REF_MEMO_N 9
+int elab_ref_memo_state(Compiler *c, unsigned long out[ELAB_REF_MEMO_N]);
 void elab_plan_leave(Compiler *c);
 void elab_check_version(Compiler *c, int id, int vi, int dc, int now, int ndc);   /* SPINEL_ELAB_CHECK */
 void elab_check_surface(Compiler *c);   /* SPINEL_ELAB_CHECK: the record's surface against the class tables */
@@ -1015,6 +1022,12 @@ int elab_stamp_same(ElabStamp a, ElabStamp b);
 /* can the program run code the record has not seen: a load whose target
    it could not resolve (a computed path, a load the parse left)? */
 int elab_runs_unseen(Compiler *c);
+/* does the program define a method by a name the record cannot read (a
+   define_method, alias_method or attr_* of a computed name, an eval of a
+   String, a send of one of those)? *sends (when given) is set where a send
+   of a computed name with arguments or a block may also be one of them, as
+   its name may be a definer's; LoadRecord.names_any is the two together */
+int elab_defines_unreadable(Compiler *c, int *sends);
 int elab_autoload_read(Compiler *c, int id);
 int elab_autoload_scope_open(Compiler *c, int id);
 int elab_autoload_file_defines(Compiler *c, int slot, int file);
@@ -1383,6 +1396,9 @@ int an_unit_int_literal(const NodeTable *nt, int id);
 /* the timeout: value of a call in Queue's timed pop / push form, -1 otherwise
    (analyze_infer.c) */
 int an_queue_timeout_arg(const NodeTable *nt, int id);
+/* the keyword Hash of a call in one of Queue's keyword forms (any keywords),
+   -1 otherwise (analyze_infer.c) */
+int an_queue_kw_hash(const NodeTable *nt, int id);
 /* a push onto a typed Array a builtin call just built, given an element of
    another kind: it answers the general Array (analyze_infer.c) */
 int an_push_widens_fresh(Compiler *c, int id);
@@ -1685,6 +1701,7 @@ int an_program_makes_dir(Compiler *c);   /* the program names Dir anywhere */
 int an_program_makes_bsearch_enum(Compiler *c);   /* Array#bsearch without a block, anywhere */
 int an_program_makes_collector_enum(Compiler *c);   /* a blockless, argless map, select, index, ... anywhere */
 int an_each_collector_arm(Compiler *c, int id);   /* an `each { }` a collector's Enumerator takes as a proc */
+int an_block_in_collector_arm(Compiler *c, int id); /* its block also runs as a proc beside the inline walk */
 int an_blockless_chunk_raises(Compiler *c, int id);   /* a blockless chunk_while / slice_when: ArgumentError */
 int an_blockless_bang_enum_name(const char *nm);   /* map!, select!, ... whose blockless Enumerator holds its receiver */
 int an_program_makes_io(Compiler *c);   /* a boxed value may be an IO (a syntactic test) */

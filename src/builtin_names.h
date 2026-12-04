@@ -160,7 +160,7 @@ int is_block_value_dropped_iter(const char *n); /* the above, each_entry reverse
 int is_each_window(const char *n); /* each_cons each_slice: consecutive or disjoint element windows */
 int is_sum_name(const char *n);
 int is_reduce_alias(const char *n); /* inject reduce: Enumerable reduction aliases */
-/* priority stop? wakeup run (no argument), name= report_on_exception= priority= (one):
+/* priority stop? wakeup run (no argument), name= report_on_exception= abort_on_exception= priority= (one):
    the Thread methods a boxed receiver calls through sp_poly_thread_*, the helper's name or NULL */
 const char *boxed_thread_method_fn(const char *n, int argc);
 int is_minmax_query(const char *n); /* min max: extrema queries */
@@ -654,6 +654,7 @@ int is_singleton_method_list(const char *n); /* singleton_methods */
 int builtin_every_object_answers(const char *m, int cmeth); /* Object's own, Kernel's, Object's; with cmeth Module's too */
 int builtin_class_id_answers(int id, const char *m, int cmeth); /* the builtin class of cls_id id, or one above it, has m (cmeth: a class method) */
 int core_class_value_answers(const char *cls, const char *m); /* CRuby's core class or module cls (or "Class#"/"Module#": every one) answers m as a value */
+int core_class_value_name_any(const char *m); /* some core class or module answers m as a value */
 /* One builtin class or module's row of CRuby's own method tables
    (builtin_method_tables.inc, generated): its own instance method names
    (public, private, protected), its own singleton method names and its
@@ -934,4 +935,7 @@ int is_method_list_call(const char *n);    /* attr attr_reader attr_writer attr_
    caller that emits one compare each. */
 int is_allocator_undefined_class(const char *n);
 const char *allocator_undefined_class_at(int i);
+const char *builtin_enumerator_flag_field(const char *cls);
+int is_forwardable_mod_name(const char *n);
+int is_forwardable_reserved_name(const char *n);
 #endif

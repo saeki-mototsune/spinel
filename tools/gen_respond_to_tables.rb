@@ -118,7 +118,8 @@ module GenRespondToTables
   # rt_header_text: lib/sp_poly_cold.c's current text, read once by the
   # caller. uni[]/numm[]/rngm[]/excm[] are read from it; CORE_FAMILIES are
   # generated from src/core_class_methods.inc (respecting CCU undefs).
-  def generate(rt_header_text, ccm_text = File.read(File.join(ROOT, "src/core_class_methods.inc")))
+  def generate(rt_header_text, ccm_text = File.read(File.join(ROOT, "src/core_class_methods.inc")),
+               csm_text = File.read(File.join(ROOT, "src/core_singleton_methods.inc")))
     uni = array_literal_names(rt_header_text, "uni")
     numm = array_literal_names(rt_header_text, "numm")
     rngm = array_literal_names(rt_header_text, "rngm")
@@ -150,7 +151,42 @@ module GenRespondToTables
       names_by_family[family] << name
     end
     names_by_family.each_value { |names| names.sort!.uniq! }
-    render(names_by_family.merge(core_by_family))
+    render(names_by_family.merge(core_by_family)) + render_class_side(csm_text)
+  end
+
+  # Each core class's or module's public methods as a value, beyond Class's
+  # or Module's (src/core_singleton_methods.inc, the "Class#" and "Module#"
+  # rows left out): pairs of the class's name and the method's
+  def render_class_side(csm_text)
+    all = csm_text.scan(/CSM\("([^"]+)",\s*"((?:[^"\\]|\\.)*)"\)/)
+    rows = all.reject { |cls, _| cls.end_with?("#") }
+    out = +"/* the core classes' and modules' own methods as values: name, method pairs */\n"
+    out << "static const char *const sp_gen_responds_class_side[] = {\n"
+    rows.sort.uniq.each { |cls, m| out << "  #{cls.inspect}, \"#{m}\",\n" }
+    out << "  NULL\n};\n"
+    # every class's and every module's public methods as a value
+    { "Class#" => "class_univ", "Module#" => "module_univ" }.each do |key, const|
+      out << "static const char *const sp_gen_responds_#{const}[] = {\n"
+      all.select { |cls, _| cls == key }.map(&:last).sort.uniq.each { |m| out << "  \"#{m}\",\n" }
+      out << "  NULL\n};\n"
+    end
+    out << render_class_undef(File.read(File.join(ROOT, "src/builtin_method_tables.inc")))
+  end
+
+  # The methods a core class's singleton undefines (Integer.new, Rational.allocate),
+  # from src/builtin_method_tables.inc's _su arrays: name, method pairs
+  def render_class_undef(bmt_text)
+    names = {}
+    bmt_text.scan(/^  \{ "([^"]+)", .*?\b(bmt_\w+_su)\b/) { |cls, arr| names[arr] = cls }
+    pairs = []
+    bmt_text.scan(/static const char \*const (bmt_\w+_su)\[\] = \{([^}]*)\}/) do |arr, body|
+      cls = names[arr] or raise GenError, "#{arr} has no row in src/builtin_method_tables.inc"
+      body.scan(/"([^"]*)"/).flatten.each { |m| pairs << [cls, m] }
+    end
+    out = +"/* the methods a core class's singleton undefines: name, method pairs */\n"
+    out << "static const char *const sp_gen_responds_class_undef[] = {\n"
+    pairs.sort.uniq.each { |cls, m| out << "  #{cls.inspect}, #{m.inspect},\n" }
+    out << "  NULL\n};\n"
   end
 
   # Every TY_PROC row bop_rows registers, minus the ones the universal

@@ -70,6 +70,17 @@ static void emit_re_subject_at(Compiler *c, const char *fn, const char *pat, int
   buf_printf(b, "; SP_GC_ROOT(_t%d); %s(%s, _t%d, ", t, fn, pat, t);
   emit_int_expr(c, pos, b); buf_puts(b, "); })");
 }
+/* The receiver of match(re) as the subject: a boxed one may be a Symbol,
+   whose match reads its name (sp_poly_match_subject); a typed one goes
+   into the String slot as it is */
+static void emit_match_recv_subject(Compiler *c, int recv, Buf *b) {
+  if (yield_site_type(c, recv) != TY_POLY) { emit_str_expr(c, recv, b); return; }
+  int tmp; Buf *hb = conv_hold_begin(b, &tmp);
+  Buf *ob = hb ? hb : b;
+  buf_puts(ob, "sp_poly_match_subject(");
+  emit_expr(c, recv, ob); buf_puts(ob, ")");
+  if (hb) conv_hold_end(tmp);
+}
 
 /* Hold the subject through evaluation and integer coercion of the position.
    Read its bytes only when the matcher is ready to consume them. */
@@ -464,7 +475,7 @@ no_gsub_enum:
       int mbn = 0; const int *mbb = mbody >= 0 ? nt_arr(nt, mbody, "body", &mbn) : NULL;
       int tm = ++g_tmp, tr2 = ++g_tmp;
       buf_printf(b, "({ sp_MatchData *_t%d = sp_re_matchdata(sp_re_pat_%d, ", tm, are);
-      emit_str_expr(c, recv, b);
+      emit_match_recv_subject(c, recv, b);
       buf_printf(b, "); sp_RbVal _t%d = sp_box_nil(); SP_GC_ROOT_RBVAL(_t%d); if (_t%d) { ",
                  tr2, tr2, tm);
       emit_match_param_bind(c, mblk, tm, b);
@@ -477,10 +488,10 @@ no_gsub_enum:
       if (argc == 1) {
         /* recv is the subject string; emit_str_expr coerces a poly/nilable
            receiver (`@message.subject.match(/re/)`) to the const char* slot */
-        buf_printf(&mb, "sp_re_matchdata(sp_re_pat_%d, ", are); emit_str_expr(c, recv, &mb); buf_puts(&mb, ")");
+        buf_printf(&mb, "sp_re_matchdata(sp_re_pat_%d, ", are); emit_match_recv_subject(c, recv, &mb); buf_puts(&mb, ")");
       }
       else {
-        buf_printf(&mb, "sp_re_matchdata_at(sp_re_pat_%d, ", are); emit_str_expr(c, recv, &mb);
+        buf_printf(&mb, "sp_re_matchdata_at(sp_re_pat_%d, ", are); emit_match_recv_subject(c, recv, &mb);
         buf_puts(&mb, ", "); emit_int_expr(c, argv[1], &mb); buf_puts(&mb, ")");
       }
       emit_matchdata_as_call(c, id, mb.p, b);
@@ -708,9 +719,9 @@ no_gsub_enum:
             /* emit_str_expr, not emit_expr: a poly receiver needs coercing into
                the const char* slot, as the precompiled-literal arms do (#3389) */
             Buf mb; memset(&mb, 0, sizeof mb);
-            if (argc == 1) { buf_printf(&mb, "sp_re_matchdata(%s, ", rp.p); emit_str_expr(c, recv, &mb); buf_puts(&mb, ")"); }
+            if (argc == 1) { buf_printf(&mb, "sp_re_matchdata(%s, ", rp.p); emit_match_recv_subject(c, recv, &mb); buf_puts(&mb, ")"); }
             else {
-              buf_printf(&mb, "sp_re_matchdata_at(%s, ", rp.p); emit_str_expr(c, recv, &mb);
+              buf_printf(&mb, "sp_re_matchdata_at(%s, ", rp.p); emit_match_recv_subject(c, recv, &mb);
               buf_puts(&mb, ", "); emit_int_expr(c, argv[1], &mb); buf_puts(&mb, ")");
             }
             emit_matchdata_as_call(c, id, mb.p, b);
@@ -962,17 +973,14 @@ no_gsub_enum:
 
 /* Regexp's class methods: last_match, try_convert, timeout, escape / quote, union, linear_time? and compile */
 int emit_call_regexp_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv) {
+  if (const_recv_core_class(c, recv) != CORE_REGEXP) return 0;
   /* Regexp.last_match -> the last MatchData ($~), or nil */
-  if (recv >= 0 && argc == 0 && sp_streq(name, "last_match") &&
-      nt_kind(nt, recv) == NK_ConstantReadNode &&
-      nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Regexp")) {
+  if (argc == 0 && sp_streq(name, "last_match")) {
     buf_puts(b, "sp_re_last_matchdata()");
     return 1;
   }
   /* Regexp.try_convert(x) -> x if it is a Regexp, else nil */
-  if (recv >= 0 && argc == 1 && sp_streq(name, "try_convert") &&
-      nt_kind(nt, recv) == NK_ConstantReadNode &&
-      nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Regexp")) {
+  if (argc == 1 && sp_streq(name, "try_convert")) {
     if (comp_ntype(c, argv[0]) == TY_REGEX) {
       buf_puts(b, "sp_box_regexp((void *)("); emit_expr(c, argv[0], b); buf_puts(b, "))");
     }
@@ -984,16 +992,12 @@ int emit_call_regexp_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
   }
   /* Regexp.timeout / Regexp.timeout= -> spinel enforces no global match timeout;
      the getter is nil and the setter is a no-op returning its argument. */
-  if (recv >= 0 && (sp_streq(name, "timeout") || sp_streq(name, "timeout=")) &&
-      nt_kind(nt, recv) == NK_ConstantReadNode &&
-      nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Regexp")) {
+  if (sp_streq(name, "timeout") || sp_streq(name, "timeout=")) {
     if (argc == 0) { buf_puts(b, "sp_box_nil()"); return 1; }
     if (argc == 1) { buf_puts(b, "("); emit_boxed(c, argv[0], b); buf_puts(b, ")"); return 1; }
   }
   /* Regexp.last_match(n) -> nth capture group string, or whole match for n=0 */
-  if (recv >= 0 && argc == 1 && sp_streq(name, "last_match") &&
-      nt_kind(nt, recv) == NK_ConstantReadNode &&
-      nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Regexp")) {
+  if (argc == 1 && sp_streq(name, "last_match")) {
     NodeKind ak = nt_kind(nt, argv[0]);
     if (ak == NK_IntegerNode) {
       long long idx = nt_int(nt, argv[0], "value", 0);
@@ -1035,10 +1039,7 @@ int emit_call_regexp_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
     return 1;
   }
   /* Regexp.escape / Regexp.quote -> escape special regex characters */
-  if (recv >= 0 && argc == 1 &&
-      (sp_streq(name, "escape") || sp_streq(name, "quote")) &&
-      nt_kind(nt, recv) == NK_ConstantReadNode &&
-      nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Regexp")) {
+  if (argc == 1 && (sp_streq(name, "escape") || sp_streq(name, "quote"))) {
     Repr rar = repr_of(c, argv[0]);
     TyKind _re_at = rar.as_ty;
     if (rar.kind == RK_BOXED) { buf_puts(b, "sp_re_escape_operand("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
@@ -1057,9 +1058,7 @@ int emit_call_regexp_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
      group so its flags survive; a single Array argument is expanded into its
      elements. A Regexp built at run time (`Regexp.compile(s)`, a value held
      in a variable) keeps its source too, and joins by the same #to_s form. */
-  if (recv >= 0 && argc >= 0 && sp_streq(name, "union") &&
-      nt_kind(nt, recv) == NK_ConstantReadNode &&
-      nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Regexp")) {
+  if (argc >= 0 && sp_streq(name, "union")) {
     /* `Regexp.union([a, b])`: a lone Array argument supplies the operands. */
     const int *ops = argv; int nops = argc;
     if (argc == 1 && nt_kind(nt, argv[0]) == NK_ArrayNode)
@@ -1167,9 +1166,7 @@ int emit_call_regexp_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
      is inspected for a backreference (the construct that defeats it); a
      non-literal regexp value defaults to true (the answer for backref-free
      patterns, which is the supported domain). */
-  if (recv >= 0 && argc == 1 && sp_streq(name, "linear_time?") &&
-      nt_kind(nt, recv) == NK_ConstantReadNode &&
-      nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Regexp")) {
+  if (argc == 1 && sp_streq(name, "linear_time?")) {
     if (nt_kind(nt, argv[0]) == NK_RegularExpressionNode)
       buf_puts(b, re_src_has_backref(nt_str(nt, argv[0], "unescaped")) ? "FALSE" : "TRUE");
     /* a pattern reached through a variable, or given as a String source, is
@@ -1186,9 +1183,7 @@ int emit_call_regexp_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
   }
   /* Regexp.compile is an alias for Regexp.new, and compiles as it does: a
      String source held boxed is read as a String, a Regexp is copied */
-  if (recv >= 0 && argc >= 1 && sp_streq(name, "compile") &&
-      nt_kind(nt, recv) == NK_ConstantReadNode &&
-      nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Regexp")) {
+  if (argc >= 1 && sp_streq(name, "compile")) {
     emit_regexp_new(c, argc, argv, b);
     return 1;
   }
@@ -2052,8 +2047,9 @@ static void str_mut_set(Buf *b, const char *splice) {
 /* The forms of `[]=`, which CRuby picks by the key's class: an Integer
    index, a Range, a Regexp, a String, and with three operands a Regexp's
    group or a start and a length. Any other key (a Float, nil, a boxed one)
-   picks its form at run time, by its class (sp_str_aset_box_key). */
-enum { SA_INDEX, SA_RANGE, SA_RE, SA_STR, SA_BOX, SA_RE_N, SA_SPAN };
+   picks its form at run time, by its class (sp_str_aset_box_key), and so
+   does a boxed first of three (sp_str_aset_box_key3). */
+enum { SA_INDEX, SA_RANGE, SA_RE, SA_STR, SA_BOX, SA_RE_N, SA_SPAN, SA_BOX_N };
 
 /* The pattern text of a Regexp key: a literal's compiled pattern, or the
    held value's */
@@ -2069,13 +2065,14 @@ int emit_op_string_aset(Compiler *c, const BopCtx *x, Buf *b) {
   Repr r0 = repr_of(c, argv[0]);
   TyKind k0 = r0.kind == RK_BOXED ? TY_POLY : comp_ntype(c, argv[0]);
   int rx = re >= 0 || k0 == TY_REGEX;
-  int form = argc == 3 ? (rx ? SA_RE_N : SA_SPAN)
+  int form = argc == 3 ? (rx ? SA_RE_N : k0 == TY_POLY ? SA_BOX_N : SA_SPAN)
            : rx ? SA_RE : k0 == TY_RANGE ? SA_RANGE : k0 == TY_STRING ? SA_STR
            : k0 == TY_INT && !r0.nil_scalar && !r0.may_nil ? SA_INDEX : SA_BOX;
   int chk, t = str_mut_open(c, x, &chk, b), mark = g_n_argov;
   StrMutOp k[2], v;
   for (int i = 0; i < argc - 1; i++)
-    str_mut_hold(c, argv, argc, i, i == 1 || form == SA_INDEX || form == SA_SPAN || form == SA_BOX, &k[i], b);
+    str_mut_hold(c, argv, argc, i, i == 1 || form == SA_INDEX || form == SA_SPAN || form == SA_BOX || form == SA_BOX_N,
+                 &k[i], b);
   str_mut_hold(c, argv, argc, argc - 1, 0, &v, b);
   str_mut_nil_check(x, t, chk, b);
   Buf sp = {0}, cs = {0};
@@ -2086,6 +2083,12 @@ int emit_op_string_aset(Compiler *c, const BopCtx *x, Buf *b) {
     /* the key's class picks the form, each checked in CRuby's order */
     buf_printf(b, " (void)sp_str_aset_box_key(_t%d, ", t);
     str_mut_boxed(c, &k[0], b); buf_puts(b, ", "); str_mut_boxed(c, &v, b);
+    buf_puts(b, ");");
+    break;
+  case SA_BOX_N:
+    buf_printf(b, " (void)sp_str_aset_box_key3(_t%d, ", t);
+    str_mut_boxed(c, &k[0], b); buf_puts(b, ", "); str_mut_boxed(c, &k[1], b);
+    buf_puts(b, ", "); str_mut_boxed(c, &v, b);
     buf_puts(b, ");");
     break;
   case SA_INDEX:

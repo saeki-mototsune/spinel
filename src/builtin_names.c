@@ -585,6 +585,7 @@ const char *boxed_thread_method_fn(const char *n, int argc) {
     { "priority", "sp_poly_thread_priority", "0" }, { "stop?", "sp_poly_thread_stop_p", "0" },
     { "wakeup", "sp_poly_thread_wakeup", "0" }, { "run", "sp_poly_thread_run", "0" },
     { "name=", "sp_poly_thread_set_name", "1" }, { "report_on_exception=", "sp_poly_thread_set_report", "1" },
+    { "abort_on_exception=", "sp_poly_thread_set_abort", "1" },
     { "priority=", "sp_poly_thread_set_priority", "1" } };
   for (size_t k = 0; n && k < sizeof names / sizeof names[0]; k++)
     if (sp_streq(n, names[k][0]) && argc == names[k][2][0] - '0') return names[k][1];
@@ -2401,7 +2402,7 @@ const char *builtin_bool_method_owner(const char *cls, const char *m) {
 /* The module that defines function m, which a receiverless method(:m)
    binds: Kernel, where the arity facts list m under it; NULL otherwise */
 const char *builtin_function_owner(const char *m) {
-  return m && builtin_method_known("Kernel", m) ? "Kernel" : NULL;
+  return m && (builtin_method_known("Kernel", m) || is_kernel_module_function(m)) ? "Kernel" : NULL;
 }
 
 /* respond_to?: whether the receiver itself answers a name, publicly or
@@ -2525,6 +2526,12 @@ int core_class_value_answers(const char *cls, const char *m) {
   }
   CoreSingletonRow key = { cls, m };
   return bsearch(&key, rows, N, sizeof rows[0], csm_cmp) != NULL;
+}
+/* See builtin_names.h. */
+int core_class_value_name_any(const char *m) {
+  for (int i = 0; m && core_singleton_methods[i].cls; i++)
+    if (sp_streq(core_singleton_methods[i].m, m)) return 1;
+  return 0;
 }
 /* Does the builtin class of cls_id id (class_builtin_parent's answer), or
    a builtin class above it, answer m with a method of its own (with
@@ -3067,6 +3074,21 @@ int builtin_core_enclosing(int core) {
   return core_enclosing_cache[core];
 }
 
+const char *builtin_enumerator_flag_field(const char *cls) {
+  if (!cls) return NULL;
+  if (strcmp(cls, "Enumerator::Chain") == 0) return "is_chain";
+  if (strcmp(cls, "Enumerator::Product") == 0) return "is_product";
+  return NULL;
+}
+
+int is_forwardable_mod_name(const char *n) {
+  return n && (strcmp(n, "Forwardable") == 0 || strcmp(n, "SingleForwardable") == 0);
+}
+
+int is_forwardable_reserved_name(const char *n) {
+  return n && (strcmp(n, "__id__") == 0 || strcmp(n, "__send__") == 0);
+}
+
 /* The builtins whose keyword hash is one more positional, from CRuby's own
    facts (builtin_arity.inc): BAK the instance methods, BALK a library's,
    with the library (io/console's IO#winsize), which hold where
@@ -3576,6 +3598,8 @@ static const char *const lr_walk_sources[] = { "each", "cycle", "new", NULL };
 static const LowerRow lower_rows[] = {
   /* system(cmd, ..., out: File::NULL): CRuby's spawn-and-wait, with options */
   { LR_SYSTEM_OPTIONS, "system", LR_RECV_NONE, NULL, NULL, NULL, 2, -1, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
+    "__sp_system_spawn", "builtins/system_spawn" },
+  { LR_SYSTEM_OPTIONS, "system", LR_RECV_CONST, "Kernel", NULL, NULL, 2, -1, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
     "__sp_system_spawn", "builtins/system_spawn" },
   /* IO.popen(cmd) { |io| ... }: read through a pipe, the child reaped */
   { LR_POPEN_BLOCK, "popen", LR_RECV_CONST, "IO", NULL, NULL, 0, -1, LR_BLOCK, 0, 0, 0,

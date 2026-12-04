@@ -1144,7 +1144,11 @@ static int sp_io_pipe_write_nb(sp_File *f, int fd) {
 /* The socket write path: straight to the descriptor, looping over short
    writes. The stdio stream is never written through, so there is nothing to
    flush and no read/write switching hazard on the shared FILE*. */
-static sp_int sp_sock_write(sp_File *f, const char *s, size_t n) {
+/* op: the operation the error names, "write" for IO#write and the puts
+   family, CRuby's "rb_io_syswrite" for IO#syswrite, whose EPIPE on STDOUT is
+   reported, where IO#write's ends the program by SIGPIPE (sp_exc_signal_of
+   reads the "write - <STDOUT>" tail) */
+static sp_int sp_sock_write_op(sp_File *f, const char *s, size_t n, const char *op) {
   double deadline = n ? sp_io_deadline(f) : -1.0;
   /* the descriptor under a use (sp_io_use), let go only across the parks */
   int fd = fileno(sp_io_use(f));
@@ -1228,9 +1232,15 @@ static sp_int sp_sock_write(sp_File *f, const char *s, size_t n) {
         continue;
       }
       int e = errno;
+      /* (a handle with a path is named by it, as the stdio path names its:
+         a STDOUT written raw is "<STDOUT>", the mark sp_exc_signal_of reads;
+         read before the use is let go, after which a reopen on another
+         thread may replace the path) */
+      const char *name = f->path && f->path[0] ? f->path : (sock ? "socket" : "pipe");
+      SP_GC_ROOT_STR(name);
       sp_io_unuse(f);
       errno = e;
-      sp_file_raise_errno("write", sock ? "socket" : "pipe");
+      sp_file_raise_errno(op, name);
     }
     off += (size_t)put;
     if (put > 0 && off < n) deadline = sp_io_deadline(f);
@@ -1238,6 +1248,7 @@ static sp_int sp_sock_write(sp_File *f, const char *s, size_t n) {
   sp_io_unuse(f);
   return (sp_int)n;
 }
+static sp_int sp_sock_write(sp_File *f, const char *s, size_t n) { return sp_sock_write_op(f, s, n, "write"); }
 
 /* Direct write to a regular file's descriptor, bypassing the stdio
    buffer. IO#syswrite is unbuffered: the bytes must reach the file
@@ -1358,11 +1369,25 @@ static int sp_io_write_parks(sp_File *f) {
   if (f->is_sock || f->own_buf == SP_OWN_SOCK) return 1;
   return (f->sync_on || f->fp == stderr || f->wown || f->wnonblock == 1) && sp_io_parkable(f);
 }
+/* A stdio write or flush of handle f that stopped: for a reason other than
+   a full O_NONBLOCK pipe (EPIPE, the reader of the pipe is gone; ENOSPC) it
+   raises that Errno, as CRuby's write does, with the stream's error flag
+   cleared so a later write tries again, as CRuby's does. errno is read
+   first: the formatting of the message can touch it. */
+static void sp_io_write_stopped(sp_File *f) {SP_GC_ROOT(f);
+  int e = errno;
+  clearerr(f->fp);   /* whatever stopped it, the flag goes before any retry */
+  if (!e || e == EAGAIN || e == EWOULDBLOCK || e == EINTR) return;
+  errno = e;
+  sp_file_raise_errno("write", f->path && f->path[0] ? f->path : "pipe");
+}
 static sp_int sp_File_write_len(sp_File *f, const char *s, size_t n) {SP_GC_ROOT(f);SP_GC_ROOT_STR(s);
   /* the raw loop is what fwrite would do on an unbuffered stream, and it can
      park between attempts. Every other handle keeps stdio. */
   if (sp_io_write_parks(f)) return sp_sock_write(f, s, n);
-  return (sp_int)fwrite(s, 1, n, f->fp);
+  size_t put = fwrite(s, 1, n, f->fp);
+  if (SP_UNLIKELY(put < n)) sp_io_write_stopped(f);
+  return (sp_int)put;
 }
 /* Kernel#warn's line on $stderr's handle: the same write as IO#write */
 void sp_File_write_bytes(sp_File *f, const char *s, size_t n) {SP_GC_ROOT(f);SP_GC_ROOT_STR(s);
@@ -1413,7 +1438,9 @@ sp_int sp_File_syswrite(sp_File *f, const char *s, size_t n) {SP_GC_ROOT(f);SP_G
   SP_IO_OPEN(f);
   sp_io_check_writable(f);
   if (!s) return 0;
-  if (sp_io_write_parks(f)) return sp_sock_write(f, s, n);
+  /* (its error is syswrite's, as CRuby names it: an EPIPE of STDOUT here is
+     reported, not the silent SIGPIPE exit of IO#write's) */
+  if (sp_io_write_parks(f)) return sp_sock_write_op(f, s, n, "rb_io_syswrite");
   return sp_io_write_raw(f, s, n);
 }
 
@@ -1687,9 +1714,10 @@ static int sp_io_stdout_drain(sp_File *f) {
    call, and later calls leave stdio out. This one call is inexact: glibc
    has dropped the bytes its buffer had at the failed flush, and BSD stdio
    leaves out of put the bytes it copied before that flush, which are
-   written twice. Another error stays on the stream. */
+   written twice. Another error (EPIPE: the pipe's reader is gone) raises
+   its Errno, as CRuby's does (sp_io_write_stopped). */
 void sp_io_stdout_rest(const char *s, size_t n, int nl, size_t put, int err) {SP_GC_ROOT_STR(s);
-  if (err != EAGAIN && err != EWOULDBLOCK) return;
+  if (err != EAGAIN && err != EWOULDBLOCK) { errno = err; sp_io_write_stopped(sp_io_stdout()); return; }
   sp_File *f = sp_io_stdout();
   size_t off = put < n ? put : n;
   size_t k = n - off + (nl && put <= n ? 1 : 0);
@@ -3662,7 +3690,10 @@ void sp_File_print(sp_File *f, const char *s) {SP_GC_ROOT(f);SP_GC_ROOT_STR(s);
 
 sp_int sp_File_flush(sp_File *f) {
   SP_IO_OPEN(f);
-  fflush(f->fp);
+  /* a flush that fails raises as the write would (EPIPE: the pipe's reader
+     is gone), as CRuby's IO#flush does; a handle open for reading alone
+     has nothing to flush and answers EBADF on some libcs */
+  if (fflush(f->fp) != 0 && errno != EBADF) sp_io_write_stopped(f);
   return 0;
 }
 

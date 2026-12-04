@@ -2,7 +2,6 @@
 #include <assert.h>
 #include "compiler.h"
 #include "sp_strtab.h"
-#include "share.h"
 #include "repr.h"
 #include "order_plan.h"
 #include "analyze.h"
@@ -139,7 +138,6 @@ AutoloadRegistration *comp_autoloads(const Compiler *c, int node, int *count) {
   X(strbuf_box,           unsigned char) \
   X(strbuf_handle_demand, unsigned char) \
   X(strbuf_read_raw,      unsigned char) \
-  X(poly_strbuf_lift,     unsigned char) \
   X(nil_tested,           unsigned char) \
   X(head_held,            unsigned char) \
   X(value_discarded,      unsigned char) \
@@ -191,6 +189,7 @@ static void comp_free_node_arrays(Compiler *c) {
   free(c->node_cbody);
   free(c->node_class);
   free(c->node_class_epoch);
+  for (int i = 0; i < 3; i++) { free(c->node_class_rec[i].v); free(c->node_class_rec[i].ep); }
 }
 
 Compiler *comp_new(const NodeTable *nt) {
@@ -607,7 +606,6 @@ static void free_lv_vec(LocalVar *v, int n) {
 #define CLASS_IVAR_ARRAYS(X) \
   X(ivar_types,               TyKind) \
   X(ivar_str_shared,          unsigned char) \
-  X(ivar_elems_shared,        unsigned char) \
   X(ivar_int_table,           unsigned char) \
   X(ivar_oa_type,             TyKind) \
   X(ivar_oa_seed,             int) \
@@ -636,6 +634,7 @@ static void comp_class_free(ClassInfo *ci) {
   free_str_vec(ci->rbs_pin_ivars, ci->n_rbs_pin_ivars);
   free_str_vec(ci->rbs_orig_ivars, ci->n_rbs_orig_ivars);
   free(ci->rbs_orig_ivar_types);
+  free(ci->rbs_orig_ivar_cls);
   free_str_vec(ci->cvars, ci->ncvars);
   free((TyKind *)ci->cvar_types);
   free(ci->cvar_nullable_int);
@@ -687,7 +686,7 @@ void comp_free(Compiler *c) {
   dsn_free(c);
   order_facts_free(c);
   free(c->ie_map.cls); free(c->ie_map.nonobj); free(c->ie_map.own); free(c->ie_map.pending);
-  free(c->ie_map.rb); free(c->ie_map.prm);
+  free(c->ie_map.rb); free(c->ie_map.prm); free(c->ie_map.ccls);
   builtin_given_free(c);
   ic_free(c);
   cplan_to_ary_entries_free(c);
@@ -1014,9 +1013,10 @@ static int class_path_key(Compiler *c, int k, char *out, size_t cap) {
    enclosing class is set after it is added (header_parent_encloses)
    moves it: comp_class_path_moved marks the table old. */
 static struct { const ClassInfo *base; int n, cap; unsigned epoch; int *slot; } cpk_tab = { NULL, -1, 0, 0, NULL };
-static unsigned cpk_epoch;
-void comp_class_path_moved(void) { cpk_epoch++; }
-void comp_class_path_moved_at(int ci) { if (ci < cpk_tab.n) cpk_epoch++; }
+static unsigned cpk_epoch, cpk_moves;
+void comp_class_path_moved(void) { cpk_epoch++; cpk_moves++; }
+void comp_class_path_moved_at(int ci) { if (ci < cpk_tab.n) cpk_epoch++; cpk_moves++; }
+unsigned comp_class_path_gen(void) { return cpk_moves; }
 static void ruby_path_to_key(const char *path, char *out, size_t cap) {
   if (path[0] == ':' && path[1] == ':') path += 2;
   size_t j = 0;
@@ -1568,6 +1568,7 @@ void comp_node_set_class(Compiler *c, int id, int ref) {
   int changed = c->node_class_epoch[id] != UINT32_MAX || c->node_class[id] != ref;
   c->node_class[id] = ref;
   c->node_class_epoch[id] = UINT32_MAX;
+  if (changed) c->node_class_sets++;
   if (changed && c->node_class_ready) comp_node_class_invalidate(c);
 }
 
@@ -4758,6 +4759,7 @@ int comp_chain_includes_core(Compiler *c, int cid, const char *mod) {
 int comp_const_path_on_math(Compiler *c, int par_id) {
   NodeKind k = nt_kind(c->nt, par_id);
   if (!nt_is_const_ref_kind(k)) return 0;
+  if (const_recv_core_class(c, par_id) == CORE_MATH) return 1;
   const char *nm = nt_str(c->nt, par_id, "name");
   if (nm && sp_streq(nm, "Math")) return 1;
   int ci = const_node_class_index(c, par_id);
@@ -7547,6 +7549,10 @@ int class_recv_may_be_dynamic(Compiler *c, int recv) {
     int in = nt_paren_single(nt, recv);
     return in != recv ? class_recv_may_be_dynamic(c, in) : nt_ref(nt, recv, "body") >= 0;
   }
+  /* `self` inside a dynamic TY_CLASS instance_eval/instance_exec block
+     (`k.instance_eval { ... }` or `self.instance_exec { ... }` in a class
+     method) holds a runtime Class value. */
+  if (rk == NK_SelfNode && ie_class_eval_target(c, recv) == -1) return 1;
   /* A constant assigned a class value (`K = make`) names no class it knows */
   if (nt_is_const_ref_kind(rk)) return const_writes_may_hold_class(c, recv);
   if (rk != NK_CallNode) return 0;

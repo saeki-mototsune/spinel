@@ -3,7 +3,6 @@
 #include "repr.h"
 #include "call_plan.h"
 #include "codegen_call_arms.h"
-#include "share.h"
 #include "value_pos.h"
 #include <ctype.h>
 
@@ -3253,7 +3252,9 @@ static int emit_chunk_family_runs(Compiler *c, int ck, int *array_result) {
     else {
       emit_iter_step_lead(c, body, bn - 1, g_pre, g_indent + 1);
       int save = g_indent; g_indent += 1;
+      int arm = step_arm_begin();
       emit_boxed(c, bb[bn - 1], &kb); g_indent = save;
+      step_arm_end(c, arm);
     }
     emit_indent(g_pre, g_indent + 1);
     buf_printf(g_pre, "sp_RbVal _t%d = %s; SP_GC_ROOT_RBVAL(_t%d);\n", tk, kb.p ? kb.p : "sp_box_nil()", tk); free(kb.p);
@@ -3302,7 +3303,9 @@ static int emit_chunk_family_runs(Compiler *c, int ck, int *array_result) {
     if (!emit_block_cond_next(c, block, g_indent + 1, &cb)) {
       emit_iter_step_lead(c, body, bn - 1, g_pre, g_indent + 1);
       int save = g_indent; g_indent += 1;
+      int arm = step_arm_begin();
       emit_cond(c, bb[bn - 1], &cb); g_indent = save;
+      step_arm_end(c, arm);
     }
     emit_indent(g_pre, g_indent + 1);
     buf_printf(g_pre, "int _t%d = (%s) ? 1 : 0;\n", tc, cb.p ? cb.p : "0"); free(cb.p);
@@ -3358,7 +3361,9 @@ static int emit_chunk_family_runs(Compiler *c, int ck, int *array_result) {
     if (!emit_block_cond_next(c, block, g_indent + 2, &cb)) {
       emit_iter_step_lead(c, body, bn - 1, g_pre, g_indent + 2);
       int save = g_indent; g_indent += 2;
+      int arm = step_arm_begin();
       emit_cond(c, bb[bn - 1], &cb); g_indent = save;
+      step_arm_end(c, arm);
     }
     emit_indent(g_pre, g_indent + 2);
     buf_printf(g_pre, is_sw ? "if (%s) {\n" : "if (!(%s)) {\n", cb.p ? cb.p : "0"); free(cb.p);
@@ -3469,6 +3474,20 @@ int emit_product_inspect_expr(Compiler *c, int id, Buf *b) {
   return 1;
 }
 
+/* Numeric#step's step when its kind is not known at all (a boxed value of
+   any kind, not a boxed Integer or Float): sp_num_step_chk raises CRuby's
+   error for one that is not a number, then the value is read as `want`
+   (TY_POLY keeps the box). A nil one raises with `nil_raises` (a positional
+   step with a block) and is the step 1 otherwise. 0, emitting nothing, for
+   any other step. */
+int emit_num_step_poly(Compiler *c, int node, TyKind want, int nil_raises, Buf *b) {
+  if (node < 0 || comp_ntype(c, node) != TY_POLY || repr_of(c, node).kind != RK_BOXED) return 0;
+  buf_puts(b, want == TY_FLOAT ? "sp_poly_to_f(" : want == TY_INT ? "sp_poly_arg_int_chk(" : "");
+  buf_puts(b, "sp_num_step_chk("); emit_boxed(c, node, b); buf_printf(b, ", %d)", nil_raises ? 1 : 0);
+  if (want == TY_FLOAT || want == TY_INT) buf_puts(b, ")");
+  return 1;
+}
+
 /* An Integer's step(limit[, step]) without a block, with a boxed limit: a
    nil one is the endless walk. A Float one, or a boxed step that holds a
    Float, is CRuby's Float walk (every value a Float, where
@@ -3479,7 +3498,7 @@ static int emit_step_boxed_limit(Compiler *c, int recv, const int *sv, int sc, B
   buf_printf(b, "({ sp_int _er%d = ", t); emit_int_expr(c, recv, b);
   buf_printf(b, "; sp_RbVal _el%d = ", t); emit_boxed(c, sv[0], b);
   buf_printf(b, "; SP_GC_ROOT_RBVAL(_el%d); sp_RbVal _es%d = ", t, t);
-  if (sc >= 2) emit_boxed(c, sv[1], b); else buf_puts(b, "sp_box_int(1)");
+  if (sc >= 2) { if (!emit_num_step_poly(c, sv[1], TY_POLY, 0, b)) emit_boxed(c, sv[1], b); } else buf_puts(b, "sp_box_int(1)");
   buf_printf(b, "; SP_GC_ROOT_RBVAL(_es%d);"
                 " if (sp_poly_cmp_ck(_es%d, sp_box_int(0)) == 0) sp_raise_cls(\"ArgumentError\", \"step can't be 0\");"
                 " _el%d.tag == SP_TAG_NIL ? sp_range_endless_step(sp_box_int(_er%d), _es%d)"
@@ -3537,6 +3556,9 @@ int emit_range_rat_step_for(Compiler *c, int recv, int step, int materialize, Bu
                 " \"#step for non-numeric beginless ranges is meaningless\");", tr);
   buf_printf(b, " sp_RbVal _t%d = ", ts); emit_boxed(c, step, b);
   buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d);", ts);
+  /* a step of no known kind may hold no number at all */
+  if (comp_ntype(c, step) == TY_POLY && !an_rat_value(c, step))
+    buf_printf(b, " sp_range_step_num_chk(_t%d);", ts);
   buf_printf(b, " sp_RbVal _t%d = sp_box_int(_t%d.last);", tl, tr);
   buf_printf(b, " sp_RbVal _t%d = sp_box_int(_t%d.first); SP_GC_ROOT_RBVAL(_t%d); ", tc, tr, tc);
   char excl[32], open[32], guard[320];
@@ -3570,7 +3592,7 @@ int emit_step_array_expr(Compiler *c, int id, Buf *b) {
     int t = ++g_tmp;
     buf_printf(b, "({ sp_RbVal _er%d = ", t); emit_boxed(c, recv, b);
     buf_printf(b, "; SP_GC_ROOT_RBVAL(_er%d); sp_RbVal _es%d = ", t, t);
-    if (sc >= 2) emit_boxed(c, sv[1], b); else buf_puts(b, "sp_box_int(1)");
+    if (sc >= 2) { if (!emit_num_step_poly(c, sv[1], TY_POLY, 0, b)) emit_boxed(c, sv[1], b); } else buf_puts(b, "sp_box_int(1)");
     buf_printf(b, "; SP_GC_ROOT_RBVAL(_es%d); sp_range_endless_step(_er%d, _es%d); })", t, t, t);
     return 1;
   }
@@ -3594,7 +3616,7 @@ int emit_step_array_expr(Compiler *c, int id, Buf *b) {
     buf_printf(b, " sp_RbVal _t%d = ", tll); emit_boxed(c, sv[0], b);
     buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d);", tll);
     buf_printf(b, " sp_RbVal _t%d = ", tss);
-    if (sc >= 2) emit_boxed(c, sv[1], b); else buf_puts(b, "sp_box_int(1)");
+    if (sc >= 2) { if (!emit_num_step_poly(c, sv[1], TY_POLY, 0, b)) emit_boxed(c, sv[1], b); } else buf_puts(b, "sp_box_int(1)");
     buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d);", tss);
     /* a span past 2**30 steps raises as the sp_int form below does, rather
        than pushing until memory runs out */
@@ -3616,7 +3638,7 @@ int emit_step_array_expr(Compiler *c, int id, Buf *b) {
   if (!is_float) {
     buf_printf(b, "({ sp_int _t%d = ", tl);
     emit_int_expr(c, sv[0], b); buf_printf(b, "; sp_int _t%d = ", ts);
-    if (sc >= 2) emit_int_expr(c, sv[1], b); else buf_puts(b, "1");
+    if (sc >= 2) { if (!emit_num_step_poly(c, sv[1], TY_INT, 0, b)) emit_int_expr(c, sv[1], b); } else buf_puts(b, "1");
     /* a zero step never advances, so CRuby rejects it outright (#3648) */
     buf_printf(b, "; if (_t%d == 0) sp_raise_cls(\"ArgumentError\", \"step can't be 0\");", ts);
     /* built as Range#step builds its array: the limit is the last value,
@@ -3634,7 +3656,7 @@ int emit_step_array_expr(Compiler *c, int id, Buf *b) {
      box (#4779) */
   emit_float_expr(c, recv, b); buf_printf(b, "; sp_float _t%d = ", tl); emit_float_expr(c, sv[0], b);
   buf_printf(b, "; sp_float _t%d = ", ts);
-  if (sc >= 2) emit_float_expr(c, sv[1], b); else buf_puts(b, "1.0");
+  if (sc >= 2) { if (!emit_num_step_poly(c, sv[1], TY_FLOAT, 0, b)) emit_float_expr(c, sv[1], b); } else buf_puts(b, "1.0");
   buf_printf(b, "; if (_t%d == 0) sp_raise_cls(\"ArgumentError\", \"step can't be 0\");", ts);
   /* an infinite or huge count cannot be materialised (CRuby's blockless
      form is lazy): raise as sp_FloatArray_from_step does rather than push
@@ -7600,7 +7622,10 @@ int emit_find_index_poly_expr(Compiler *c, int id, Buf *b) {
   }
   emit_iter_step_lead(c, body, bn - 1, g_pre, bi);
   int sv = g_indent; g_indent = bi;
+  /* (the tail as the leading statements: the block's own call, not the arm's, step_arm_begin) */
+  int arm = step_arm_begin();
   Buf cb; memset(&cb, 0, sizeof cb); emit_expr(c, bb[bn - 1], &cb);
+  step_arm_end(c, arm);
   g_indent = sv;
   /* Ruby truthiness: a poly condition consults the tag, a nil/void one is
      constant false, and every other type is truthy even at zero. */
@@ -9814,9 +9839,6 @@ static int arg_temp_conversion(Compiler *c, int v, TyKind at) {
      String (or a sequence ending in one): the handle its box holds is
      taken where the call runs */
   if (strbuf_poly_user_base(c, v) >= 0) return 1;
-  /* So does a call result lifted into the handle for a boxed parameter: the
-     handle its method publishes is taken where the call runs. */
-  if (comp_poly_strbuf_lift_stored(c, v) && strbuf_value_carries(c, v)) return 1;
   /* --share-strings: and so does a bang on a handle or a box, or a
      conditional with one on an arm, which a parameter that is the handle
      takes as its receiver's String or nil (strbuf_arg_carries) */
@@ -9857,6 +9879,30 @@ static void emit_arg_temp(Compiler *c, int v) {
       free(handle.p);
       if (at == TY_STRBUF) ran_first_bind_o(v, t, t, 0);
       else ran_first_bind_read(v, t);
+      return;
+    }
+    /* a sequence in parentheses that ends in a read of a variable holding
+       the shared handle, `(f; @s)`, is that variable's String, as the read
+       alone is: the statements before it run, and the handle is held. Its
+       value read in place was a copy where the call holds its operands
+       across a block (`instance_exec((f; @s)) { |t| t << "x" }` appended
+       to the copy). */
+    int ptail = -1;
+    if (!fresh && at == TY_STRING && nt_kind(c->nt, v) == NK_ParenthesesNode &&
+        vp_one(c->nt, v, VPS_NONE | VP_PARENS_ONLY, &ptail) == VP1_NODE && ptail != v &&
+        repr_var_read_kind(nt_kind(c->nt, ptail)) && !arg_ran_first(ptail, 0) &&
+        repr_of(c, ptail).strbuf_src == RS_HANDLE && strbuf_slot_has(c, ptail)) {
+      emit_paren_lead(c, v, ptail, g_pre, g_indent);
+      Buf hh; memset(&hh, 0, sizeof hh);
+      strbuf_slot_text(c, ptail, &hh);
+      int t = ++g_tmp;
+      emit_indent(g_pre, g_indent);
+      buf_printf(g_pre, "sp_String *_t%d = SP_STR_HDL(%s); SP_GC_ROOT(_t%d);\n", t, hh.p ? hh.p : "NULL", t);
+      free(hh.p);
+      /* (read where it is used as its bytes, SP_STR_B, as a value held as
+         its handle is below: the node's own face is the bytes) */
+      ran_first_bind_o(v, t, t, 0);
+      snprintf(g_argov_text[g_n_argov - 1], ARGOV_TEXT_LEN, "SP_STR_B(_t%d)", t);
       return;
     }
   }
@@ -13111,10 +13157,9 @@ void emit_args_filled_argv(Compiler *c, int callee_idx, const int *argv, int arg
          where it is bound (emit_boxed_cond_arms), each arm's box its own
          object; hoisted here as the selected arm's bytes, the box held
          another one (a call in its predicate allocated, so it was). Its arms
-         are variables, which are rooted where they live. One the analysis
-         lifted (poly_strbuf_lift) is bound as its handle below. */
+         are variables, which are rooted where they live. */
       if (!seq && at == TY_STRING && m->pnames[k] &&
-          repr_of_slot(c, scope_local(m, m->pnames[k])).kind == RK_BOXED && !comp_poly_strbuf_lift_stored(c, argv[k]) &&
+          repr_of_slot(c, scope_local(m, m->pnames[k])).kind == RK_BOXED &&
           arg_native_string_tail(c, argv[k]) < 0 &&
           (strbuf_cond_has_handle_leaf(c, argv[k]) || strbuf_srange_arm(c, argv[k]))) root = 0;
       /* a bare read is already rooted where it lives */
@@ -13153,7 +13198,7 @@ void emit_args_filled_argv(Compiler *c, int callee_idx, const int *argv, int arg
       /* --share-strings: a value that hands on a shared String's handle (a
          route, `s << x`) into a parameter that is the handle runs as that
          handle, which the binding takes (ran_first_handle) */
-      if ((repr_of_slot(c, hp).kind == RK_STRBUF || (repr_of_slot(c, hp).kind == RK_BOXED && comp_poly_strbuf_lift_stored(c, argv[k]))) &&
+      if (repr_of_slot(c, hp).kind == RK_STRBUF &&
           at == TY_STRING && strbuf_arg_carries(c, argv[k])) {
         emit_strbuf_handle_of(c, argv[k], &hb);
         emit_indent(g_pre, g_indent);
@@ -14816,12 +14861,19 @@ else {
 
 
 
-/* True if `recv` names the constant `name` either as a bare ConstantReadNode
-   or as a root-anchored absolute path `::name` (ConstantPathNode, no parent). */
+/* True if `recv` names the constant `name` as a bare ConstantReadNode, a
+   root-anchored absolute path `::name`, or a constant alias resolving to that
+   builtin class/module. */
 int recv_is_const(const Compiler *c, const NodeTable *nt, int recv, const char *name) {
   if (recv < 0) return 0;
   NodeKind rk = nt_kind(nt, recv);
   if (rk == NK_NONE) return 0;
+  if (nt_is_const_ref_kind(rk)) {
+    const char *bn = const_node_builtin_name((Compiler *)c, recv);
+    if (bn) return sp_streq(bn, name);
+    int rci = const_node_class_index((Compiler *)c, recv);
+    if (rci >= 0 && comp_class_in_namespace(c, rci)) return 0;
+  }
   if (rk == NK_ConstantReadNode ||
       (rk == NK_ConstantPathNode && nt_ref(nt, recv, "parent") < 0)) {
     const char *n = key_name(c, recv);

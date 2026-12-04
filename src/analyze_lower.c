@@ -75,6 +75,15 @@ typedef struct {
    one row. Where a row must come before another, the order is in the
    stage's list (an_phase_desugar_register). */
 static const Lowering lowerings[LW__COUNT] = {
+  [LW_SYM_PROC_BLOCK] = { "desugar_sym_proc_block", 0, { NK_BlockArgumentNode },
+    desugar_sym_proc_block_at, desugar_sym_proc_block_left,
+    "`&:name` block argument -> `{ |_spx| _spx.name }`" },
+  [LW_FWD_SUPER_TO_REST] = { "desugar_fwd_super_to_rest", LF_STMT, { NK_ClassNode },
+    desugar_fwd_super_to_rest_at, desugar_fwd_super_to_rest_left,
+    "`def m(...)` with bare `super` in a Hash/Array subclass" },
+  [LW_FORWARDABLE_DELEGATORS] = { "desugar_forwardable_delegators", 0, { NK_StatementsNode },
+    desugar_forwardable_delegators_at, desugar_forwardable_delegators_left,
+    "`def_delegator(s)` in a body", desugar_forwardable_delegators_gate },
   [LW_NIL_BLOCK_ARG] = { "desugar_nil_block_arg", 0, { NK_CallNode },
     desugar_nil_block_arg_at, desugar_nil_block_arg_left, "`m(&nil)`" },
   [LW_GUARDED_INCLUDE] = { "desugar_guarded_include", 0, { NK_UnlessNode },
@@ -109,6 +118,9 @@ static const Lowering lowerings[LW__COUNT] = {
     desugar_paren_operands_at, desugar_paren_operands_left, "`(e).m`, `x = (e)`: a receiver or value in parentheses" },
   [LW_SEND_CLASS_MAKERS] = { "desugar_send_class_makers", 0, { NK_CallNode },
     desugar_send_class_makers_at, desugar_send_class_makers_left, "`Struct.send(:new, ..)`, `Data.send(:define, ..)`" },
+  [LW_CLASS_VALUE_RECORD_BUILDERS] = { "desugar_class_value_record_builders", 0, { NK_CallNode },
+    desugar_class_value_record_builders_at, desugar_class_value_record_builders_left,
+    "`v.define(:a)`, `v.new(:a)` on a value that may hold Data or Struct", desugar_class_value_record_builders_gate },
   [LW_BODY_SEND_DECL] = { "desugar_body_send_decl", LF_STMT | LF_FRAMES, { NK_NONE },
     desugar_body_send_decl_at, desugar_body_send_decl_left, "`send(:attr_accessor, :v)`: a declaration sent by a literal name in a class body" },
   [LW_BODY_CLASS_EXEC_ARGS] = { "desugar_body_class_exec_args", LF_STMT | LF_FRAMES, { NK_NONE },
@@ -389,7 +401,7 @@ static int lower_gate(Compiler *c, LowerCtx *lc, const Lowering *w) {
    as well. */
 static int lower_span_gate(Compiler *c, LowerCtx *lc, const Lowering *w) {
   int row = (int)(w - lowerings);
-  if (!lc->span_gate[row]) {
+  if (!lc->span_gate[row] || (row == LW_FORWARDABLE_DELEGATORS && lc->span_gate[row] == 1)) {
     int yes = w->gate(c, lc) != 0;
     lc->span_gate[row] = yes ? 2 : 1;
     lc->span_ids[row] = lc->ids;
@@ -599,6 +611,8 @@ static int lower_span_sites(Compiler *c, LowerCtx *lc, const Lowering *w) {
     else if (lc->span_now) lower_later(lc, (int)(w - lowerings), s->owner);
     else n += lower_site(c, lc, w, s->owner, 0, NULL);
   }
+  if (s->body >= 0 && kind_set_has(&set, nt_kind(nt, s->body)))
+    n += lower_site(c, lc, w, s->body, 0, NULL);
   for (int i = 0; i < s->nnodes; i++)
     if (s->nodes[i] < lc->n0 && lower_enters(nt, w, &set, s->nodes[i])) n += lower_site(c, lc, w, s->nodes[i], 0, NULL);
   for (int id = s->count0; id < lc->n0; id++)
@@ -682,6 +696,36 @@ int lower_row_once(Compiler *c, int row) {
   int rewrote = lower_run(c, &lc, row);
   lower_release(&lc);
   return rewrote;
+}
+
+/* One row's visit at one node, after the stage: a pass that makes the row's
+   shape at a node it rewrites asks the row there, not over the program
+   (desugar_public_send_recv retargets `r.send(:max, n) { }` to the max(n)
+   desugar_enum_chain_shapes lowers). Answers whether the table changed.
+   The stage runs before the scopes are made, and this after: the nodes the
+   visit makes take the node's scope, and a local one of them writes is
+   declared there (max(n) { cmp } holds its count in a local of its own). */
+int lower_row_visit_at(Compiler *c, int row, int id) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  const Lowering *w = &lowerings[row];
+  LowerCtx lc;
+  lower_begin(c, &lc);
+  lc.check = 0;
+  int base = nt->count;
+  lc.n0 = base;
+  comp_grow_node_arrays(c);
+  int sc = c->nscope[id];
+  unsigned long edits = nt->edits;
+  const char *was = nt_set_pass(nt, w->name);
+  w->visit(c, &lc, id);
+  comp_stamp_new_scope(c, base, sc);
+  if (sc >= 0 && sc < c->nscopes)
+    for (int j = base; j < nt->count; j++)
+      if (nt_kind(nt, j) == NK_LocalVariableWriteNode && nt_str(nt, j, "name"))
+        scope_local_intern(&c->scopes[sc], nt_str(nt, j, "name"));
+  nt_set_pass(nt, was);
+  lower_release(&lc);
+  return nt->edits != edits;
 }
 
 /* The end of the stage: every row's shape, then the rows once more in the

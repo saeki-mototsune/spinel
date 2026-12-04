@@ -135,6 +135,7 @@ int builtin_method_arity(const char *cls, const char *m, int *out);
 int builtin_cmethod_known(const char *cls, const char *name);
 int builtin_cmethod_takes_argc(const char *cls, const char *name, int argc);   /* codegen_call.c */
 int builtin_cmethod_known_any(const char *name);
+int builtin_cmethod_name_any(const char *name);
 int builtin_instance_method_known(const char *cls, const char *m);   /* builtin_names.c */
 int builtin_super_cmethod_known(const char *cls, const char *name);
 int builtin_method_names(const char *cls, const char **out, int cap);
@@ -156,6 +157,7 @@ int builtin_class_parent_id(int id);
 int desugar_builtin_reopen_named_superclass(Compiler *c);
 int desugar_builtin_reopen_self_class(Compiler *c);
 int desugar_time_singleton_bare_ctor(Compiler *c);
+int desugar_instance_method_mixins(Compiler *c);
 int desugar_builtin_reopen_self_cmethods(Compiler *c);
 const char *class_ruby_name(Compiler *c, int ci); /* codegen.c */
 int builtin_object_method_known(const char *m);
@@ -853,6 +855,7 @@ int desugar_value_callable_forwards(Compiler *c);
 int desugar_root_scoped_constants(Compiler *c);
 const char *errno_canonical_name(const char *n);   /* analyze_util.c */
 int errno_const_listed(const char *n);   /* analyze_util.c: Errno::N is a CRuby Errno constant */
+const char *const_node_errno_name(Compiler *c, int v);   /* analyze_util.c: Errno::N path to static name */
 void desugar_class_reopen(Compiler *c);
 int is_class_const(const NodeTable *nt, int id);   /* a `Class` constant read */
 int desugar_def_unless_method_defined(Compiler *c);
@@ -912,10 +915,13 @@ int refuse_instance_eval_defs(Compiler *c);
 int desugar_user_send_others(Compiler *c);
 int desugar_method_missing_super(Compiler *c);
 int desugar_super_method_missing(Compiler *c);
+int desugar_missing_cmethod_calls(Compiler *c);
 int desugar_missing_method_calls(Compiler *c);
+int desugar_missing_cvalue_calls(Compiler *c);
 int desugar_method_missing_why(Compiler *c);
 int desugar_self_kernel_call(Compiler *c);
 int desugar_bare_main_split(Compiler *c);
+int desugar_bare_kernel_split(Compiler *c);
 int ie_receiverless_self_class_of(Compiler *c, int id);
 int ie_block_self_class_of(Compiler *c, int id);
 int desugar_self_class_eval_blocks(Compiler *c);
@@ -955,9 +961,9 @@ int ct_in_walk_loop_block(const NodeTable *nt, const int *parent, int call);   /
 
 /* the rows, in the order the stage runs them */
 enum {
-  LW_NIL_BLOCK_ARG, LW_GUARDED_INCLUDE, LW_CONST_SET_WRITE, LW_THREAD_START, LW_MARSHAL_RESTORE, LW_SOCKET_OPEN, LW_SYSTEM_OPTIONS, LW_IO_POPEN_BLOCK,
+  LW_SYM_PROC_BLOCK, LW_FWD_SUPER_TO_REST, LW_FORWARDABLE_DELEGATORS, LW_NIL_BLOCK_ARG, LW_GUARDED_INCLUDE, LW_CONST_SET_WRITE, LW_THREAD_START, LW_MARSHAL_RESTORE, LW_SOCKET_OPEN, LW_SYSTEM_OPTIONS, LW_IO_POPEN_BLOCK,
   LW_USER_BACKTICK, LW_LITERAL_UNDEF_METHOD, LW_EXPLICIT_INITIALIZE_CALLS, LW_NOARG_DISPLAY_WRAPPERS, LW_BIND_ATTR_HELPERS,
-  LW_PAREN_BLOCK_ARG, LW_PAREN_OPERANDS, LW_SEND_CLASS_MAKERS, LW_BODY_SEND_DECL, LW_BODY_CLASS_EXEC_ARGS, LW_BUILTIN_REOPEN_SELF_CALLS, LW_BUILTIN_IVARS, LW_SELF_SUPERCLASS, LW_STRUCT_SUBCLASS_NEW_WRITE,
+  LW_PAREN_BLOCK_ARG, LW_PAREN_OPERANDS, LW_SEND_CLASS_MAKERS, LW_CLASS_VALUE_RECORD_BUILDERS, LW_BODY_SEND_DECL, LW_BODY_CLASS_EXEC_ARGS, LW_BUILTIN_REOPEN_SELF_CALLS, LW_BUILTIN_IVARS, LW_SELF_SUPERCLASS, LW_STRUCT_SUBCLASS_NEW_WRITE,
   LW_REFUSE_SUPERCLASS_EXPRS, LW_RESCUE_BLOCK_BODIES, LW_BIND_MEMBER_HELPERS,
   LW_MARK_SYM_PROC_BLOCKS, LW_BUILDER_BLOCK_PARAM, LW_BODY_LOCAL_SCOPES, LW_ERRNO_ALIASES, LW_PAREN_DEF_BODY, LW_MARK_MATCH_RANGES,
   LW_MARK_RANGE_LOCALS, LW_DUPLICATE_UNDERSCORE_PARAMS, LW_ENCODING_QUERIES, LW_ALIAS_METHOD_STRING_NAMES,
@@ -1006,6 +1012,7 @@ typedef struct LowerCtx {
   int span_now;             /* ... and they are the walk's, lowered one splice at a time as it makes them */
   int *later, nlater, clater;   /* span_now: (row, owner) pairs, a row that visits the body's owner, which
                                    lower_settle visits once for all the spans of that body */
+  int fw_gate_scanned;      /* forwardable gate: high-water node count already scanned negative */
 } LowerCtx;
 
 typedef int LowerFn(Compiler *c, LowerCtx *lc, int id);
@@ -1019,6 +1026,16 @@ void lower_check_unreachable(Compiler *c, LowerCtx *lc, const char *row, int roo
 void lower_say(LowerCtx *lc, const char *row, const char *what);   /* SPINEL_LOWER_CHECK: one finding of row's */
 int lower_run(Compiler *c, LowerCtx *lc, int row);   /* the nodes it rewrote */
 int lower_row_once(Compiler *c, int row);   /* a row on a context of its own, for a pass the fixpoint repeats */
+int lower_row_visit_at(Compiler *c, int row, int id);    /* a row's visit at one node a later pass rewrote */
+int an_forwardable_delegator_kind(const char *nm, int *plural, int *single);
+const char *nt_sym_proc_name(const NodeTable *nt, int id);
+int desugar_sym_proc_block_at(Compiler *c, LowerCtx *lc, int id);
+int desugar_sym_proc_block_left(Compiler *c, LowerCtx *lc, int id);
+int desugar_fwd_super_to_rest_at(Compiler *c, LowerCtx *lc, int id);
+int desugar_fwd_super_to_rest_left(Compiler *c, LowerCtx *lc, int id);
+int desugar_forwardable_delegators_gate(Compiler *c, LowerCtx *lc);
+int desugar_forwardable_delegators_at(Compiler *c, LowerCtx *lc, int id);
+int desugar_forwardable_delegators_left(Compiler *c, LowerCtx *lc, int id);
 int lower_span(Compiler *c, LowerCtx *lc, int owner, int body, const int *stmts, const int *scopes, int n);   /* the rows that ran, on spliced statements */
 void lower_settle(Compiler *c, LowerCtx *lc);   /* the rows spans left to the program, once per step */
 
@@ -1113,6 +1130,8 @@ LowerFn desugar_enum_chain_shapes_at;
 LowerFn desugar_paren_block_arg_at, desugar_paren_block_arg_left;           /* analyze.c */
 LowerFn desugar_paren_operands_at, desugar_paren_operands_left;
 LowerFn desugar_send_class_makers_at, desugar_send_class_makers_left;
+LowerFn desugar_class_value_record_builders_at, desugar_class_value_record_builders_left;
+LowerGate desugar_class_value_record_builders_gate;
 LowerFn desugar_rescue_block_bodies_at, desugar_rescue_block_bodies_left;
 LowerFn mark_sym_proc_blocks_at;                                             /* analyze_desugar.c */
 LowerFn desugar_errno_aliases_at, desugar_errno_aliases_left;
@@ -1402,9 +1421,6 @@ void ani_free(ANameIndex *x);
    last segment of it, in class order. The header names are the index's own
    copies; the class names are the classes'. */
 struct ElabNames { ANameIndex hdr; int hdr_unknown, hdr_built; ANameIndex byname, byleaf; int cls_built; };
-/* The qualified names the class pass gave constants written under a module
-   path ("Mod__LIMIT"), and each tail after a "__": see qc_leaf_qualified. */
-struct QcConstNames { ANameHash quals, leaves; };
 /* the callers memo of the share-strings walks under a pass (analyze.c,
    strbuf_scope_callers): the pass's `changed` and `any` */
 void sb_targets_share_begin(int *changed, int *any);
@@ -1473,12 +1489,14 @@ const unsigned char *ie_rebound_marks(Compiler *c);
 int ie_rebound_node(Compiler *c, int node);
 int ie_class_of(Compiler *c, int node);
 int ie_own_class_of(Compiler *c, int node);
+/* For a block body run by instance_eval/instance_exec on a Module or Class
+   (direct or via &block forwarding): static class id (>= 0), -1 for dynamic
+   TY_CLASS, or -2 when not a Class/Module instance_eval block. */
+int ie_class_eval_target(Compiler *c, int body);
 /* Is the node in an instance_eval/exec block whose receiver this round has not typed yet? */
 int ie_pending_node(Compiler *c, int node);
 int blkp_binds_param(Compiler *c, int create, const char *name);
 int qc_read_chain(const NodeTable *nt, int node, char (*chain)[64], int *abs_anchor);
-void qc_const_qual_add(Compiler *c, const char *qn);
-void qc_value_reads(Compiler *c, const char *const *leaves, int wn);
 void qualify_colliding_reads(Compiler *c);
 int qualify_reads_pending(void);
 void scope_read_keys_from(Compiler *c);

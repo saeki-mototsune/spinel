@@ -1927,18 +1927,18 @@ void emit_unbox_nilable_text(Compiler *c, TyKind t, const char *expr, Buf *b);
    emits the reader/writer pair as an expression, or answers 0 to leave the
    caller's direct-ivar shapes alone. See codegen_expr.c. */
 void emit_orw_guard(Compiler *c, int v, TyKind slot, const char *cond, const char *lhs, int value_form, int indent, Buf *b);
-void emit_slot_orw_value(Compiler *c, TyKind t, int elems_handle, const char *ref, int v, int is_or,
+void emit_slot_orw_value(Compiler *c, TyKind t, const char *ref, int v, int is_or,
                          const char *mark, Buf *b);
 /* the same for an Integer / Float slot that holds its nil: `niltest` (its
    nil's C test, NULL = never nil), and a field's class / ivar / prefix so
    the store keeps the nil bit (codegen_expr.c) */
-void emit_slot_orw_value_o(Compiler *c, TyKind t, int elems_handle, const char *ref, int v, int is_or,
+void emit_slot_orw_value_o(Compiler *c, TyKind t, const char *ref, int v, int is_or,
                            const char *niltest, int cid, int iv, const char *pfx, const char *mark, Buf *b);
 /* `@x ||= v` at write node id; `obj.x ||= v` through the field (codegen_util.c);
    `mark` as emit_slot_orw_value's */
-void emit_ivar_orw_value(Compiler *c, int id, TyKind t, int elems_handle, const char *ref, int v, int is_or,
+void emit_ivar_orw_value(Compiler *c, int id, TyKind t, const char *ref, int v, int is_or,
                          const char *mark, Buf *b);
-void emit_attr_orw_value(Compiler *c, int cid, int iv, const char *recv, const char *pfx, TyKind t, int elems_handle,
+void emit_attr_orw_value(Compiler *c, int cid, int iv, const char *recv, const char *pfx, TyKind t,
                          const char *ref, int v, int is_or, const char *mark, Buf *b);
 int ivar_orw_niltest(Compiler *c, int id, const char *ref, char *out, size_t cap, int *cid, int *iv, char *pfx, size_t pcap);
 int emit_empty_literal_as(Compiler *c, int v, TyKind slot, Buf *b);
@@ -2074,7 +2074,6 @@ void nameset_add(NameSet *s, const char *nm);
    enclosing scope -> `(*_cell_x)`; otherwise the plain `lv_x`. Reads and
    writes share this (a cell deref is a valid lvalue). */
 void emit_local_ref(Compiler *c, int scope_node, const char *name, Buf *b);
-void emit_poly_lift_ref(const char *ref, Buf *b);
 int strbuf_marked_yields_handle(Compiler *c, int v);
 void emit_scope_local_ref(Compiler *c, Scope *s, const char *name, Buf *b);
 void emit_typed_elem_value(Compiler *c, int node, TyKind rt, Buf *b);
@@ -2213,6 +2212,14 @@ void emit_str_cmp_prologue(Compiler *c, const char *rtxt, int operand,
 int prog_has_conv_method(Compiler *c, int op, const char *conv, TyKind want);
 
 __attribute__((noreturn)) void unsupported(Compiler *c, int id, const char *what);
+/* A call of a method whose frames a warn(uplevel:) counts (upl_site,
+   mark_warn_uplevel): 1 when it records its site, written by emit_upl_call
+   as a declaration whose scope's end drops it, around the call; a call it refuses
+   raises here. g_upl_wrapped is the call being emitted after its record
+   (codegen_stmt.c). */
+int upl_call_site(Compiler *c, int id);
+void emit_upl_call(Compiler *c, int id, Buf *b);
+extern int g_upl_wrapped;
 int fwd_yield_proc_form_block(Compiler *c);
 int unsup_message(Compiler *c, int id, const char *what, int self_ci, char *msg, size_t cap);
 void refuse_from_plan(Compiler *c, int id, int from, const char *site);
@@ -2293,14 +2300,19 @@ static inline const char *isa_match_name(const NodeTable *nt, int arg, char *buf
       (is_builtin_exception_name(q) || builtin_class_id(q) != 0)) return q;
   return l;
 }
-/* ...the same for a constant naming a class of the program: that class's
-   name, as the load record resolves the reference (const_node_class_index),
-   so an alias (`Money = Support::Money`) tests the class it holds */
+/* ...the same for a constant naming a class of the program or a builtin
+   (including constant aliases such as `Money = Support::Money`, `I = Integer`):
+   that class's name via const_node_class_ref / const_node_builtin_name */
 static inline const char *isa_match_class_name(Compiler *c, int arg, char *buf, size_t bufsz) {
   NodeKind k = arg >= 0 ? nt_kind(c->nt, arg) : NK_NONE;
   if (k == NK_ConstantReadNode || k == NK_ConstantPathNode) {
-    int ci = const_node_class_index(c, arg);
-    if (ci >= 0 && c->classes[ci].name) return c->classes[ci].name;
+    int ref = const_node_class_ref(c, arg);
+    if (ref != CLASS_REF_NONE) {
+      const char *nm = comp_class_ref_name(c, ref);
+      if (nm) return nm;
+    }
+    const char *bn = const_node_builtin_name(c, arg);
+    if (bn) return bn;
   }
   return isa_match_name(c->nt, arg, buf, bufsz);
 }
@@ -2309,8 +2321,16 @@ static inline const char *isa_match_class_name(Compiler *c, int arg, char *buf, 
 static inline const char *isa_match_class(Compiler *c, int arg, char *buf, size_t bufsz, int *ci) {
   NodeKind k = arg >= 0 ? nt_kind(c->nt, arg) : NK_NONE;
   if (k == NK_ConstantReadNode || k == NK_ConstantPathNode) {
-    int n = const_node_class_index(c, arg);
-    if (n >= 0 && c->classes[n].name) { *ci = n; return c->classes[n].name; }
+    int ref = const_node_class_ref(c, arg);
+    if (CLASS_REF_IS_PROG(ref) && c->classes[ref].name) { *ci = ref; return c->classes[ref].name; }
+    *ci = -1;
+    if (CLASS_REF_IS_CORE(ref)) {
+      const char *nm = core_class_name(CLASS_REF_TO_CORE(ref));
+      if (nm) return nm;
+    }
+    const char *bn = const_node_builtin_name(c, arg);
+    if (bn) return bn;
+    return isa_match_name(c->nt, arg, buf, bufsz);
   }
   *ci = -1;
   return isa_match_name(c->nt, arg, buf, bufsz);
@@ -2377,6 +2397,10 @@ const char *raise_tail_value_c(Compiler *c, TyKind t);
 const char *raise_tail_value_node(Compiler *c, int id);
 const char *array_times_type_error(TyKind at);
 void emit_bigint_operand_ext(Compiler *c, int node, Buf *b);
+int bigint_operand_allocates(Compiler *c, int node, int lit_ok);
+void emit_bigint_call_held(Compiler *c, const char *open, const int *nodes, int n,
+                           void (*f)(Compiler *, int, Buf *), int lit_ok, const char *close, Buf *b);
+void emit_int_big_call_held(Compiler *c, const char *open, const char *r, int arg, const char *close, Buf *b);
 int emit_bigint_rational_cmp(Compiler *c, int recv, int arg, const char *op, Buf *b);   /* a Bignum against a Rational, either side */
 void emit_bigint_rational_cmp_tail(const char *big, const char *q, int big_left, const char *op, int may_nil, Buf *b);
 int bigint_rational_cmp_may_nil(Compiler *c, int recv, int arg);
@@ -2500,7 +2524,6 @@ int str_append_chain(Compiler *c, int recv, int *chain, int *base);
 int emit_string_handle_append(Compiler *c, int id, Buf *b, const char *name, int recv, int argc, const int *argv);
 int emit_str_append_chain_handle(Compiler *c, int id, Buf *b);
 int kwh_only_spreads(const NodeTable *nt, int kwh);
-void emit_str_array_handles(Compiler *c, int v, Buf *b);
 int elem_param_is_handle(const LocalVar *lv, TyKind et);
 const char *int_arith_fn(const char *op);
 const char *bigint_arith_fn(const char *op);
@@ -2593,6 +2616,7 @@ int emit_sum_of_map_expr(Compiler *c, int id, Buf *b);
 int emit_slice_when_chunk_inspect_expr(Compiler *c, int id, Buf *b);
 int emit_product_inspect_expr(Compiler *c, int id, Buf *b);
 int emit_step_array_expr(Compiler *c, int id, Buf *b);
+int emit_num_step_poly(Compiler *c, int node, TyKind want, int nil_raises, Buf *b);
 void emit_boxed_step_head(Buf *b, int tc, int tl, int ts, const char *excl, const char *open, const char *guard);
 int emit_range_rat_step_for(Compiler *c, int recv, int step, int materialize, Buf *b);
 int emit_inject_expr(Compiler *c, int id, Buf *b);
@@ -2657,7 +2681,7 @@ int each_split_applies(Compiler *c, int id);
 /* The condition the dispatch's enum-proc arm tests `_t<tv>` with: an Array,
    Hash, Range, String Range or Enumerator (codegen_poly_plan.c) */
 void emit_penum_kind_test(Buf *b, int tv);
-/* the `&& ...` that keeps an Array subclass instance whose class answers
+/* the `&& ...` that keeps an Array (or Hash) subclass instance whose class answers
    `name` itself out of a builtin arm's test of `_t<tv>` (codegen_poly_plan.c) */
 void emit_arysub_own_name_exclusions(Compiler *c, int id, const char *name, Buf *b, int tv);
 void emit_obj_alloc_expr(Compiler *c, int cid, const char *rtid, Buf *b);
@@ -3262,7 +3286,7 @@ int view_const_slot(Compiler *c, int id);
 int view_push_const_slot(Compiler *c, int id, int temp);
 /* One representation flag of node id seen as v for one nested emission,
    restored by view_pop (or view_unwind on a refusal) like a type view. */
-enum { VR_STRBUF_BOX, VR_HANDLE_DEMAND, VR_POLY_LIFT, VR_NILNARROW, VR_NIL_TESTED, VR_HEAD_HELD, VR_DISCARDED,
+enum { VR_STRBUF_BOX, VR_HANDLE_DEMAND, VR_NILNARROW, VR_NIL_TESTED, VR_HEAD_HELD, VR_DISCARDED,
        VR_STR_SHADOW };
 int view_push_repr(Compiler *c, int id, int flag, int v);
 void view_unwind(int mark);   /* back to a view_mark(): views, arm contexts and bindings */
@@ -3274,7 +3298,6 @@ const char *ivar_raise_tail(Compiler *c, int id);   /* that raise's dead value, 
 int emit_exc_ivar_call(Compiler *c, int id, const char *name, int recv, Buf *b);
 /* The concurrency handles' row emitters (codegen_call_concurrency.c) */
 void emit_queue_new(Compiler *c, int argc, const int *argv, Buf *b);
-int emit_op_thread_set_report(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_thread_raise(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_thread_tls(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_mutex_sleep(Compiler *c, const BopCtx *x, Buf *b);
@@ -3503,6 +3526,24 @@ void emit_ivar_reflect_answer(Compiler *c, int id, const char *ivn, Buf *b);
 void emit_ivar_set_by_name(Compiler *c, int k, const char *obj, const char *syv, const char *val, const char *boxv, Buf *b);
 void emit_ivar_defined_by_name(Compiler *c, int k, const char *objp, const char *obj, const char *syv,
                                const char *out, Buf *b);
+/* the body of an attr reader's (w 0) or writer's thunk of class ci for ivar
+   ("@x"), after a signature line naming self and argv (codegen.c) */
+void emit_attr_ivar_thunk_body(Compiler *c, int ci, int w, const char *ivar, Buf *thunks);
+/* The run-time method table of a send by a run-time name (codegen_dsend.c,
+   SPINEL_DSEND=table at compile time): whether the program's sends may go
+   through it; whether the table answers name for every class (no row of it
+   needs its send's own case); a send's note that it called sp_dsend_dyn;
+   and the table, its entries, its miss function and its installer
+   (sp_dtab_install), written once the sends are. */
+int dsend_table_on(Compiler *c);
+int dsend_table_ready(Compiler *c);   /* ...on, its rows built (the first send asks) */
+int dsend_table_answers(Compiler *c, const char *name);
+int dsend_table_has_mm(Compiler *c);   /* ...and a program method_missing the misses reach */
+void dsend_table_note_use(Compiler *c);
+int dsend_table_used(Compiler *c);
+void emit_dsend_table(Compiler *c, Buf *b);
+/* the cells the table's guarded rows read, each handed to keep (call_plan.c's settlement) */
+void dsend_table_cells(Compiler *c, void (*keep)(Compiler *, const char *));
 int  emit_object_ivar_defined_computed(Compiler *c, int recv, int cid, int arg, Buf *b);
 int  emit_object_ivar_set_computed(Compiler *c, int id, int recv, int cid, int arg, int value, Buf *b);
 int emit_object_ivar_call(Compiler *c, int id, const char *name, int recv, TyKind rt,
@@ -3582,7 +3623,12 @@ int yield_hands_no_value(Compiler *c, int node);
 int is_blockless_block_param_call(Compiler *c, int id);
 const char *blockless_block_param_call_name(Compiler *c, int id);
 void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr, TyKind want_ty);
-typedef struct BiRen BiRen;
+typedef struct BiRen {
+  int cs_nren, bi_nren, cnt, parked, ie_exec;
+  RenCopy k;
+} BiRen;
+void bi_block_side(BiRen *r);
+void bi_method_side(BiRen *r);
 void emit_block_kw_binds(Compiler *c, int blk, int ykw, Scope *bsc, Buf *b, int indent,
                          int as_expr, BiRen *bi);
 void emit_block_binds(Compiler *c, int blk, const int *yargs, int yc,
@@ -3674,6 +3720,8 @@ void emit_srange_marks(Compiler *c, const char *ref, Buf *b);
 void emit_srange_walk_open(Compiler *c, int recv, int stride, char *elem, size_t elemcap, Buf *b, int indent);
 void emit_srange_member_param(Compiler *c, int block, const char *p0_orig, const char *p0, const char *elem, Buf *b, int indent);
 int srange_member_hop(Compiler *c, int n);
+/* The receiver a blockless Enumerator maker boxes as its source: the Integer Range behind its to_a hop, else the receiver (codegen_call.c) */
+void emit_enum_maker_source(Compiler *c, int recv, Buf *b);
 int emit_srange_hop_row(Compiler *c, int id, int r, const char *name, Buf *b);
 /* `_t<tmp>` when the node was already evaluated into that temp, else the node */
 void emit_node_or_tmp(Compiler *c, int node, int tmp, Buf *b);
@@ -3736,6 +3784,7 @@ void emit_int_expr_nilable(Compiler *c, int node, Buf *b);
 void emit_int_expr_bound(Compiler *c, int node, const char *none, Buf *b);
 void emit_str_expr_nilable(Compiler *c, int node, Buf *b);
 void emit_str_expr_sep(Compiler *c, int node, Buf *b);
+void emit_str_expr_nil_ok(Compiler *c, int node, Buf *b);
 /* strict with CRuby's rb_convert_type wording ("of nil into Integer") */
 void emit_int_expr_conv(Compiler *c, int node, Buf *b);
 void emit_to_int_expr(Compiler *c, int node, Buf *b);
@@ -3795,6 +3844,8 @@ void emit_poly_quantifier_walk(Compiler *c, int id, int ta, int tp, int tn, int 
 void emit_poly_iter_obj_reject_as(Compiler *c, int call, int tv, const char *name, const char *shown, Buf *b);
 void emit_poly_iter_recv_reject(Compiler *c, int call, const char *name, Buf *rb, Buf *out, int indent);
 void emit_method_signature(Compiler *c, Scope *s, Buf *b);
+void emit_method_self_ctype(Compiler *c, const Scope *s, Buf *b);   /* instance method s's self type, as its signature spells it before `self` */
+int iter_scope_emitted(Compiler *c, int s);   /* scope s is written out: reached, or a proc-form clone emission writes (codegen.c) */
 int conv_reads_shared_storage(Compiler *c, int node);
 int emit_array_into_poly_slot(Compiler *c, TyKind slot, int v, Buf *b);
 void proc_collect_used(Compiler *c, int id, NameSet *out);
@@ -4020,4 +4071,7 @@ typedef struct { int recv, cls; } CgTimesubView;
 extern CgTimesubView g_timesub_view;
 #define g_timesub_view_recv (g_timesub_view.recv)
 #define g_timesub_view_cls  (g_timesub_view.cls)
+/* codegen_call.c: a helper function made once by key (the dispatch functions' table, sp_pd_*): its name after
+   `sp_pd_`; on the first ask make fills its prototype and definition */
+const char *pd_helper(Compiler *c, const char *key, void (*make)(Compiler *c, void *ud, const char *fname, Buf *proto, Buf *def), void *ud);
 #endif

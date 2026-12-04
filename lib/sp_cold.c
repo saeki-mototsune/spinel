@@ -4484,10 +4484,11 @@ sp_Enumerator *sp_enum_with_src(sp_Enumerator *e, sp_RbVal src, const char *meth
   e->source = src;
   e->has_src = TRUE;
   e->meth = meth;
-  /* a String Range counts no members without walking them (Range#size is nil
-     for it), so the Enumerators it answers (step, %) have no size either,
-     though their members were materialized here */
-  if (src.tag == SP_TAG_OBJ && src.cls_id == SP_BUILTIN_STR_RANGE) e->size_nil = TRUE;
+  /* a String Range, or a Range of the program's objects, counts no members
+     without walking them (Range#size is nil for it), so the Enumerators it
+     answers (step, %, each_slice) have no size either, though their members
+     were materialized here */
+  if (src.tag == SP_TAG_OBJ && (src.cls_id == SP_BUILTIN_STR_RANGE || src.cls_id == SP_BUILTIN_OBJ_RANGE)) e->size_nil = TRUE;
   /* nor does a String's each_line (CRuby counts no lines without walking
      them), with a separator or chomp: or not */
   if (meth && strncmp(meth, "each_line", 9) == 0) e->size_nil = TRUE;
@@ -4894,8 +4895,15 @@ sp_Enumerator *sp_Enumerator_with_index(sp_Enumerator *e, sp_int off) {
     sp_PolyArray_push(pair, sp_box_int(off + i));
     sp_PolyArray_push(out, sp_box_poly_array(pair));
   }
-  { sp_RbVal src_recv = e ? e->source : sp_box_nil();
-    sp_Enumerator *r = sp_Enumerator_new_from_items(out); r->source = src_recv; r->yields_pair = TRUE; return sp_enum_inherit_size(r, e); }
+  /* its receiver is the Enumerator it pairs, which its inspect nests
+     (`#<Enumerator: #<Enumerator: 1..3:map>:with_index>`) and whose each's
+     answer its each answers (sp_enum_walk_result) */
+  { const char *m = off ? sp_sprintf("with_index(%lld)", (long long)off) : SPL("with_index");
+    SP_GC_ROOT_STR(m);
+    sp_Enumerator *r = sp_Enumerator_new_from_items(out);
+    sp_gc_wb((void *)r);
+    r->source = e ? sp_box_obj(e, SP_BUILTIN_ENUMERATOR) : sp_box_nil(); r->meth = m;
+    r->yields_pair = TRUE; return sp_enum_inherit_size(r, e); }
 }
 sp_Enumerator *sp_Enumerator_new_gen(void (*gen)(sp_Fiber *), void *cap, sp_RbVal size) {SP_GC_ROOT_RBVAL(size);
   sp_Enumerator *e = (sp_Enumerator *)sp_gc_alloc(sizeof(sp_Enumerator), NULL, sp_Enumerator_scan);
@@ -5186,8 +5194,16 @@ static sp_RbVal sp_enum_bsearch_next(sp_Enumerator *e) {
 }
 /* What a materialized Enumerator's each returns, StopIteration#result at
    its end: its source, or a blockless each_with_object's memo */
+sp_RbVal sp_enum_value_walk_stop(sp_Enumerator *e, int *ok);   /* sp_poly_cold.c */
 static sp_RbVal sp_enum_each_value(sp_Enumerator *e) {
   if (e->meth && !strcmp(e->meth, "each_with_object")) return e->gen_result;
+  /* a walk answering by its block's values: the walk with each value nil */
+  { int ok = 0; sp_RbVal r = sp_enum_value_walk_stop(e, &ok); if (ok) return r; }
+  /* an Enumerator's each_with_index or with_index: what that Enumerator's
+     each answers */
+  if (e->meth && (!strcmp(e->meth, "each_with_index") || !strncmp(e->meth, "with_index", 10)) &&
+      e->source.tag == SP_TAG_OBJ && e->source.cls_id == SP_BUILTIN_ENUMERATOR && e->source.v.p)
+    return sp_enum_each_value((sp_Enumerator *)e->source.v.p);
   return e->source;
 }
 sp_RbVal sp_enum_next_item(sp_Enumerator *e) {SP_GC_ROOT(e);
@@ -5653,11 +5669,20 @@ sp_RbVal sp_signal_trap(sp_RbVal sig, sp_RbVal handler) {SP_GC_ROOT_RBVAL(sig);S
      (sp_trap_default_name), and EXIT nil (#2839) */
   const char *dflt = no == 0 ? NULL : sp_trap_default_name(no);
   sp_Proc *pp = (sp_Proc *)sp_trap_proc[no];
+  /* a signal the program has not trapped that the process started with
+     ignored (nohup, a job a shell runs in the background) reads "IGNORE",
+     as CRuby's does: the runtime left it ignored (sp_sig_install_defaults) */
+  const char *untouched = NULL;
+  if (no != 0 && !pp && !sp_trap_state[no]) {
+    struct sigaction o;
+    if (sigaction(no, NULL, &o) == 0 && o.sa_handler == SIG_IGN) untouched = (&("\xff" "IGNORE")[1]);
+  }
   sp_RbVal prev = sp_trap_state[no] == sp_trap_exit_state ? sp_box_str_fresh(sp_trap_exit_state)
                 : sp_trap_state[no] == sp_trap_nil_state ? sp_box_nil()
                 : pp && sp_trap_method_given[no] ? sp_box_obj(sp_proc_bound_method(pp), SP_BUILTIN_METHOD)
                 : pp ? sp_box_proc(pp)
                 : sp_trap_state[no] ? sp_box_str_fresh(sp_trap_state[no])
+                : untouched ? sp_box_str_fresh(untouched)
                 : dflt ? sp_box_str_fresh(dflt)
                 : sp_box_nil();
   SP_GC_ROOT_RBVAL(prev);
@@ -6838,6 +6863,58 @@ sp_PolyArray *sp_encoding_list(void) {
   for (int i = 0; sp_encoding_list_names[i]; i++)
     sp_PolyArray_push(a, sp_box_encoding((sp_Encoding){ sp_encoding_list_names[i] }));
   return a;
+}
+/* Encoding#names, Encoding.name_list and Encoding.aliases, as CRuby 4.0
+   lists them: the names and aliases in CRuby's order (sp_encoding_names),
+   then the special names, "locale" (UTF-8), "external" and "filesystem"
+   (the default external) and "internal" (the default internal, when one is
+   set) */
+static const char *const sp_enc_special_names[] = { "locale", "external", "filesystem", "internal" };
+static const char *sp_enc_special_target(int k) {
+  return k == 0 ? "UTF-8" : k < 3 ? sp_enc_default_ext : sp_enc_default_int;
+}
+static sp_strelem sp_enc_name_elem(const char *n) {
+  return sp_String_new_shared(sp_str_dup_external(n));
+}
+sp_StrArray *sp_encoding_names_of(sp_RbVal e) {
+  sp_StrArray *a = sp_StrArray_new();
+  SP_GC_ROOT(a);
+  const char *n = e.tag == SP_TAG_ENCODING ? e.v.s : NULL;
+  if (!n) return a;
+  sp_StrArray_push_e(a, sp_enc_name_elem(n));
+  for (int i = 0; sp_encoding_names[i][0]; i++)
+    if (!strcmp(sp_encoding_names[i][1], n) && strcmp(sp_encoding_names[i][0], n))
+      sp_StrArray_push_e(a, sp_enc_name_elem(sp_encoding_names[i][0]));
+  for (int k = 0; k < 4; k++) {
+    const char *t = sp_enc_special_target(k);
+    if (t && !strcmp(t, n)) sp_StrArray_push_e(a, sp_enc_name_elem(sp_enc_special_names[k]));
+  }
+  return a;
+}
+sp_StrArray *sp_encoding_name_list(void) {
+  sp_StrArray *a = sp_StrArray_new();
+  SP_GC_ROOT(a);
+  for (int i = 0; sp_encoding_names[i][0]; i++) sp_StrArray_push_e(a, sp_enc_name_elem(sp_encoding_names[i][0]));
+  for (int k = 0; k < 4; k++) sp_StrArray_push_e(a, sp_enc_name_elem(sp_enc_special_names[k]));
+  return a;
+}
+sp_StrStrHash *sp_encoding_aliases(void) {
+  sp_StrStrHash *h = sp_StrStrHash_new();
+  SP_GC_ROOT(h);
+  for (int i = 0; sp_encoding_names[i][0]; i++) {
+    if (!strcmp(sp_encoding_names[i][0], sp_encoding_names[i][1])) continue;
+    const char *k = sp_str_dup_external(sp_encoding_names[i][0]);
+    SP_GC_ROOT(k);
+    sp_StrStrHash_set_e(h, k, sp_enc_name_elem(sp_encoding_names[i][1]));
+  }
+  for (int k = 0; k < 4; k++) {
+    const char *t = sp_enc_special_target(k);
+    if (!t) continue;
+    const char *kn = sp_str_dup_external(sp_enc_special_names[k]);
+    SP_GC_ROOT(kn);
+    sp_StrStrHash_set_e(h, kn, sp_enc_name_elem(t));
+  }
+  return h;
 }
 /* force_encoding with an Encoding or a name known only at run time: 1 for
    ASCII-8BIT, 0 for UTF-8 or US-ASCII, -1 for an encoding spinel has no tag
@@ -8200,6 +8277,20 @@ sp_Exception *sp_signal_exc_new(sp_RbVal sig) {SP_GC_ROOT_RBVAL(sig);
    message carries, with or without SIG, or a number, for an object the
    program made another way. */
 int sp_exc_signal_of(const char *cls, const char *msg, void *ending) {
+  /* An Errno::EPIPE a write to STDOUT raised ends the program by SIGPIPE,
+     as CRuby's does: its rb_sys_fail_on_write marks the exception a write
+     to STDOUT raises with the signal, and rb_ec_cleanup re-raises it, so a
+     program whose reader is gone (`prog | head`) ends as the reader's end
+     ends any writer, with no report. The runtime's raise carries the class
+     and the message, so the mark is the STDOUT handle's path in the message
+     (sp_file_raise_errno): a re-raise keeps it, and a STDOUT reopened onto
+     another handle writes under that handle's path, as CRuby's reopen
+     drops the mark. */
+  if (!strcmp(cls, "Errno::EPIPE")) {
+    const char *t = msg && sp_cmsg_p(msg) ? msg + SP_CMSG_HDR : msg;
+    const char *at = t ? strstr(t, " @ ") : NULL;
+    return at && !strcmp(at + 3, "write - <STDOUT>") ? SIGPIPE : 0;
+  }
   if (strcmp(cls, "SignalException") && strcmp(cls, "Interrupt")) return 0;
   sp_Exception *e = (sp_Exception *)ending;
   if (e && e->xkey.tag == SP_TAG_INT && sp_signal_signame(e->xkey.v.i)) return (int)e->xkey.v.i;

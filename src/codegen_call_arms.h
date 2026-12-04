@@ -32,6 +32,12 @@ int emit_call_reflection_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
 int emit_call_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv);
 int emit_call_new_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv);
 int emit_call_class_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv);
+/* The name a class-value dispatch's NoMethodError names for call id of `name`: the written one where the
+   desugar sent the call to method_missing (desugar_missing_cvalue_calls), whose BasicObject arm raises for it */
+const char *cls_value_raise_name(const NodeTable *nt, int id, const char *name);
+/* A call on a constant naming a class of the program that nothing answers: CRuby's NoMethodError at run time,
+   once its receiver and arguments are evaluated; 0 (nothing emitted) for any other call */
+int emit_call_const_cmethod_unanswered(Compiler *c, int id, Buf *b);
 void emit_class_value_constants(Compiler *c, const char *cv, int inherit, Buf *b);
 void emit_class_value_cvars(Compiler *c, const char *cv, Buf *b);
 int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv);
@@ -465,6 +471,8 @@ int emit_method_obj_on_constant(Compiler *c, int id, int recv, const char *sym, 
 int method_obj_of_native_func(Compiler *c, int recv, const char *sym);
 const char *emit_method_thunk(Compiler *c, int mi, int recv_bound, int self_cls, int *out_min, int *out_max);
 int emit_method_tramp_fn(Compiler *c, Scope *tm, int shift, const char *fname, int boxed_src, int self_cls, int *out_min, int *out_max);
+const char *emit_method_dsend_entry(Compiler *c, int mi, int *out_min, int *out_max);
+const char *emit_method_dsend_entry_cls(Compiler *c, int mi, int cls, int *out_min, int *out_max);
 int method_legacy_int_abi(Compiler *c, int mi, int recv_bound, char *out_sig, size_t sigcap, int *out_fixed, int *out_rest, int *out_ret);
 int method_node_recv_class(Compiler *c, int recv, int dflt);
 int method_poly_abi(Compiler *c, int mi, int recv_bound, int *out_fixed, int *out_ret);

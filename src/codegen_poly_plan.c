@@ -7,8 +7,15 @@
 #include "codegen_poly.h"
 #include "repr.h"
 #include "call_plan.h"
-#include "share.h"
 #include "codegen_call_arms.h"
+
+/* The name the C struct of class k's self goes by in a dispatch arm (sp_<name>):
+   its C name, but the runtime's own Random for a reopening of Random, whose
+   methods take an sp_Random * (emit_method_self_ctype) where its C name,
+   u_Random, names no type. */
+static const char *poly_arm_struct_name(Compiler *c, int k) {
+  return sp_streq(c->classes[k].name, "Random") ? "Random" : c->classes[k].c_name;
+}
 
 /* ---- --plan-check: the arms one emitted switch wrote ----
    A frame per switch being written; a nested dispatch (an argument's
@@ -29,9 +36,10 @@ void emit_penum_kind_test(Buf *b, int tv) {
                 "_t%d.cls_id == SP_BUILTIN_FLOAT_RANGE)",
              tv, tv, tv, tv, tv, tv, tv);
 }
-/* (codegen_internal.h) an Array subclass instance is boxed as its Array:
-   one whose class answers `name` itself keys the dispatch to its own arm
-   (emit_poly_dispatch_key_top), so the builtin arm leaves it alone */
+/* (codegen_internal.h) an Array (or Hash) subclass instance is boxed as its
+   Array (or Hash): one whose class answers `name` itself keys the dispatch
+   to its own arm (emit_poly_dispatch_key_top), so the builtin arm, a block
+   walk over the container included, leaves it alone */
 void emit_arysub_own_name_exclusions(Compiler *c, int id, const char *name, Buf *b, int tv) {
   if (!name || !program_has_arysub(c)) return;
   for (int k = 0; k < c->nclasses; k++)
@@ -438,7 +446,8 @@ static void emit_poly_user_arm0(Compiler *c, int id, const char *name, TyKind re
     /* A reopened primitive (Integer/Float/String/Symbol) method takes the
        unboxed value, not a struct pointer -- read the matching union field
        instead of casting .v.p to a non-existent sp_<Prim> struct. */
-    const char *_dcn = c->classes[defcls].c_name;
+    /* (a reopened Random is the runtime's sp_Random: its class's C name, u_Random, names no type) */
+    const char *_dcn = poly_arm_struct_name(c, defcls);
     char _dself[320];
     int _dstruct = 0;   /* the receiver is a struct pointer in .v.p */
     if (sp_streq(_dcn, "Integer")) snprintf(_dself, sizeof _dself, "_t%d.v.i", tv);
@@ -888,7 +897,7 @@ static void emit_poly_user_arm_call(Compiler *c, int id, const PolyUserArgs *U, 
      pointer -- read the matching union field instead of casting .v.p to
      a non-existent sp_<Prim> struct (#4219), as the zero-arg dispatch's
      arm already does. */
-  { const char *_dcn2 = c->classes[defcls].c_name;
+  { const char *_dcn2 = poly_arm_struct_name(c, defcls);
     if (sp_streq(_dcn2, "Integer"))
       snprintf(self_arg, sizeof self_arg, "_t%d.v.i", tv);
     else if (sp_streq(_dcn2, "Numeric"))
@@ -2967,11 +2976,12 @@ int emit_poly_defaults0(Compiler *c, int id, int recv, const char *name, const P
   }
   /* a boxed Thread's #name and #report_on_exception, beside a user class's
      own and the other builtins that answer name (a Class, a Symbol) */
-  if (argc == 0 && nt_ref(nt, id, "block") < 0 && (sp_streq(name, "name") || sp_streq(name, "report_on_exception"))) {
+  if (argc == 0 && nt_ref(nt, id, "block") < 0 && (sp_streq(name, "name") || sp_streq(name, "report_on_exception") || sp_streq(name, "abort_on_exception"))) {
     if (g_plan_check) pa_observe(PA_BUILTIN, PA_KEY_BUILTIN + PB_N_THREAD_READER, -1, TY_UNKNOWN, PC_SAME);
     int is_name = sp_streq(name, "name");
     char tv2[96];
-    snprintf(tv2, sizeof tv2, is_name ? "sp_Thread_get_name((sp_thread *)_t%d.v.p)" : "sp_Thread_get_report((sp_thread *)_t%d.v.p)", tv);
+    snprintf(tv2, sizeof tv2, "%s((sp_thread *)_t%d.v.p)",
+             is_name ? "sp_Thread_get_name" : sp_streq(name, "abort_on_exception") ? "sp_Thread_get_abort" : "sp_Thread_get_report", tv);
     buf_printf(b, " case SP_BUILTIN_THREAD: _t%d = ", tr);
     if (ret == TY_POLY) { if (is_name) buf_puts(b, tv2); else emit_boxed_text(c, TY_BOOL, tv2, b); }
     else if (!is_name && ret == TY_BOOL) buf_puts(b, tv2);

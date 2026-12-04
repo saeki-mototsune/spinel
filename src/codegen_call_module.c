@@ -289,13 +289,11 @@ static void emit_file_open_enc(Compiler *c, const FileOpenSite *s, Buf *b) {
 }
 
 int emit_call_file_dir_time_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv) {
+  int rcore = const_recv_core_class(c, recv);
   /* File class methods -> runtime helpers (the runtime has long carried
      these; only the dispatch was missing). FileTest shares File's predicate
      surface (#2819). */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode &&
-      key_name(c, recv) &&
-      (sp_streq(key_name(c, recv), "File") ||
-       sp_streq(key_name(c, recv), "FileTest"))) {
+  if (rcore == CORE_FILE || rcore == CORE_FILETEST) {
     if ((sp_streq(name, "basename") || sp_streq(name, "dirname") || sp_streq(name, "extname")) && argc == 1) {
       /* the path argument must reach sp_file_* as a const char*; emit_path_expr
          coerces a poly / nullable-string path so it does not pass an sp_RbVal
@@ -664,7 +662,7 @@ int emit_call_file_dir_time_arms(Compiler *c, int id, Buf *b, const NodeTable *n
       buf_printf(b, "; !sp_file_directory(_t%d) && sp_file_exist(_t%d); })", tfp, tfp); return 1;
     }
     if ((sp_streq(name, "delete") || sp_streq(name, "unlink")) &&
-        (argc >= 1 || sp_streq(nt_str(nt, recv, "name"), "File"))) {
+        (argc >= 1 || rcore == CORE_FILE)) {
       if (argc == 1 && nt_kind(nt, argv[0]) == NK_SplatNode) {
         buf_puts(b, "sp_file_delete_splat("); emit_boxed(c, argv[0], b); buf_puts(b, ")");
         return 1;
@@ -893,8 +891,7 @@ int emit_call_file_dir_time_arms(Compiler *c, int id, Buf *b, const NodeTable *n
      and a user object is asked for its #to_path. The emitter is the identity
      for a value already typed String, so it costs nothing where inference
      succeeded. */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode &&
-      key_name(c, recv) && sp_streq(key_name(c, recv), "Dir")) {
+  if (rcore == CORE_DIR) {
     if (sp_streq(name, "for_fd") && argc == 1) {
       buf_puts(b, "sp_Dir_for_fd("); emit_int_expr(c, argv[0], b); buf_puts(b, ")");
       return 1;
@@ -1113,8 +1110,7 @@ int emit_call_file_dir_time_arms(Compiler *c, int id, Buf *b, const NodeTable *n
   }
 
   /* Time class constructors */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode &&
-      key_name(c, recv) && sp_streq(key_name(c, recv), "Time")) {
+  if (rcore == CORE_TIME) {
     if ((sp_streq(name, "now") || sp_streq(name, "new")) && argc == 0) { buf_puts(b, "sp_time_now()"); return 1; }
     /* Time.now(in: zone): the current instant in the zone the keyword names,
        read as Time.at's `in:` is. With no arm here the call fell through to
@@ -1167,12 +1163,12 @@ int emit_call_file_dir_time_arms(Compiler *c, int id, Buf *b, const NodeTable *n
         return 1;
       }
       /* a poly argument (`Time.at(x)` where x is a heterogeneous/nullable
-         numeric) reaches sp_time_at_int's sp_int slot: coerce it. A boxed
-         float is understood by sp_poly_to_f, so route poly through the float
-         ctor (which also accepts an integral value). */
+         numeric) is read by what it holds: an Integer and a Rational
+         exactly, which a Float would not keep past 2**53 or to the
+         nanosecond */
       if (ar.kind == RK_BOXED) {
-        buf_puts(b, "sp_time_at_float(sp_poly_to_f("); emit_expr(c, argv[0], b);
-        buf_puts(b, "))");
+        buf_puts(b, "sp_time_at_poly("); emit_expr(c, argv[0], b);
+        buf_puts(b, ")");
         return 1;
       }
       if (at != TY_INT && at != TY_FLOAT && at != TY_BIGINT && at != TY_UNKNOWN) {
@@ -1219,7 +1215,7 @@ int emit_call_file_dir_time_arms(Compiler *c, int id, Buf *b, const NodeTable *n
         buf_printf(b, "; sp_time_at_div(_t%d.num, _t%d.den); })", trq, trq);
       }
       else if (sr.kind == RK_BOXED || st == TY_UNKNOWN) {
-        buf_puts(b, "sp_time_at_float(sp_poly_to_f("); emit_boxed(c, argv[0], b); buf_puts(b, "))");
+        buf_puts(b, "sp_time_at_poly("); emit_boxed(c, argv[0], b); buf_puts(b, ")");
       }
       else { buf_puts(b, "sp_time_at_int("); emit_int_expr(c, argv[0], b); buf_puts(b, ")"); }
       buf_puts(b, ";");
@@ -1265,6 +1261,31 @@ int emit_call_file_dir_time_arms(Compiler *c, int id, Buf *b, const NodeTable *n
         return 1;
       }
     }
+    /* ...and a unit known only at run time (a Symbol read out of a value
+       of more than one type): its scale is the run time's, which raises
+       CRuby's ArgumentError for any other value. The three arguments run
+       in order before it. */
+    if (sp_streq(name, "at") && argc == 3 && nt_kind(nt, argv[2]) != NK_SymbolNode &&
+        !nt_is_hash_kind(nt_kind(nt, argv[2])) && nt_argv_kwh(nt, argv, argc) < 0 &&
+        !nt_argv_has_splat(nt, argv, argc)) {
+      Repr sr = repr_of(c, argv[0]), ur = repr_of(c, argv[1]);
+      int ts = ++g_tmp, tn = ++g_tmp, tm = ++g_tmp;
+      int num_f = ur.as_ty == TY_FLOAT || ur.as_ty == TY_RATIONAL || ur.kind == RK_BOXED || ur.as_ty == TY_UNKNOWN;
+      buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", ts);
+      if (sr.as_ty == TY_FLOAT) { buf_puts(b, "sp_time_at_float("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
+      else if (sr.kind == RK_BOXED || sr.as_ty == TY_UNKNOWN) { buf_puts(b, "sp_time_at_float(sp_poly_to_f("); emit_boxed(c, argv[0], b); buf_puts(b, "))"); }
+      else { buf_puts(b, "sp_time_at_int("); emit_int_expr(c, argv[0], b); buf_puts(b, ")"); }
+      buf_printf(b, "; %s _t%d = ", num_f ? "double" : "int64_t", tn);
+      if (ur.as_ty == TY_FLOAT && ur.kind != RK_BOXED) emit_expr(c, argv[1], b);
+      else if (ur.as_ty == TY_RATIONAL && ur.kind != RK_BOXED) { buf_puts(b, "sp_rational_to_f("); emit_expr(c, argv[1], b); buf_puts(b, ")"); }
+      else if (num_f) { buf_puts(b, "sp_poly_to_f("); emit_boxed(c, argv[1], b); buf_puts(b, ")"); }
+      else { buf_puts(b, "(int64_t)("); emit_int_expr(c, argv[1], b); buf_puts(b, ")"); }
+      buf_printf(b, "; int64_t _t%d = sp_time_unit_nsec(", tm);
+      emit_boxed(c, argv[2], b);
+      buf_printf(b, "); _t%d = sp_time_add_nsec(_t%d, (int64_t)(_t%d * %s_t%d)); _t%d; })",
+                 ts, ts, tn, num_f ? "(double)" : "", tm, ts);
+      return 1;
+    }
     /* Time.at(sec, usec): the second positional argument is microseconds
        (no unit keyword). tv_nsec = usec * 1000. (#2646) */
     if (sp_streq(name, "at") && argc == 2 &&
@@ -1274,7 +1295,7 @@ int emit_call_file_dir_time_arms(Compiler *c, int id, Buf *b, const NodeTable *n
       int ts = ++g_tmp;
       buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", ts);
       if (st == TY_FLOAT) { buf_puts(b, "sp_time_at_float("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
-      else if (st_repr.kind == RK_BOXED || st == TY_UNKNOWN) { buf_puts(b, "sp_time_at_float(sp_poly_to_f("); emit_boxed(c, argv[0], b); buf_puts(b, "))"); }
+      else if (st_repr.kind == RK_BOXED || st == TY_UNKNOWN) { buf_puts(b, "sp_time_at_poly("); emit_boxed(c, argv[0], b); buf_puts(b, ")"); }
       else { buf_puts(b, "sp_time_at_int("); emit_int_expr(c, argv[0], b); buf_puts(b, ")"); }
       buf_printf(b, "; _t%d = sp_time_add_nsec(_t%d, (int64_t)(", ts, ts);
       TyKind ut = repr_of(c, argv[1]).as_ty;
@@ -1428,18 +1449,17 @@ int emit_io_select(Compiler *c, int argc, const int *argv, Buf *b) {
 
 int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv) {
   /* StringIO is a native-bound package class; .open is Ruby in the package. */
+  int rcore = const_recv_core_class(c, recv);
 
   /* Encoding.find(name) with a name known only at run time (a literal one is
      the constant it names, desugar_encoding_queries) */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode && argc == 1 &&
-      sp_streq(name, "find") && nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Encoding")) {
+  if (rcore == CORE_ENCODING && argc == 1 && sp_streq(name, "find")) {
     buf_puts(b, "sp_encoding_find("); emit_boxed(c, argv[0], b); buf_puts(b, ")");
     return 1;
   }
   /* Encoding.default_external / default_internal in a program that assigns
      one (desugar_encoding_queries folds the others), and the assignments */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode &&
-      nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Encoding")) {
+  if (rcore == CORE_ENCODING) {
     int ext = !strncmp(name, "default_external", 16), in = !strncmp(name, "default_internal", 16);
     if ((ext || in) && argc == 0 && !name[16]) {
       buf_printf(b, "sp_encoding_default_%s()", ext ? "external" : "internal");
@@ -1453,21 +1473,24 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
   }
   /* Encoding.compatible?(a, b): the encoding their concatenation would take,
      or nil (sp_encoding_compatible) */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode && argc == 2 &&
-      sp_streq(name, "compatible?") && nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Encoding") &&
-      !nt_argv_has_splat(nt, argv, argc)) {
+  if (rcore == CORE_ENCODING && argc == 2 &&
+      sp_streq(name, "compatible?") && !nt_argv_has_splat(nt, argv, argc)) {
     buf_puts(b, "sp_encoding_compatible("); emit_boxed(c, argv[0], b); buf_puts(b, ", "); emit_boxed(c, argv[1], b); buf_puts(b, ")");
     return 1;
   }
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode && argc == 0 &&
-      sp_streq(name, "list") && nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Encoding")) {
+  if (rcore == CORE_ENCODING && argc == 0 && sp_streq(name, "list")) {
     buf_puts(b, "sp_encoding_list()");
+    return 1;
+  }
+  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode && argc == 0 &&
+      (sp_streq(name, "name_list") || sp_streq(name, "aliases")) &&
+      nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "Encoding")) {
+    buf_puts(b, sp_streq(name, "aliases") ? "sp_encoding_aliases()" : "sp_encoding_name_list()");
     return 1;
   }
 
   /* GC module methods */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode &&
-      key_name(c, recv) && sp_streq(key_name(c, recv), "GC")) {
+  if (rcore == CORE_GC) {
     if (sp_streq(name, "start") && argc == 0) { buf_puts(b, "(sp_gc_collect_request(), (sp_int)0)"); return 1; }
     /* GC.start(full_mark:, immediate_mark:, immediate_sweep:): one collector,
        one kind of collection -- the options are hints, their values
@@ -1536,8 +1559,7 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
   }
 
   /* Process module methods */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode &&
-      key_name(c, recv) && sp_streq(key_name(c, recv), "Process")) {
+  if (rcore == CORE_PROCESS) {
     if (sp_streq(name, "pid") && argc == 0) { buf_puts(b, "((sp_int)getpid())"); return 1; }
     if (sp_streq(name, "times") && argc == 0) { buf_puts(b, "sp_process_times()"); return 1; }
     if (sp_streq(name, "ppid") && argc == 0) { buf_puts(b, "sp_process_ppid()"); return 1; }
@@ -1651,9 +1673,7 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
   }
 
   /* Integer.sqrt(n) -> integer square root (exact, Newton's method) */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode &&
-      key_name(c, recv) && sp_streq(key_name(c, recv), "Integer") &&
-      sp_streq(name, "sqrt") && argc == 1) {
+  if (rcore == CORE_INTEGER && sp_streq(name, "sqrt") && argc == 1) {
     if (repr_of(c, argv[0]).big) {
       buf_puts(b, "sp_bigint_isqrt("); emit_expr(c, argv[0], b); buf_puts(b, ")");  /* (#2420) */
       return 1;
@@ -1671,8 +1691,7 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
   }
 
   /* Marshal (Phase 1): dump a value to a binary String, load one back as poly */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode &&
-      key_name(c, recv) && sp_streq(key_name(c, recv), "Marshal")) {
+  if (rcore == CORE_MARSHAL) {
     if (sp_streq(name, "dump") && argc == 1) {
       buf_puts(b, "sp_marshal_dump("); emit_boxed(c, argv[0], b); buf_puts(b, ")");
       return 1;
@@ -1710,8 +1729,7 @@ else {
      (sp_warning_*, lib/sp_cold.c), so a program can silence or re-enable
      a category at run time and Kernel#warn's `category:` gate reads the
      same flags. */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode &&
-      key_name(c, recv) && sp_streq(key_name(c, recv), "Warning")) {
+  if (rcore == CORE_WARNING) {
     /* the category argument as a C string: a literal symbol becomes a string
        literal; a symbol-typed expression resolves through the symbol table;
        another expression is boxed and read by sp_warning_cat_name, which
@@ -1758,8 +1776,7 @@ else {
   }
 
   /* Math module functions -> C math.h equivalents */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode &&
-      key_name(c, recv) && sp_streq(key_name(c, recv), "Math")) {
+  if (rcore == CORE_MATH) {
     /* 1-arg functions */
     /* Domain-restricted functions route through sp_math_* wrappers that
        raise Math::DomainError on out-of-domain input (CRuby parity); the
@@ -1779,7 +1796,7 @@ else {
     else if (sp_streq(name, "atanh")) cfn = "sp_math_atanh";
     else if (sp_streq(name, "exp"))   cfn = "exp";
     else if (sp_streq(name, "sqrt"))  cfn = "sp_math_sqrt";
-    else if (sp_streq(name, "cbrt"))  cfn = "cbrt";
+    else if (sp_streq(name, "cbrt"))  cfn = "sp_math_cbrt";
     /* expm1/log1p keep their precision near zero, where exp(x)-1 and log(1+x)
        cancel away most of the significant digits */
     else if (sp_streq(name, "expm1")) cfn = "expm1";
@@ -1923,9 +1940,7 @@ else {
   }
 
   /* Dir.exist? -> directory test; Dir.exists? was removed in Ruby 4.0 (#2780) */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode &&
-      key_name(c, recv) && sp_streq(key_name(c, recv), "Dir") &&
-      (is_exist_alias(name)) && argc == 1) {
+  if (rcore == CORE_DIR && (is_exist_alias(name)) && argc == 1) {
     if (sp_streq(name, "exists?")) {
       buf_puts(b, "({ (void)("); emit_expr_for_effect(c, argv[0], b);
       buf_puts(b, "); sp_raise_cls(\"NoMethodError\", \"undefined method 'exists?' for class Dir\"); (sp_bool)0; })");
@@ -2007,8 +2022,8 @@ int emit_tcp_connect_timeout(Compiler *c, int argc, const int *argv, Buf *b) {
 int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv) {
   /* Thread class methods: Thread.current / Thread.pass (recv is the Thread
      constant). Handled before the Class.new dispatch since they are not `new`. */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode) {
-    const char *tcn = key_name(c, recv);
+  const char *tcn = recv >= 0 ? const_recv_builtin_name(c, recv) : NULL;
+  if (tcn) {
     /* IO.popen is not implemented: refused at compile time, as an
        unsupported API is, rather than a NoMethodError the first time the
        line runs (#7199). A program's own IO.popen is its own. */
@@ -2543,12 +2558,22 @@ int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable 
       buf_puts(b, "(sp_Thread_stop(), sp_box_nil())"); return 1;
     }
     if (tcn && sp_streq(tcn, "Thread") && sp_streq(name, "report_on_exception=") && argc == 1) {
-      buf_puts(b, "sp_Thread_set_report_default(");
-      emit_coerce(c, argv[0], TY_BOOL, CO_CONVERT, "Thread.report_on_exception=", b);
-      buf_puts(b, ")"); return 1;
+      /* the flag from the argument's truth, and the argument as the value */
+      int tv = ++g_tmp;
+      buf_printf(b, "({ sp_RbVal _t%d = ", tv); emit_boxed(c, argv[0], b);
+      buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_Thread_set_report_default(sp_poly_truthy(_t%d)); _t%d; })", tv, tv, tv); return 1;
     }
     if (tcn && sp_streq(tcn, "Thread") && sp_streq(name, "report_on_exception") && argc == 0) {
       buf_puts(b, "sp_Thread_get_report_default()"); return 1;
+    }
+    if (tcn && sp_streq(tcn, "Thread") && sp_streq(name, "abort_on_exception=") && argc == 1) {
+      /* the flag from the argument's truth, and the argument as the value */
+      int tv = ++g_tmp;
+      buf_printf(b, "({ sp_RbVal _t%d = ", tv); emit_boxed(c, argv[0], b);
+      buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_Thread_set_abort_default(sp_poly_truthy(_t%d)); _t%d; })", tv, tv, tv); return 1;
+    }
+    if (tcn && sp_streq(tcn, "Thread") && sp_streq(name, "abort_on_exception") && argc == 0) {
+      buf_puts(b, "sp_Thread_get_abort_default()"); return 1;
     }
   }
   return 0;
@@ -2607,8 +2632,8 @@ int emit_call_enum_random_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
 
   /* Random class methods: Random.rand(n) / Random.rand / Random.bytes(n)
      share a lazily-seeded default instance. */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode &&
-      key_name(c, recv) && sp_streq(key_name(c, recv), "Random")) {
+  int ercore = const_recv_core_class(c, recv);
+  if (ercore == CORE_RANDOM) {
     if (sp_streq(name, "rand")) {
       if (argc >= 1 && repr_of(c, argv[0]).as_ty == TY_FLOAT) {
         buf_puts(b, "sp_Random_rand_float_bound(sp_random_default_get(), ");
@@ -2670,9 +2695,7 @@ int emit_call_enum_random_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
      keywords: the keyword hash, the last argument, is checked at run time
      (sp_enum_product_kw_check), so a `**h` and a String key are named as
      CRuby names them. */
-  if (recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode &&
-      key_name(c, recv) && sp_streq(key_name(c, recv), "Enumerator") &&
-      sp_streq(name, "product")) {
+  if (ercore == CORE_ENUMERATOR && sp_streq(name, "product")) {
     int tf = ++g_tmp;
     buf_printf(b, "({ sp_PolyArray *_t%d = sp_PolyArray_new(); SP_GC_ROOT(_t%d);", tf, tf);
     for (int i = 0; i < argc; i++) {

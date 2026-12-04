@@ -17,6 +17,7 @@
 #define SPINEL_NODE_TABLE_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -48,49 +49,74 @@ NT_INLINE int nt_key_eq(const char *a, const char *b) {
    replaced and the one it set, or cut when either did not fit. */
 typedef struct { char from[32], to[32]; unsigned char cut; } NtRename;
 #define NT_RENAME_LOG 64
+/* Interned AST symbol identifier owned by a NodeTable (0 = absent/none,
+   1..sym_count = arena-backed NUL-terminated strings with exact byte lengths).
+   Seeded directly from Prism's pm_constant_pool_t during parsing so repeated
+   identifiers bypass hashing/malloc and carry O(1) integer identity. */
+typedef uint32_t SpSymId;
+#define SP_SYM_NONE ((SpSymId)0)
+
 /* An open temporary string swap made by nt_node_swap_str, popped by
    nt_node_restore_str. Indices that track (version - str_swap_ver) can skip
    full rebuilds once nstr_swaps returns to 0, or inspect only the open swaps
    while one is active. */
-typedef struct { int id; const char *key; const char *old_val; const char *new_val; } NtStrSwap;
+typedef struct {
+  int id;
+  const char *key;
+  const char *old_val;
+  const char *new_val;
+  SpSymId old_sym;
+  unsigned char old_pooled;
+} NtStrSwap;
 #define NT_STR_SWAPS_MAX 16
 typedef struct { const char *key; unsigned disc; unsigned char pooled; char *val; size_t val_len; } SpStrField;
 typedef struct { const char *key; unsigned disc; long long val; }    SpIntField;
 typedef struct { const char *key; unsigned disc; int ref; }          SpRefField;
 typedef struct { const char *key; unsigned disc; int *ids; int n; }  SpArrField;
 
+/* Hot inline integer presence bits in SpNode.himask. */
+#define NT_HI_DECL   (1u << 0)  /* SpNode.decl holds "decl" */
+#define NT_HI_DEPTH  (1u << 1)  /* SpNode.depth holds "depth" (when 0..255) */
+#define NT_HI_VALUE  (1u << 2)  /* SpNode.hval holds "value" */
+#define NT_HI_FLAGS  (1u << 3)  /* SpNode.hval holds "flags" */
+
 typedef struct {
+  SpStrField *s;
+  SpIntField *i;
+  SpRefField *r;
+  SpArrField *a;
   char *content;       /* F content, NULL if none */
-  /* the hottest string key ("name", >5,400 call sites and ~85% of string
-     fields), held inline instead of heap-allocating SpStrField[4]; NULL
-     when absent. */
-  char *name;
-  size_t name_len;
-  SpStrField *s; int ns, cs;
-  SpIntField *i; int ni, ci;
+  long long hval;      /* inline hot int slot: "value" or "flags" (per himask) */
   /* the four position ints nearly every node has (node_line, node_file,
-     node_col, node_bi: nt_pos_slot), held here instead of among i: as
-     fields they were 3.2 of a node's 3.7 ints, each with its own copy of
-     the key, a third of the table's bytes. posmask bit k: slot k is set */
-  int pos[4]; unsigned char posmask;
-  /* packed Prism call flags and call-visibility flags (bits 0..5: boolean int
-     fields, cmask tracks which were set for nt_int default and nt_dump;
-     bits 6..7 mirror presence of "vis_enforce" and "send_blind" string fields).
-     kind is the node's NodeKind directly (0 = NK_NONE; names live statically
-     in sp_kind_names[], so no heap-allocated type string is stored). */
-  unsigned char cflags, cmask, kind, pm_flags;
+     node_col, node_bi: nt_pos_slot), held here instead of among i.
+     posmask bit k: slot k is set */
+  int pos[4];
   /* the six hottest ref keys (receiver, arguments, block, body, statements,
      value: nt_hot_ref_slot), held inline instead of heap-allocating
      SpRefField entries; rmask bit k says slot k is set, and hpos[k] records
      its 0-based insertion index among all refs (hot + cold) so iteration
      preserves exact field insertion order. */
-  unsigned char rmask;
-  unsigned char hpos[6];
-  unsigned char name_pooled;
   int href[6];
-  SpRefField *r; int nr, cr;
-  SpArrField *a; int na, ca;
+  /* the hottest string key ("name", >5,400 call sites and ~85% of string
+     fields), held inline as an interned SpSymId (SP_SYM_NONE when absent). */
+  SpSymId name_sym;
+  /* inline "decl" scope node id (valid when himask & NT_HI_DECL). */
+  int decl;
+  unsigned short ns, cs;
+  unsigned short ni, ci;
+  unsigned short nr, cr;
+  unsigned short na, ca;
+  /* packed Prism call/literal/desugar boolean int flags (bits 0..13, tracked
+     in cmask for nt_int default and nt_dump; bits 14..15 mirror presence of
+     "vis_enforce" and "send_blind" string fields). */
+  unsigned short cflags, cmask;
+  unsigned char posmask, himask, kind, pm_flags, rmask, depth;
+  unsigned char hpos[6];
 } SpNode;
+/* 128 bytes with 64-bit pointers; a 32-bit target's pointers make it smaller,
+   so there it only has to fit in the same two cache lines. */
+_Static_assert(sizeof(void *) == 8 ? sizeof(SpNode) == 128 : sizeof(SpNode) <= 128,
+               "SpNode fits in 2 cache lines (128 bytes)");
 
 /* Parse inputs for each closed autoload registration. The Compiler's copy
    adds the load record's slot and declaration ownership. */
@@ -164,6 +190,7 @@ typedef struct {
      version bumps. (version - str_swap_ver) is invariant across paired swaps. */
   NtStrSwap str_swaps[NT_STR_SWAPS_MAX];
   int nstr_swaps;
+  int str_swap_overflow;
   unsigned str_swap_ver;
   /* Bumped by every edit of a node, an int, ref or array field's included,
      which version leaves out. infer_type keeps an earlier query's answers
@@ -215,9 +242,16 @@ typedef struct {
   int nsplits;
   /* the name written for each slot a pass named (nt_slot_name, nt_set_local_name) */
   struct NtSlots *slots;
-  /* interned AST field-name keys and short string values (node_table.c), owned by and freed with the table */
-  struct NtKeyPool *key_pool;
-  struct NtKeyPool *val_pool;
+  /* arena-backed interned symbol table (node_table.c), owned by and freed
+     with the table. sym_cstr[sid] / sym_len[sid] are mirrored directly here
+     for O(1) inline lookup from SpSymId (0 = none, 1..sym_count). */
+  struct NtSymTable *syms;
+  const char *const *sym_cstr;
+  const size_t *sym_len;
+  int sym_count;
+  /* transient per-file Prism constant-id -> SpSymId cache during parse */
+  SpSymId *pm_sym_map;
+  size_t pm_sym_cap;
   /* the scopes the parse is flattening, outermost first (nt_build_scope_push): freed with the table */
   int *build_scope, nbuild_scope, cbuild_scope;
   /* how many times a call was marked to bind the builtin's own method
@@ -228,6 +262,11 @@ typedef struct {
      kept out of SpNode.i string-keyed int bags and carried across clone/swap/import */
   unsigned *pass_flags;
   int pass_flags_cap;
+  /* lazy dense per-node value-constant entity id (ConstId + 1, 0 = none),
+     seeded by elab_const_keys, carried across clone/swap/import, cleared on
+     node reset or name edit */
+  int *const_id;
+  int const_id_cap;
   /* Each node's parent, as an_parent_map answers it, kept up by the edits
      that move a child (nt_parents): par[ch] is the highest id that holds ch,
      and nref[ch] how many ref and array slots hold it. par_old holds the
@@ -603,8 +642,23 @@ static inline int nt_kind_iter_next(NtKindIter *it) {
 #define NT_PMF_STALE_ISTR       0x08u
 
 NodeTable *nt_new_table(void);
+SpSymId nt_sym_intern(NodeTable *nt, const char *s, size_t len);
+SpSymId nt_sym_lookup(const NodeTable *nt, const char *s, size_t len);
+static inline const char *nt_sym_cstr(const NodeTable *nt, SpSymId sym) {
+  return (sym && sym <= (SpSymId)nt->sym_count) ? nt->sym_cstr[sym] : NULL;
+}
+static inline size_t nt_sym_len(const NodeTable *nt, SpSymId sym) {
+  return (sym && sym <= (SpSymId)nt->sym_count) ? nt->sym_len[sym] : 0;
+}
+static inline SpSymId nt_name_sym(const NodeTable *nt, int id) {
+  NT_WORK();
+  if (id < 0 || id >= nt->count) return SP_SYM_NONE;
+  return nt->nodes[id].name_sym;
+}
 void nt_put_kind(NodeTable *nt, int id, NodeKind kind);
 void nt_put_pm_flags(NodeTable *nt, int id, unsigned flags);
+void nt_put_name_sym(NodeTable *nt, int id, SpSymId sym);
+void nt_put_str_sym(NodeTable *nt, int id, const char *key, SpSymId sym);
 void nt_put_str(NodeTable *nt, int id, const char *key, const char *val, size_t len);  /* copied */
 void nt_put_int(NodeTable *nt, int id, const char *key, long long val);
 void nt_put_ref(NodeTable *nt, int id, const char *key, int child);
@@ -684,6 +738,7 @@ void nt_node_set_type(NodeTable *nt, int id, const char *type);    /* retype in 
 void nt_node_reset(NodeTable *nt, int id, const char *type);
 void nt_node_reset_keep_loc(NodeTable *nt, int id, const char *type);
 void nt_node_set_str(NodeTable *nt, int id, const char *key, const char *val);
+void nt_node_set_name_sym(NodeTable *nt, int id, SpSymId sym);
 /* A temporary rename (an emitter re-entering under another spelling): the
    swap sets key to a copy of val and answers the string it held, NULL when
    the node had none, which the restore puts back. Neither, nor any other
@@ -798,7 +853,8 @@ NT_INLINE const char *nt_str(const NodeTable *nt, int id, const char *key) {
   if (nt_is_name_key(key)) {
     NT_WORK();
     if (id < 0 || id >= nt->count) return NULL;
-    return nt->nodes[id].name;
+    SpSymId sid = nt->nodes[id].name_sym;
+    return sid ? nt->sym_cstr[sid] : NULL;
   }
   return nt_str_d(nt, id, key, sp_field_disc(key));
 }
@@ -815,7 +871,8 @@ static inline size_t nt_str_len_d(const NodeTable *nt, int id, const char *key, 
 NT_INLINE size_t nt_str_len(const NodeTable *nt, int id, const char *key) {
   if (nt_is_name_key(key)) {
     if (id < 0 || id >= nt->count) return 0;
-    return nt->nodes[id].name_len;
+    SpSymId sid = nt->nodes[id].name_sym;
+    return sid ? nt->sym_len[sid] : 0;
   }
   return nt_str_len_d(nt, id, key, sp_field_disc(key));
 }
@@ -835,15 +892,24 @@ NT_INLINE int nt_pos_slot(const char *key) {
   if (nt_key_eq(key, "node_bi")) return 3;
   return -1;
 }
-#define NT_CF_IGNORE_VIS  (1u << 0)
-#define NT_CF_SAFE_NAV    (1u << 1)
-#define NT_CF_ATTR_WRITE  (1u << 2)
-#define NT_CF_VCALL       (1u << 3)
-#define NT_CF_DYN_ARM     (1u << 4)
-#define NT_CF_SELF_CALL   (1u << 5)
-#define NT_CF_VIS_ENFORCE (1u << 6)
-#define NT_CF_SEND_BLIND  (1u << 7)
-extern const char *const NT_CFLAG_KEYS[6];
+#define NT_CF_IGNORE_VIS      (1u << 0)
+#define NT_CF_SAFE_NAV        (1u << 1)
+#define NT_CF_ATTR_WRITE      (1u << 2)
+#define NT_CF_VCALL           (1u << 3)
+#define NT_CF_DYN_ARM         (1u << 4)
+#define NT_CF_SELF_CALL       (1u << 5)
+#define NT_CF_FZL             (1u << 6)
+#define NT_CF_SELF_MADE       (1u << 7)
+#define NT_CF_MADE_TO_A       (1u << 8)
+#define NT_CF_KERNEL_RECV     (1u << 9)
+#define NT_CF_ROOT_ANCHORED   (1u << 10)
+#define NT_CF_STANDS_WRITTEN  (1u << 11)
+#define NT_CF_ALIAS_FORWARDER (1u << 12)
+#define NT_CF_IMPLICIT_IT     (1u << 13)
+#define NT_CF_COUNT           14
+#define NT_CF_VIS_ENFORCE     (1u << 14)
+#define NT_CF_SEND_BLIND      (1u << 15)
+extern const char *const NT_CFLAG_KEYS[NT_CF_COUNT];
 NT_INLINE int nt_cflag_slot(const char *key) {
   if (nt_key_eq(key, "ignore_visibility")) return 0;
   if (nt_key_eq(key, "safe_nav")) return 1;
@@ -851,15 +917,25 @@ NT_INLINE int nt_cflag_slot(const char *key) {
   if (nt_key_eq(key, "vcall")) return 3;
   if (nt_key_eq(key, "dyn_arm")) return 4;
   if (nt_key_eq(key, "self_call")) return 5;
+  if (nt_key_eq(key, "fzl")) return 6;
+  if (nt_key_eq(key, "self_made")) return 7;
+  if (nt_key_eq(key, "made_to_a")) return 8;
+  if (nt_key_eq(key, "kernel_recv")) return 9;
+  if (nt_key_eq(key, "root_anchored")) return 10;
+  if (nt_key_eq(key, "stands_written")) return 11;
+  if (nt_key_eq(key, "alias_forwarder")) return 12;
+  if (nt_key_eq(key, "implicit_it")) return 13;
   return -1;
+}
+static inline long long nt_int_cold(const SpNode *nd, const char *key, unsigned d, long long dflt) {
+  for (int j = 0; j < nd->ni; j++)
+    if (nd->i[j].disc == d && sp_streq(nd->i[j].key, key)) return nd->i[j].val;
+  return dflt;
 }
 static inline long long nt_int_d(const NodeTable *nt, int id, const char *key, unsigned d, long long dflt) {
   NT_WORK();
   if (id < 0 || id >= nt->count) return dflt;
-  const SpNode *nd = &nt->nodes[id];
-  for (int j = 0; j < nd->ni; j++)
-    if (nd->i[j].disc == d && sp_streq(nd->i[j].key, key)) return nd->i[j].val;
-  return dflt;
+  return nt_int_cold(&nt->nodes[id], key, d, dflt);
 }
 NT_INLINE long long nt_int(const NodeTable *nt, int id, const char *key, long long dflt) {
   int ps = nt_pos_slot(key);
@@ -875,6 +951,34 @@ NT_INLINE long long nt_int(const NodeTable *nt, int id, const char *key, long lo
     if (id < 0 || id >= nt->count) return dflt;
     const SpNode *nd = &nt->nodes[id];
     return (nd->cmask >> cs) & 1 ? (long long)((nd->cflags >> cs) & 1) : dflt;
+  }
+  if (nt_key_eq(key, "decl")) {
+    NT_WORK();
+    if (id < 0 || id >= nt->count) return dflt;
+    const SpNode *nd = &nt->nodes[id];
+    if (nd->himask & NT_HI_DECL) return (long long)nd->decl;
+    return nd->ni ? nt_int_cold(nd, key, sp_field_disc(key), dflt) : dflt;
+  }
+  if (nt_key_eq(key, "depth")) {
+    NT_WORK();
+    if (id < 0 || id >= nt->count) return dflt;
+    const SpNode *nd = &nt->nodes[id];
+    if (nd->himask & NT_HI_DEPTH) return (long long)nd->depth;
+    return nd->ni ? nt_int_cold(nd, key, sp_field_disc(key), dflt) : dflt;
+  }
+  if (nt_key_eq(key, "value")) {
+    NT_WORK();
+    if (id < 0 || id >= nt->count) return dflt;
+    const SpNode *nd = &nt->nodes[id];
+    if (nd->himask & NT_HI_VALUE) return nd->hval;
+    return ((nd->himask & NT_HI_FLAGS) && nd->ni) ? nt_int_cold(nd, key, sp_field_disc(key), dflt) : dflt;
+  }
+  if (nt_key_eq(key, "flags")) {
+    NT_WORK();
+    if (id < 0 || id >= nt->count) return dflt;
+    const SpNode *nd = &nt->nodes[id];
+    if (nd->himask & NT_HI_FLAGS) return nd->hval;
+    return ((nd->himask & NT_HI_VALUE) && nd->ni) ? nt_int_cold(nd, key, sp_field_disc(key), dflt) : dflt;
   }
   return nt_int_d(nt, id, key, sp_field_disc(key), dflt);
 }
@@ -1011,6 +1115,12 @@ void nt_pass_flags_copy(NodeTable *nt, int dst, int src);
 static inline int nt_pass_flag(const NodeTable *nt, int id, unsigned flag) {
   if (id < 0 || id >= nt->pass_flags_cap || !nt->pass_flags) return 0;
   return (nt->pass_flags[id] & flag) != 0;
+}
+void nt_const_id_set(NodeTable *nt, int id, int cid);
+void nt_const_id_clear(NodeTable *nt);
+static inline int nt_const_id(const NodeTable *nt, int id) {
+  if (!nt || id < 0 || id >= nt->const_id_cap || !nt->const_id) return -1;
+  return nt->const_id[id] - 1;
 }
 
 /* The call binds the builtin's own method of its name, whatever the program
@@ -1441,7 +1551,7 @@ NodeTable *sp_parse_snippet_in(const char *src, const SnipFrame *f);
    src/main.c sets them, spinel_parse.c defines them. A string is a path to
    write, or NULL. */
 typedef struct {
-  int debug, line_map, positions, warn_widen, check_stores,
+  int debug, line_map, warn_widen, check_stores,
       defer_refusals, emit_types_keep_c, strict_rbs, warn_verbose;
   const char *emit_types, *emit_rbs, *emit_symbol_map, *profile_symbol_map,
              *rbs_seed, *eval_path;
@@ -1449,7 +1559,6 @@ typedef struct {
 extern SpCliOpts g_opt;
 #define g_opt_debug              (g_opt.debug)
 #define g_opt_line_map           (g_opt.line_map)
-#define g_opt_positions          (g_opt.positions)
 #define g_opt_warn_widen         (g_opt.warn_widen)
 #define g_opt_check_stores       (g_opt.check_stores)
 #define g_opt_defer_refusals     (g_opt.defer_refusals)

@@ -144,8 +144,9 @@ body, and the other parameter and return types apply.
 - Leading comments must form a consecutive block at the same column,
   immediately above the declaration. A blank source line breaks attachment.
   Ordinary comments can share the block. Indented text continues an RBS line.
-- Methods must belong to a static `class` or `module` declaration.
-  This includes reopened declarations and `def self.m` inside them.
+- Methods must belong to a static `class` or `module` declaration, or be
+  a receiverless `def` at the top level (see below). This includes
+  reopened declarations and `def self.m` inside them.
 - A trailing `#:` return attaches to the line that ends a regular method's
   parameter list. An endless method needs a leading signature.
 - Attribute types attach only after the `attr_reader`, `attr_writer`, or
@@ -163,7 +164,10 @@ body, and the other parameter and return types apply.
   class's method, and its signature applies as a `def self.m`'s. The other
   declarations of `class << self` (attributes, `@x` declarations, constants)
   belong to the singleton class and receive no pins.
-- Top-level methods, `class << obj` for another `obj`, non-self singleton
+- A def at the top level is a method of `Object`, and its signature applies
+  as `class Object` with the same method in a `--rbs` file does. A def in a
+  block or lambda at the top level and a top-level `def self.m` receive no pins.
+- `class << obj` for another `obj`, non-self singleton
   receivers, and dynamic `Class.new`, `Struct.new`, or `Data.define` bodies receive no pins.
   Explicit-receiver `C.class_eval` blocks receive no pins. Receiverless
   `class_eval` inside a static declaration retains that declaration's context.
@@ -202,7 +206,7 @@ overridden return can remain inferred while supported parameter types apply.
 | Constants, cyclic or unmappable type aliases, and class/module declarations (generic classes, module self types) that have no analyzer pin | Warning; ignore the annotation |
 | Unattached annotations and unsupported placements | Warning with the reason; no pin |
 | Return of a method overridden by a related class | Apply when every definition in the class override family declares the same mapped return type and nilability; otherwise warn, leave the return inferred, and apply supported parameter types, as with `--rbs` |
-| Module methods copied through `include`, `extend`, or `prepend` | Warning; no pin reaches those per-class copies, as with `--rbs` |
+| Module methods copied through `include`, `extend`, or `prepend` | Applied to each per-class copy, as with `--rbs` |
 | Annotated method replaced by a later unannotated or unsupported definition | Warning naming the replacement; ignore the original annotation |
 
 Container return pins on overriding readers must agree with existing ivar
