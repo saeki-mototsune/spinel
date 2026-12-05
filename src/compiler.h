@@ -1711,8 +1711,12 @@ typedef struct {
                           name, #class, instance_of?: visible_cls_id). */
   int has_arysub;      /* some class is an Array or Hash subclass (ClassInfo.ary_root, #7449) */
   int has_record;      /* some class is a Struct or Data class (register_struct_members) */
-  unsigned bo_ref_ver; /* nt->version when bo_ref was computed (+1; 0 = uncached) */
-  signed char bo_ref;  /* cached program_has_basic_object answer */
+  /* program_has_basic_object's answer, and the node table it covers: its
+     base version (version less read_version and str_swap_ver), const_ver,
+     and the nodes walked (0 = not asked yet) */
+  unsigned bo_ref_base, bo_ref_cver;
+  int bo_ref_count;
+  signed char bo_ref;
   unsigned sock_cls_ver; /* 1 once sock_cls is computed (asked once: program_makes_socket_class) */
   signed char sock_cls;  /* cached program_makes_socket_class answer */
   /* the nodes infer_type answered as an Array subclass instance's Array

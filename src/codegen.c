@@ -12677,20 +12677,34 @@ void arysub_box_id(Compiler *c, TyKind t, Buf *b) {
 
 int program_has_arysub(Compiler *c) { return c->has_arysub; }
 /* Does the program reference BasicObject (so a bare BasicObject.new instance
-   with SP_BUILTIN_BASIC_OBJECT can exist)? */
+   with SP_BUILTIN_BASIC_OBJECT can exist)? Asked of every boxed call the
+   blank-slate guard sees, so the walk is kept: a rename that a paired
+   nt_node_swap_str / nt_node_restore_str puts back (the boxed `[]` re-entry
+   under the name `new`), and a local read nt_new_local_read appends, leave
+   the base version (version less read_version and str_swap_ver) where it
+   was, and a swap still open on a constant's name moves const_ver. While
+   both hold, the nodes walked before are the nodes they were, and only the
+   ones appended since are walked. Any other edit (a retype, a reset, a
+   truncation, a string set, another append) moves the base: walked again. */
 int program_has_basic_object(Compiler *c) {
-  unsigned ver = c->nt->version + 1u;
-  if (c->bo_ref_ver == ver) return c->bo_ref;
-  c->bo_ref_ver = ver;
-  c->bo_ref = 0;
   const NodeTable *nt = c->nt;
-  for (int i = 0; i < nt->count; i++) {
+  unsigned base = nt->version - nt->read_version - nt->str_swap_ver;
+  int from = 0;
+  if (c->bo_ref_count > 0 && c->bo_ref_base == base && c->bo_ref_cver == nt->const_ver &&
+      nt->count >= c->bo_ref_count)
+    from = c->bo_ref_count;
+  else
+    c->bo_ref = 0;
+  for (int i = from; i < nt->count && !c->bo_ref; i++) {
     NodeKind k = nt_kind(nt, i);
     if (k == NK_ConstantReadNode || k == NK_ConstantPathNode) {
       const char *nm = nt_str(nt, i, "name");
-      if (nm && is_basic_object_name(nm)) { c->bo_ref = 1; break; }
+      if (nm && is_basic_object_name(nm)) c->bo_ref = 1;
     }
   }
+  c->bo_ref_base = base;
+  c->bo_ref_cver = nt->const_ver;
+  c->bo_ref_count = nt->count > 0 ? nt->count : 1;
   return c->bo_ref;
 }
 /* a class of the program's is a blank slate (class X < BasicObject), or
