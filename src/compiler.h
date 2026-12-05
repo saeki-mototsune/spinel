@@ -681,7 +681,8 @@ typedef struct {
   char *blk_param;  /* name of the `&block` parameter, or NULL (anon -> "") */
   /* cplan_block_value_ignored's answer for this method while
      Compiler.bvi_epoch stands: BVI_BUSY while it is asked, at method depth
-     bvi_depth */
+     bvi_depth; BVI_HELD for one the open ask took as throwing the values
+     away on a method still being asked (Compiler.bvi.held) */
   int bvi_epoch, bvi_depth;
   unsigned char bvi_state;
 
@@ -1710,8 +1711,12 @@ typedef struct {
                           name, #class, instance_of?: visible_cls_id). */
   int has_arysub;      /* some class is an Array or Hash subclass (ClassInfo.ary_root, #7449) */
   int has_record;      /* some class is a Struct or Data class (register_struct_members) */
-  unsigned bo_ref_ver; /* nt->version when bo_ref was computed (+1; 0 = uncached) */
-  signed char bo_ref;  /* cached program_has_basic_object answer */
+  /* program_has_basic_object's answer, and the node table it covers: its
+     base version (version less read_version and str_swap_ver), const_ver,
+     and the nodes walked (0 = not asked yet) */
+  unsigned bo_ref_base, bo_ref_cver;
+  int bo_ref_count;
+  signed char bo_ref;
   unsigned sock_cls_ver; /* 1 once sock_cls is computed (asked once: program_makes_socket_class) */
   signed char sock_cls;  /* cached program_makes_socket_class answer */
   /* the nodes infer_type answered as an Array subclass instance's Array
@@ -2207,9 +2212,12 @@ typedef struct {
   /* cplan_block_value_ignored's answers (call_plan.c): their number, which
      moves with the node table, the types, the methods or their index
      (bvi_stamp); how many asks are open, how many methods deep one is, and
-     the shallowest method still being asked that an answer rested on */
+     the shallowest method still being asked that an answer rested on (0: a
+     held one); the methods the open ask holds (held, nheld of held_cap),
+     and whether a method of it was found to read a value (read) */
   struct {
     int epoch, calls, mdepth, low;
+    int *held, nheld, held_cap, read;
     struct { unsigned long ty, edits; unsigned version, scope_gen; int nscopes; } stamp;
   } bvi;
   /* std_stream_io_frozen at emit: 0 before the first ask, 1 for no, 2 for yes */
