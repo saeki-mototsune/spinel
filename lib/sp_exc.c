@@ -7,6 +7,9 @@
 #include <string.h>
 #include <stddef.h>
 #include "sp_compat.h"
+#if defined(__NetBSD__)
+#include <ucontext.h>   /* _UC_CLRSTACK, for leaving the signal stack */
+#endif
 
 /* (here, not in sp_poly_cold.c: the table is written on its first lookup,
    and sp_poly_cold.c holds no writable static, tools/poly_cold_check.rb) */
@@ -844,6 +847,12 @@ const char *sp_exc_message(volatile sp_Exception *ve) {
   if (!e) return sp_str_empty;
   /* (one representation: the message String itself, its bytes face) */
   if (e->msg_h) return sp_String_cstr((sp_String *)e->msg_h);
+  if (e->msg && !sp_exc_msg_absent(e)) {
+    SP_GC_ROOT(e);
+    sp_String *h = sp_String_new_shared(e->msg);
+    sp_exc_attach_msg(e, h);
+    return sp_String_cstr(h);
+  }
   if (e->msg) return sp_exc_msg_resolve(e->msg, e);
   /* none given: the class name as it shows now, read when it is asked, so a
      class named after the exception was built answers its new name */
@@ -1711,6 +1720,17 @@ void sp_raise_stack_overflow(void) {
   sp_unwind_kind = SP_UNWIND_NONE;
   sp_handler_stacks_unwind();
   sp_poly_recur_unwind();
+#if defined(__NetBSD__)
+  /* NetBSD keeps "on the signal stack" as a flag that only a context
+     switch clears, and longjmp is none: the next overflow found the flag
+     set, had nowhere to put its frame, and died of SIGILL */
+  {
+    volatile int left = 0;
+    ucontext_t uc;
+    getcontext(&uc);
+    if (!left) { left = 1; uc.uc_flags = (uc.uc_flags & ~(_UC_STACK | _UC_SETSTACK)) | _UC_CLRSTACK; setcontext(&uc); }
+  }
+#endif
   longjmp(sp_exc_stack[sp_exc_top-1], 1);
 }
 /* Whether `obj` is on the cause chain that starts at `c` (c itself

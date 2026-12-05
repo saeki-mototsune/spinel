@@ -22,9 +22,6 @@ int poly_ivar_set_reaches(Compiler *c, int call, int k);
    of them, or NULL when the analysis cannot bound them (analyze_scope.c) */
 /* Kernel#String uses its argument as the conversion's implicit receiver. */
 const int *poly_recv_classes(Compiler *c, int call, int *n);
-/* the same through the methods and attr readers the receiver call reaches (the Hash-origin walk's arms, strict
-   about what it cannot bound), for a rule that runs after the inference settled */
-const int *poly_recv_classes_followed(Compiler *c, int call, int *n);
 /* Does an instantiated class of the program that the boxed receiver of `call`
    can be (any, when the walk does not bound it) define a method `name`? */
 int poly_recv_defines(Compiler *c, int call, const char *name);
@@ -71,7 +68,7 @@ int pivs_value_classes(Compiler *c, int v, int elems, char *set);
 /* The same for the boxed ivar ivn of class cid: the classes its stores can
    put there, marked in set; 0 when it cannot bound them. */
 int pivs_ivar_classes(Compiler *c, int cid, const char *ivn, char *set);
-/* --share-strings: the callable literals (a lambda, a proc's literal
+/* the callable literals (a lambda, a proc's literal
    block, a top-level method's `method(:name)`) the receiver of call `call`
    can be, by the same walk: into out (at most cap), their count, or -1
    when it cannot bound them. */
@@ -329,6 +326,7 @@ typedef struct {
   unsigned char gate;   /* a visibility word's entry of a word that takes a name the run's cells decide (lr_word_reach), up to the end of the
                            reach: the word changes the names from that one on only where the names ahead of it are present, so it writes the
                            visibility cells as it passes each name, between the tests (elab_version_word), whatever condition holds the word */
+  unsigned char multi;  /* a self-receiver definer in an inherited class method recorded on each class self may be: its cell write selects by self's class */
 } LrDef;
 enum { LR_UNPLACED_LATER = 2 };   /* LrDef.unplaced */
 typedef struct { int node, body; } LrOpen;
@@ -354,7 +352,7 @@ typedef enum { LR_INCLUDE, LR_EXTEND, LR_PREPEND, LR_SG_PREPEND } LrMixKind;   /
    statement does (a body in a value in a rescued begin, behind a part
    that may raise, lr_nested_body), as a may LrDef of LR_MAY_IN;
    elab_mixin_may reads it with the statement's. */
-typedef struct { int node, kind, mod, ref; unsigned char dup, cond, applied; int open; unsigned char early, unplaced, may; } LrMixin;
+typedef struct { int node, kind, mod, ref; unsigned char dup, cond, applied; int open; unsigned char early, unplaced, may; int body; } LrMixin;
 typedef enum { ELAB_GVAR, ELAB_MAIN_IVAR, ELAB_CONST } ElabVar;
 struct HostStep;
 /* ELAB_UNKNOWN for an unresolved receiver, ELAB_YES for possible shadowing on a resolved chain. */
@@ -641,6 +639,10 @@ int subtree_writes_var(Compiler *c, int id, const char *nm, int kind);
    ahead of the first version of one of its histories, where the name is
    absent on that class and side? */
 int elab_method_late(Compiler *c, const char *name);
+/* elab_method_late for the one history that holds method scope `scope`'s
+   version (LrDef.scope): another class's history of the name, late or not,
+   leaves it alone; the name's answer where no history holds the scope */
+int elab_scope_late(Compiler *c, const char *name, int scope);
 /* Does a reflection reader that answers from the method table (respond_to?,
    method_defined?, defined?, a list of methods: not a Method's maker) name
    `name` among the methods of side sg (1 the class side), or one name any
@@ -702,6 +704,9 @@ int elab_body_def(Compiler *c, int node);
    class and side it defines on in *cls and *sg; -1 where the record holds it
    as no version */
 int elab_body_call_version(Compiler *c, int call, int *cls, int *sg);
+/* Did a method-body include/prepend call get compiled with link-cell guards
+   (lr_body_mixins + register_includes/register_prepends)? */
+int elab_body_mixin_guarded(Compiler *c, int call);
 int elab_body_call_owner(Compiler *c, int call);   /* does every run of the body's definer call define on one class and side */
 /* The define_method call whose block makes self an object where node
    stands, with no class body, eval block (or the spliced value of one),
@@ -963,6 +968,18 @@ int elab_chain_versions(Compiler *c, int cls, int sg, const char *name, ElabVers
    the load region it stands in, where its region's requires order it
    (analyze_elab.c's lr_version_extent); 0 for a version at a point */
 int elab_version_extent(Compiler *c, const ElabVersion *ev);
+/* class id (>= 0) whose cell write for version ev must be guarded by self's
+   class (LrDef.multi), or -1 for an unconditional write */
+int elab_version_by_class(Compiler *c, const ElabVersion *ev);
+/* Does class cls on side sg hold a multi-target body version (LrDef.multi > 1)
+   for name, whose scope belongs to a superclass? */
+int elab_has_multi_own(Compiler *c, int cls, int sg, const char *name);
+/* Next name of a multi-target body version (LrDef.multi > 1) on class cls and
+   side sg (start with *iter = 0); NULL when done. */
+const char *elab_multi_own_name(Compiler *c, int cls, int sg, int *iter);
+/* Is method scope `scope` defined by a multi-target self-receiver definer in
+   an inherited class method (LrDef.multi > 0)? */
+int elab_scope_is_multi(Compiler *c, int scope);
 /* the late bit of the histories of `name` that versions vs[0..n) are in
    (elab_chain_versions): 2 where a call may run ahead of the first version
    of one of them, 3 where none is but one was not asked (a name a
@@ -1015,8 +1032,11 @@ int elab_main_history_marked(Compiler *c, const char *name, const char *mark);
 int elab_kernel_def_vis_at(Compiler *c, int node, const char *name);
 /* The state of the record and the node table an answer of elab_chain_versions
    was read from: a kept answer holds while the stamp does (the table's
-   version, and the record's made-ness, size and map). */
-typedef struct { unsigned nt, rec; int nhist, ncls, recorded; } ElabStamp;
+   version, and the record's made-ness, size and map). Made-ness counts the
+   extents' build: while it runs no version is ordered by an extent yet
+   (elab_version_extent answers a method body's alone), so an answer kept
+   then does not hold once the extents are made. */
+typedef struct { unsigned nt, rec; int nhist, ncls, recorded, building; } ElabStamp;
 ElabStamp elab_stamp(Compiler *c);
 int elab_stamp_same(ElabStamp a, ElabStamp b);
 /* can the program run code the record has not seen: a load whose target
@@ -1430,40 +1450,16 @@ int an_send_name_is_computed(Compiler *c, int arg);
 /* Is scope si an iterator synth_struct_each generated, not a def? */
 int scope_is_struct_synth(Compiler *c, int si);
 int an_str_mutator_name(const char *nm);
-/* A String handed to a proc, a lambda or a Method (#6179): what the targets
-   a `.call` / `.()` / `[]` / `.yield` / `===` on a Proc or Method value can
-   reach do with its argument at one position. Filled by dyn_call_reach, for
-   a node dyn_call_site accepts. */
-typedef struct {
-  int app;               /* a target appends to the parameter (or hands it on to one that does) */
-  int unknown;           /* a target is not known */
-  int keeps;             /* a known target reads the plain value and may keep it */
-  const char *unlifted;  /* a target reached through a path not shared yet ("bind", "curry") */
-  int argc1;             /* the call's count of plain positional arguments, plus one; 0 if not known */
-} DynReach;
-/* A keyword-hash element's Symbol key, and its value node in *val. */
-int dyn_call_site(Compiler *c, int n);
-void dyn_call_reach(Compiler *c, int n, int k, DynReach *r);
-void dyn_value_reach(Compiler *c, int v, int k, DynReach *r);
-int dyn_yield_site(Compiler *c, int y);
-int dyn_yield_live(Compiler *c, int mi, int k);
-typedef struct { int unknown, app, keeps, n; TyKind ty[4]; } DynParams;
+typedef struct { int unknown, n; TyKind ty[4]; } DynParams;
 void dyn_blk_params(Compiler *c, int mi, int k, DynParams *out);
 /* The code under node may append to local vn in place, or hand it to a
    parameter that appends to it: 1 also for a subtree too deep to be walked
    to the bottom */
 int an_subtree_may_lend_local(Compiler *c, int node, const char *vn);
 int refl_im_params_call(Compiler *c, int id);
-/* `new` and `raise C, s` into an initialize that appends to a String
-   parameter (#6179): the initialize methods a call reaches, the argument
-   one binds to a parameter, and whether the initialize appends to it. */
-int ctor_call_targets(Compiler *c, int u, int *first, int *boxed, int *out, int cap);
-int ctor_param_reads_only(Compiler *c, int mi, int j);
 int an_indexed_each_source(const NodeTable *nt, int recv);
 void an_node_dir(const NodeTable *nt, int id, char *dir, size_t cap);
 const char *an_memo_reader_ivar(Compiler *c, int mi);
-/* The ivar read/write node a local write's value aliases, or -1 */
-int strbuf_ivar_alias_value(const NodeTable *nt, int v);
 
 /* Infer (and cache) the type of node `id`. Used during analysis; codegen
    reads the cached results via comp_ntype. */
@@ -1512,9 +1508,10 @@ int poly_blockless_enum_name(const char *name);
    asks this before choosing between sp_box_int and sp_box_oint at a poly
    boundary. Valid only after analyze_program has settled the marking. */
 int nullable_int_value(Compiler *c, int id);
-/* The call node nullable_int_value is asked of for its builtin answer
-   alone (a poly dispatch's builtin arm re-entering it): the program's
-   methods and readers of the name are no targets there. -1 when none. */
+/* Same as nullable_int_value, except when id == builtin_call the program's
+   methods and readers of the name are not targets (used by poly dispatch
+   builtin arms re-entering the call node). Pass -1 for normal queries. */
+int nullable_int_value_for(Compiler *c, int id, int builtin_call);
 /* 1: the typed Integer-valued Hash `node` evaluates to (TY_STR_INT_HASH /
    TY_INT_INT_HASH) may hold a nil VALUE; 0 for every other kind and for
    node < 0 (DESIGN.md D3b-ii) */
@@ -1646,8 +1643,6 @@ int block_takes_no_values(Compiler *c, int block);
 const char *block_opt_name(Compiler *c, int block, int idx);
 const char *block_param_at(Compiler *c, int block, int idx, int n);
 int call_plain_argc(Compiler *c, int call);
-/* The local a String's own conversion (`s.to_s`) reads, or -1 (analyze.c). */
-int an_str_conversion_local(Compiler *c, int v);
 const char *block_post_name(Compiler *c, int block, int idx);
 int block_lone_rest(Compiler *c, int block);
 int block_rest_marker(Compiler *c, int block);
@@ -1682,6 +1677,22 @@ int is_proc_literal(Compiler *c, int id);
    any other value (a parameter, an ivar, a call's answer, a local set
    under a branch) may be. */
 int an_fwd_block_may_be_nil(Compiler *c, int id);
+/* The callable call id forwards is never nil: no call of the method passes
+   none (an_fwd_block_may_be_nil), or a guard before the forward returns when
+   it is nil (`return x unless blk`, `return x if blk.nil?`, `unless
+   block_given?`), or the forward is in a branch taken only with it (`blk ?
+   a.map(&blk) : x`). */
+int an_fwd_block_never_nil(Compiler *c, int id);
+/* Call id forwards its method's own block parameter by name (`&blk`, not
+   an anonymous `&`, which the forward desugar always turns into a yield). */
+int an_fwd_block_is_named_param(Compiler *c, int id);
+/* Does call id's `&` operand hold nil at each call of its method: a block parameter no call of the method
+   fills, or a local only nil is written to? It then hands on no block, wherever the call goes. */
+int an_fwd_block_always_nil(Compiler *c, int id);
+/* Does scope s write local xn (its block parameter's name) anywhere? */
+int an_block_param_written(Compiler *c, const Scope *s, const char *xn);
+/* Does each call entering method s hand it no block, a literal block, or a Proc or nil? */
+int an_block_param_callers_callable(Compiler *c, const Scope *s);
 /* A `Hash.new { }` default block lowered to a real proc (analyze_util.c);
    codegen emits it that way. */
 int hash_new_block_is_proc(Compiler *c, int id);
@@ -1812,6 +1823,12 @@ int an_adjacent_predicate_mode(Compiler *c, int id);
    offset in it; otherwise *rest_off is -1. */
 int struct_zsuper_param(Compiler *c, Scope *s, int a, const char *member, int *rest_off);
 int struct_super_spreads(Compiler *c, int args);
+/* Does explicit `super(...)` su into a Struct's own initialize leave
+   member a of class cls out, which Struct's initialize then sets nil: a
+   position past the arguments, or a keyword no literal key names? Not for
+   a Data (whose missing keyword raises), a `*a` / `**h` (struct_super_spreads),
+   or a keyword_init: false Struct, which takes the keywords as one Hash. */
+int struct_super_omits(Compiler *c, int su, const ClassInfo *cls, int a);
 
 /* The positional binding plan of a call, shared by codegen, which renders
    it, and inference, which types the parameters from it (codegen_fold.c).

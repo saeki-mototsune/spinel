@@ -54,7 +54,7 @@ RBS_SRC      = $(wildcard $(RBS_DIR)/src/*.c) $(wildcard $(RBS_DIR)/src/util/*.c
 RBS_OBJ      = $(patsubst $(RBS_DIR)/src/%.c,build/rbs/%.o,$(RBS_SRC))
 RBS_LIB      = build/librbs.a
 
-.PHONY: entry-names-check ty-setter-check imemo-shadow-test imemo-shadow-corpus int-min-test all hooks share-strings-test line-map-check unit-stability-test incremental-test incremental-bench gate-tool-test regexp wasm-rt wasm-test emscripten-rt emscripten-test rbs_extract rbs-test rbs-seed-test inline-rbs-test rbs-seed-extractor cident plan-check-test method-table-check timing-test shadow-check signal-default-test source-marker-test magic-comment-test repr-check-test run-scale-test gate-costs arm-check-test traits-check-test poly-cold-test bop-arity-check-test bop-callbacks-test bop-share-check-test share-spec-check bop-callbacks-check arity-spec-check runtime-gvar-check builtin-method-tables-check builtin-method-tables-regen value-edges-check value-edges-regen implied-calls-check implied-calls-regen implied-calls-test lower-rows-check node-kinds-check node-kinds-regen package-facts-check package-facts-regen value-pos-test re-lit-test reject-test cli-opts-test link-names-test reach-test defer-refusals-test check-stores-test backtrace-test gc-minor-test thread-puts-test ext-test ext-cruby-test alloc-report-test no-bigint-test no-alloc-report-test rubyspec rubyspec-gate spin-check \ repr-diff c-costs alloc-diff \
+.PHONY: arch-kpi-check arch-kpi-report entry-names-check ty-setter-check imemo-shadow-test imemo-shadow-corpus int-min-test all hooks share-strings-test line-map-check unit-stability-test incremental-test incremental-bench gate-tool-test regexp wasm-rt wasm-test emscripten-rt emscripten-test rbs_extract rbs-test rbs-seed-test inline-rbs-test rbs-seed-extractor cident plan-check-test method-table-check timing-test shadow-check signal-default-test source-marker-test magic-comment-test repr-check-test run-scale-test gate-costs arm-check-test traits-check-test poly-cold-test bop-arity-check-test bop-callbacks-test bop-share-check-test share-spec-check bop-callbacks-check arity-spec-check runtime-gvar-check builtin-method-tables-check builtin-method-tables-regen value-edges-check value-edges-regen implied-calls-check implied-calls-regen implied-calls-test lower-rows-check node-kinds-check node-kinds-regen package-facts-check package-facts-regen boot-tables-check boot-tables-regen value-pos-test re-lit-test reject-test cli-opts-test link-names-test reach-test defer-refusals-test check-stores-test backtrace-test gc-minor-test thread-puts-test ext-test ext-cruby-test alloc-report-test no-bigint-test no-alloc-report-test rubyspec rubyspec-gate spin-check \ repr-diff c-costs alloc-diff \
         test test-run clean-test-results regen-rbs-expected \
         regen-expected regen-expected-err bench optcarrot gate gate-full check gate-legs gate-test gate-bench gc-phases-test gc-stress-test threaded-render-test gc-locality-test test-corpus test-corpus-summary \
         gate-optcarrot rubyboy gate-rubyboy scale-test clean install uninstall deps tools
@@ -466,7 +466,7 @@ build/csrc/codegen_util.o: build/csrc/sp_rt_names.h
 
 FORCE:
 
-build/csrc/sp_parse_lib.o: src/spinel_parse.c src/prism_eval.c src/sp_snippet.c src/parse_errors.c src/ct_value.h src/pre_const.h src/inline_rbs.c src/rbs_map.h src/node_table.h src/types.h $(PRISM_LIB) $(PLATFORM_HDRS) | build/csrc
+build/csrc/sp_parse_lib.o: src/spinel_parse.c src/prism_eval.c src/sp_snippet.c src/parse_errors.c src/boot_tables.inc src/ct_value.h src/pre_const.h src/inline_rbs.c src/rbs_map.h src/node_table.h src/types.h $(PRISM_LIB) $(PLATFORM_HDRS) | build/csrc
 	$(CC) $(CFLAGS) -Werror=implicit-function-declaration $(PRISM_FLAGS) -I$(PRISM_INC) $(INLINE_RBS_CFLAGS) -c src/spinel_parse.c -o $@
 build/csrc/rbs_map.o: src/rbs_map.c src/rbs_map.h lib/sp_builtin_classes.h $(PLATFORM_HDRS) | build/csrc
 	$(CC) -c $(CFLAGS) -Werror=implicit-function-declaration -I$(RBS_INC) src/rbs_map.c -o $@
@@ -474,7 +474,7 @@ build/csrc/rbs_map.o: src/rbs_map.c src/rbs_map.h lib/sp_builtin_classes.h $(PLA
 # Exercise the fallback even when vendor/rbs is present, without replacing
 # the parser object used by the ordinary compiler.
 SPINEL_NO_RBS = build/spinel-no-rbs
-build/csrc/sp_parse_no_rbs.o: src/spinel_parse.c src/prism_eval.c src/sp_snippet.c src/parse_errors.c src/ct_value.h src/pre_const.h src/node_table.h src/types.h $(PRISM_LIB) $(PLATFORM_HDRS) | build/csrc
+build/csrc/sp_parse_no_rbs.o: src/spinel_parse.c src/prism_eval.c src/sp_snippet.c src/parse_errors.c src/boot_tables.inc src/ct_value.h src/pre_const.h src/node_table.h src/types.h $(PRISM_LIB) $(PLATFORM_HDRS) | build/csrc
 	$(CC) $(CFLAGS) -Werror=implicit-function-declaration $(PRISM_FLAGS) -I$(PRISM_INC) -U SPINEL_INLINE_RBS -c src/spinel_parse.c -o $@
 
 # The compiler links the regexp engine so it can compile a literal at build
@@ -550,6 +550,8 @@ HOST_UNAME := $(shell uname -s)
 PLATFORM_LIBS += $(if $(filter Windows_NT,$(OS))$(findstring -w64-mingw32-,$(CC)),,$(if $(filter FreeBSD NetBSD OpenBSD,$(HOST_UNAME)),-lexecinfo))
 # dladdr is libdl's before glibc 2.34
 SPINEL_TRACE_LIBS = $(if $(filter Linux,$(shell uname -s)),-ldl)
+# dlopen for the ext tests' hosts: libdl, which OpenBSD and NetBSD have none of (libc's)
+DL_LIBS = $(if $(filter OpenBSD NetBSD,$(HOST_UNAME)),,-ldl)
 $(SPINEL_TRACE): $(SPINEL_TRACE_OBJ) build/csrc/sp_parse_lib.o build/csrc/re_lit_check.o $(RE_OBJ) $(PRISM_LIB) $(INLINE_RBS_LIBS) $(PLATFORM_OBJ)
 	$(CC) $(CFLAGS) $(SPINEL_TRACE_OBJ) build/csrc/sp_parse_lib.o build/csrc/re_lit_check.o $(RE_OBJ) $(PRISM_LIB) $(INLINE_RBS_LIBS) $(PLATFORM_OBJ) $(PLATFORM_LIBS) -lm $(LDFLAGS) $(SPINEL_LDFLAGS) $(SPINEL_TRACE_LIBS) -o $@
 
@@ -594,7 +596,7 @@ build/csrc-san/%.o: src/%.c $(SPINEL_HDRS) | build/csrc
 	$(CC) $(CFLAGS) $(SAN_FLAGS) -Isrc -Ibuild/csrc -I$(PRISM_INC) -c $< -o $@
 build/csrc-san/main.o: build/csrc/spinel_rev.h
 build/csrc-san/codegen_util.o: build/csrc/sp_rt_names.h
-build/csrc-san/sp_parse_lib.o: src/spinel_parse.c src/prism_eval.c src/sp_snippet.c src/parse_errors.c src/ct_value.h src/pre_const.h src/inline_rbs.c src/rbs_map.h src/node_table.h src/types.h $(PRISM_LIB) | build/csrc
+build/csrc-san/sp_parse_lib.o: src/spinel_parse.c src/prism_eval.c src/sp_snippet.c src/parse_errors.c src/boot_tables.inc src/ct_value.h src/pre_const.h src/inline_rbs.c src/rbs_map.h src/node_table.h src/types.h $(PRISM_LIB) | build/csrc
 	@mkdir -p build/csrc-san
 	$(CC) $(CFLAGS) $(SAN_FLAGS) $(PRISM_FLAGS) -I$(PRISM_INC) $(INLINE_RBS_CFLAGS) -c src/spinel_parse.c -o $@
 $(SPINEL_SAN): $(SPINEL_SAN_OBJ) build/csrc-san/sp_parse_lib.o build/csrc/re_lit_check.o $(RE_OBJ) $(PRISM_LIB) $(INLINE_RBS_LIBS)
@@ -1146,7 +1148,7 @@ infer-test-1: $(SPINEL) $(SP_RT_LIB)
 	$(SPINEL) test/ivar_push_unsettled_block_value.rb -c --no-line-map -o "$$tmp/ipu.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (ivar_push_unsettled_block_value: -c)"; ok=0; }; \
 	awk '/^struct sp_Jar_s \{/,/^\}/' "$$tmp/ipu.c" | grep -Fq 'sp_StrStrHash * iv_values;' || { echo "infer-test: FAIL (a push of a block value not typed yet made an ivar the poly Array and widened a Hash[String, String])"; ok=0; }; \
 	$(SPINEL) test/struct_member_index_op_write_box.rb -c --no-line-map -o "$$tmp/smo.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (struct_member_index_op_write_box: -c)"; ok=0; }; \
-	[ "$$(awk '/^struct sp_Point_s \{/,/^\}/' "$$tmp/smo.c" | grep -c 'sp_int iv_[xy];')" = 2 ] && awk '/^struct sp_Pair_s \{/,/^\}/' "$$tmp/smo.c" | grep -q 'sp_RbVal iv_a;' && awk '/^struct sp_Cell_s \{/,/^\}/' "$$tmp/smo.c" | grep -q 'sp_RbVal iv_v;' || { echo "infer-test: FAIL (an index op-write through a box typed a Struct the box cannot hold, or not one it can)"; ok=0; }; \
+	[ "$$(awk '/^struct sp_Point_s \{/,/^\}/' "$$tmp/smo.c" | grep -c 'sp_int iv_[xy];')" = 2 ] && awk '/^struct sp_Pair_s \{/,/^\}/' "$$tmp/smo.c" | grep -q 'sp_RbVal iv_a;' && awk '/^struct sp_Cell_s \{/,/^\}/' "$$tmp/smo.c" | grep -q 'sp_String \* iv_v;' && awk '/^struct sp_Cell_s \{/,/^\}/' "$$tmp/smo.c" | grep -q 'sp_RbVal iv_w;' || { echo "infer-test: FAIL (an index op-write through a box typed a Struct the box cannot hold, or not one it can)"; ok=0; }; \
 	$(SPINEL) test/ivar_op_write_numeric_promotes.rb -c --no-line-map -o "$$tmp/iow.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (ivar_op_write_numeric_promotes: -c)"; ok=0; }; \
 	[ "$$(grep -E -o '(sp_float|sp_RbVal) iv_(f|g|wins|i|c|s|v|d);' "$$tmp/iow.c" | LC_ALL=C sort -u | tr '\n' ' ')" = "sp_RbVal iv_c; sp_RbVal iv_i; sp_RbVal iv_s; sp_float iv_d; sp_float iv_f; sp_float iv_g; sp_float iv_v; sp_float iv_wins; " ] && [ "$$(grep -E -c '^(static )?sp_ofloat civ_(Counter_total|Toplevel_t)( =[^;]*)?;' "$$tmp/iow.c")" = 2 ] || { echo "infer-test: FAIL (a Float ivar's arithmetic op-write with an Integer operand boxed the slot, or a mixed, boxed-operand or shift op-write narrowed one)"; ok=0; }; \
 	$(SPINEL) test/boxed_string_only_transforms.rb -c --no-line-map -o "$$tmp/bst.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (boxed_string_only_transforms: -c)"; ok=0; }; \
@@ -1470,6 +1472,15 @@ infer-test-1: $(SPINEL) $(SP_RT_LIB)
 	grep -qE '_hcd[0-9]+_[0-9]+\[lv_i\]' "$$tmp/lbi.c" && grep -qE '_hcd[0-9]+_[0-9]+\[lv_j\]' "$$tmp/lbi.c" || { echo "infer-test: FAIL (a read bounded by its loop's own i < a.length test still tests its index)"; ok=0; }; \
 	grep -qE '_hcd[0-9]+_[0-9]+\[lv_(m|q|r|w|x|y|z)\]' "$$tmp/lbi.c" && { echo "infer-test: FAIL (a read whose index the loop does not keep in range lost its bounds test)"; ok=0; }; \
 	grep -qE 'while \((\(\{ .*; )?\(lv_i < _hcl[0-9]+_[0-9]+\)' "$$tmp/lbi.c" || { echo "infer-test: FAIL (a loop that reads a[i] untested does not test i against the cached length)"; ok=0; }; \
+	$(SPINEL) test/hc_user_call_quiet.rb -c --no-line-map -o "$$tmp/ucq.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (hc_user_call_quiet: -c)"; ok=0; }; \
+	awk '/^[a-z].* sp_best\(.*\{$$/,/^}/' "$$tmp/ucq.c" | grep -qE '_hcd[0-9]+_[0-9]+\[lv_i\]' && awk '/^[a-z].* sp_best\(.*\{$$/,/^}/' "$$tmp/ucq.c" | grep -q 'lv_v = sp_leaf(' || { echo "infer-test: FAIL (a loop that calls a method which only reads and computes lost its cached headers)"; ok=0; }; \
+	$(SPINEL) test/gc_root_elide_ptr_param.rb -c --no-line-map -o "$$tmp/grp.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (gc_root_elide_ptr_param: -c)"; ok=0; }; \
+	awk '/^[a-z].* sp_weight\(.*\{$$/,/^}/' "$$tmp/grp.c" | grep -q 'return' && ! awk '/^[a-z].* sp_weight\(.*\{$$/,/^}/' "$$tmp/grp.c" | grep -q '_gcf' || { echo "infer-test: FAIL (a method whose body cannot collect still builds a GC frame for its Array parameter)"; ok=0; }; \
+	awk '/^[a-z].* sp_rb_at\(.*\{$$/,/^}/' "$$tmp/grp.c" | grep -q 'SP_GC_ENTRY_PTR(lv_a)' || { echo "infer-test: FAIL (a parameter read ahead of an allocating argument in one call lost its root)"; ok=0; }; \
+	$(SPINEL) test/hc_user_call_grows.rb -c --no-line-map -o "$$tmp/ucg.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (hc_user_call_grows: -c)"; ok=0; }; \
+	awk '/^[a-z].* sp_rb_read_while_shrinking\(.*\{$$/,/^}/' "$$tmp/ucg.c" | grep -q 'sp_shrink(lv_a)' && ! awk '/^[a-z].* sp_rb_read_while_shrinking\(.*\{$$/,/^}/' "$$tmp/ucg.c" | grep -q '_hcd' || { echo "infer-test: FAIL (a loop that calls a method which may change an array keeps cached headers: the region takes only quiet methods)"; ok=0; }; \
+	$(SPINEL) test/hc_user_call_proofs.rb -c --no-line-map -o "$$tmp/ucp.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (hc_user_call_proofs: -c)"; ok=0; }; \
+	awk '/^[a-z].* sp_rb_read_after_cut\(.*\{$$/,/^}/' "$$tmp/ucp.c" | grep -q 'sp_cut(' && ! awk '/^[a-z].* sp_rb_read_after_cut\(.*\{$$/,/^}/' "$$tmp/ucp.c" | grep -qE '_hcd[0-9]+_[0-9]+\[lv_i\]' || { echo "infer-test: FAIL (a loop read a[i] untested past a call to a method that can cut the array)"; ok=0; }; \
 	grep -qE 'lv_(m|q|r|w|y|z) < _hcl' "$$tmp/lbi.c" && { echo "infer-test: FAIL (a loop whose index is not kept in range tests it against the cached length)"; ok=0; }; \
 	$(SPINEL) test/index_read_under_size_local.rb -c --no-line-map -o "$$tmp/irs.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (index_read_under_size_local: -c)"; ok=0; }; \
 	grep -q 'sp_int lv_kk = 0;' "$$tmp/irs.c" && grep -q 'sp_int lv_sx = 0;' "$$tmp/irs.c" || { echo "infer-test: FAIL (a read under n = a.size, or under a loop that only grows an array, is still nil-capable)"; ok=0; }; \
@@ -1585,6 +1596,16 @@ infer-test-2: $(SPINEL) $(SP_RT_LIB)
 	$(SPINEL) test/rbs-seed/nested_array_literal_rows.rb --rbs test/rbs-seed/sig -c --no-line-map -o "$$tmp/nalr.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (nested_array_literal_rows: -c)"; ok=0; }; \
 	[ "$$(awk '/^struct sp_Table_s \{/,/^\}/' "$$tmp/nalr.c" | grep -cE 'sp_PtrArray \* iv_(ints|floats);')" = 2 ] || { echo "infer-test: FAIL (a seeded table whose empty rows are pushed into stayed boxed)"; ok=0; }; \
 	else echo "infer-test: nested_array_literal_rows skipped (no rbs parser)"; fi; \
+	if [ -f "$(RBS_INC)/rbs/parser.h" ]; then \
+	$(SPINEL) test/renarrow_param_fed_return.rb --strict-rbs -c --no-line-map -o "$$tmp/rpf.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (renarrow_param_fed_return: refused under --strict-rbs)"; ok=0; }; \
+	awk '/^struct sp_Node_s \{/,/^\}/' "$$tmp/rpf.c" | grep -q 'sp_float iv_value;' && grep -qE '^static inline .*sp_float sp_Rng_draw\(sp_Rng \*self, sp_float lv_mean, sp_float lv_sd\);$$' "$$tmp/rpf.c" || { echo "infer-test: FAIL (a return boxed through a parameter the re-narrow re-binds stayed boxed)"; ok=0; }; \
+	$(SPINEL) test/renarrow_store_fed_site_floor.rb --strict-rbs -c --no-line-map -o "$$tmp/rsf.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (renarrow_store_fed_site_floor: refused under --strict-rbs)"; ok=0; }; \
+	[ "$$(awk '/^struct sp_(Ctx|Forest)_s \{/ { c = $$2 } c && /iv_(resid|pr_buf)/ { print c, $$1; c = "" }' "$$tmp/rsf.c" | tr '\n' ' ')" = "sp_Ctx_s sp_FloatArray sp_Forest_s sp_FloatArray " ] || { echo "infer-test: FAIL (an alias group's site floor set through a store of a value the re-narrow resets stayed general)"; ok=0; }; \
+	else echo "infer-test: renarrow_param_fed_return, renarrow_store_fed_site_floor skipped (no rbs parser)"; fi; \
+	for t in renarrow_site_floor_alias_holds renarrow_site_floor_store_holds; do \
+	$(SPINEL) test/$$t.rb -c --no-line-map -o "$$tmp/$$t.c" >/dev/null 2>&1 || { echo "infer-test: FAIL ($$t: -c)"; ok=0; }; \
+	[ "$$(awk '/^struct sp_(Ctx|Forest)_s \{/ { c = $$2 } c && /iv_(resid|buf);/ { print c, $$1; c = "" }' "$$tmp/$$t.c" | tr '\n' ' ')" = "sp_Ctx_s sp_PolyArray sp_Forest_s sp_PolyArray " ] || { echo "infer-test: FAIL ($$t: a site floor that holds for a reason of its own was reset, or what took the site's Array lost its kind)"; ok=0; }; \
+	done; \
 	$(SPINEL) test/table_row_to_mutating_param.rb -c --no-line-map -o "$$tmp/trm.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (table_row_to_mutating_param: -c, a walked row handed to a method storing another kind was refused)"; ok=0; }; \
 	grep -qE '^ +sp_PolyArray \* lv_t1 = NULL;$$' "$$tmp/trm.c" && grep -qE '^ +sp_PtrArray \* lv_t10 = NULL;$$' "$$tmp/trm.c" || { echo "infer-test: FAIL (a table whose walked row a method stores another kind into narrowed, or one whose rows go to no such method stayed boxed)"; ok=0; }; \
 	$(SPINEL) test/table_printed_narrows.rb -c --no-line-map -o "$$tmp/tpn.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (table_printed_narrows: -c)"; ok=0; }; \
@@ -1720,7 +1741,7 @@ infer-test-2: $(SPINEL) $(SP_RT_LIB)
 	grep -q '"param":"a",.*"why":\[{"file":"test/infer/emit_types_fields.rb","line":15,"col":6,"end_line":15,"end_col":9,"role":"passed","rbs":"String","note":", where the slot was Integer (two kinds meet: untyped)"},{"file":"test/infer/emit_types_fields.rb","line":14,"col":6,"end_line":14,"end_col":7,"role":"and","rbs":"Integer"}\]' "$$tmp/et.json" || { echo "infer-test: FAIL (--emit-types: the widening diagnostic carries its why)"; ok=0; }; \
 	$(SPINEL) test/while_mul_keeps_local_kind.rb --warn-widen -c -o "$$tmp/wml.c" 2> "$$tmp/wml.err" >/dev/null || { echo "infer-test: FAIL (compile while_mul_keeps_local_kind)"; cat "$$tmp/wml.err"; ok=0; }; \
 	if grep -q ': warning: ' "$$tmp/wml.err"; then echo "infer-test: FAIL (--warn-widen: a local a while multiplies keeps the kind its writes give it)"; cat "$$tmp/wml.err"; ok=0; fi; \
-	for t in warn_widen_inject_answered_natively warn_widen_minmax_answered_natively warn_widen_clamp_unemitted_copy warn_widen_initialize_nil_last; do \
+	for t in warn_widen_inject_answered_natively warn_widen_minmax_answered_natively warn_widen_clamp_unemitted_copy warn_widen_initialize_nil_last warn_widen_mutex_synchronize_value; do \
 	  $(SPINEL) test/$$t.rb --warn-widen -c -o "$$tmp/wwn.c" 2> "$$tmp/wwn.err" >/dev/null || { echo "infer-test: FAIL (compile $$t)"; cat "$$tmp/wwn.err"; ok=0; }; \
 	  if grep -q ': warning: ' "$$tmp/wwn.err"; then echo "infer-test: FAIL (--warn-widen named a slot the C does not hold: a builtin's body no function or splice has, or a void initialize's return; $$t)"; cat "$$tmp/wwn.err"; ok=0; fi; \
 	  $(SPINEL) test/$$t.rb --emit-types -o "$$tmp/wwn.json" >/dev/null 2>&1 && ! grep -q 'widened to untyped' "$$tmp/wwn.json" || { echo "infer-test: FAIL (--emit-types named a slot the C does not hold; $$t)"; ok=0; }; \
@@ -2430,6 +2451,14 @@ imemo-shadow-corpus: $(SPINEL)
 # drops the const is gcc's -Wdiscarded-qualifiers; clang takes that for an
 # unknown option and has the warning under a name of its own.
 TY_GUARD_QUAL := -Werror=discarded-qualifiers $(if $(filter clang,$(CC_KIND)),-Werror=incompatible-pointer-types-discards-qualifiers)
+# Monotonic ceilings for #7100 Layer 1 and #11391 architectural KPIs
+# (tools/arch_kpi.baseline). Fails if any bypass or legacy metric grows.
+arch-kpi-check:
+	@ruby tools/arch_kpi_check.rb
+
+arch-kpi-report:
+	@ruby tools/arch_kpi_check.rb --report
+
 # A typed container's store and search entry names come from its row (typed_elem_store_sfx): no src/ line
 # formats one by hand or spells a deleted bytes entry, unless tools/entry_names.allow says why it cannot
 # name one for a String kind.
@@ -2611,6 +2640,18 @@ package-facts-check:
 	fi
 package-facts-regen:
 	@$(VALUE_EDGES_RUBY) tools/gen_package_facts.rb --write
+
+# Pre-generated boot/add-on entry names and builtin container method names
+# (src/boot_tables.inc) so compiling a program does not speculatively parse
+# builtins/*.rb and boot packages. Fails when stale until `make boot-tables-regen`.
+boot-tables-check:
+	@if ! command -v $(VALUE_EDGES_RUBY) >/dev/null 2>&1; then \
+	  echo "boot-tables-check: skipped (no $(VALUE_EDGES_RUBY))"; \
+	else \
+	  $(VALUE_EDGES_RUBY) tools/gen_boot_tables.rb --check; \
+	fi
+boot-tables-regen:
+	@$(VALUE_EDGES_RUBY) tools/gen_boot_tables.rb --write
 
 # Graph mode decides a program's libraries from its parse, before the node
 # table exists, so it matches the lowering rows (builtin_names.c) on Prism's

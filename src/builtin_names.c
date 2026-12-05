@@ -1472,8 +1472,7 @@ int is_select_reject_bang(const char *n) {
 int is_raise_alias(const char *n) {
   return sp_streq(n, "raise") || sp_streq(n, "fail");
 }
-/* +s alone: a route that answers its String operand unless frozen
-   (--share-strings, emit_strbuf_route) */
+/* +s alone: a route that answers its String operand unless frozen */
 int is_unary_plus(const char *n) {
   return sp_streq(n, "+@");
 }
@@ -1754,10 +1753,6 @@ int is_numeric_literal_tag(const char *n) {
 
 int is_boolean_class_name(const char *n) {
   return sp_streq(n, "TrueClass") || sp_streq(n, "FalseClass");
-}
-
-int is_array_or_object_class(const char *n) {
-  return sp_streq(n, "Object") || sp_streq(n, "Array");
 }
 
 int is_array_hash_or_object_class(const char *n) {
@@ -2214,7 +2209,7 @@ int is_new_name(const char *n) { return n && sp_streq(n, "new"); }
 /* `capacity:`: Hash.new's and String.new's keyword, converted as an Integer is (#to_int) */
 int is_capacity_keyword(const char *n) { return n && sp_streq(n, "capacity"); }
 /* `native_share`: a package's declaration of what a native binding does
-   with the String its object keeps (--share-strings) */
+   with the String its object keeps */
 int is_native_share_decl(const char *n) { return n && sp_streq(n, "native_share"); }
 /* `Proc.new`, by its receiver's constant name and the method */
 int is_proc_new(const char *recv, const char *meth) {
@@ -2233,7 +2228,7 @@ int is_method_object_name(const char *n) {
 int is_method_reader_name(const char *n) {
   return n && (sp_streq(n, "name") || sp_streq(n, "arity") || sp_streq(n, "owner") || sp_streq(n, "parameters") ||
                sp_streq(n, "source_location") || sp_streq(n, "inspect") || sp_streq(n, "to_s") ||
-               sp_streq(n, "==") || sp_streq(n, "hash") || sp_streq(n, "receiver"));
+               sp_streq(n, "==") || sp_streq(n, "hash") || sp_streq(n, "receiver") || sp_streq(n, "class"));
 }
 /* Marshal, whose load makes objects with any ivars set */
 int is_marshal_const(const char *n) { return n && sp_streq(n, "Marshal"); }
@@ -2299,7 +2294,7 @@ int is_frame_reading_function(const char *n) {
    answer belong here. */
 int is_kernel_module_function(const char *m) {
   static const char *const K[] = {
-    "puts", "print", "p", "pp", "printf", "sprintf", "format",
+    "puts", "print", "p", "pp", "printf", "sprintf", "format", "putc",
     "raise", "fail", "exit", "exit!", "abort", "at_exit",
     "rand", "srand", "sleep", "gets", "loop", "lambda", "proc",
     "block_given?", "catch", "throw", "caller", "binding", "__method__",
@@ -3910,6 +3905,11 @@ int is_enum_helper_name(const char *n) {
   return n && (sp_streq(n, "__enum_pairs") || sp_streq(n, "__enum_count_int") || sp_streq(n, "__enum_named"));
 }
 int is_enum_item_helper(const char *n) { return n && sp_streq(n, "__enum_item"); }
+/* The receiverless calls the compiler writes for itself and codegen emits by name (no Kernel row holds them) */
+int is_codegen_intrinsic_name(const char *n) {
+  return is_enum_helper_name(n) || (n && (sp_streq(n, "__exc_class") || sp_streq(n, "__rself_bound") ||
+                                       sp_streq(n, "__enum_chain") || sp_streq(n, "__enum_chain_of")));
+}
 /* The calls by which a method body changes what the load record holds:
    ones that define, undefine or set methods, constants or variables, mix
    a module in or refine, load a file, or run code it cannot follow from

@@ -466,7 +466,6 @@ int is_queue_class_name(const char *n); /* Queue SizedQueue */
 int is_thread_class_name(const char *n); /* Queue SizedQueue Mutex ConditionVariable */
 int is_thread_const_name(const char *n); /* Thread */
 int is_threading_name(const char *n); /* Thread Monitor and is_thread_class_name's */
-int is_array_or_object_class(const char *n); /* Array Object */
 int is_array_hash_or_object_class(const char *n); /* Array Hash Object */
 
 int is_integer_class_name(const char *n); /* Fixnum Integer */
@@ -580,7 +579,7 @@ int is_proc_new(const char *recv, const char *meth); /* Proc.new */
 int is_method_ref_name(const char *n);   /* method: Kernel#method */
 int is_method_handoff_name(const char *n); /* is_method_name_reflection less the define and ask names */
 int is_method_object_name(const char *n); /* method public_method instance_method: a Method of the name handed */
-int is_method_reader_name(const char *n); /* name arity owner parameters source_location inspect to_s == hash receiver: reads a Method, runs it not */
+int is_method_reader_name(const char *n); /* name arity owner parameters source_location inspect to_s == hash receiver class: reads a Method, runs it not */
 int is_marshal_const(const char *n);     /* Marshal, whose load makes objects with any ivars */
 int is_env_const(const char *n);         /* ENV */
 int is_argv_const(const char *n);        /* ARGV */
@@ -907,6 +906,7 @@ void attr_synonyms_set(int on);         /* whether attribute and attributes are 
 int class_method_vis_of_name(const char *n); /* private_class_method public_class_method: BVIS_PRIVATE / BVIS_PUBLIC, else 0 */
 int is_refine_name(const char *n);         /* refine */
 int is_enum_helper_name(const char *n);   /* __enum_pairs __enum_count_int __enum_named: the compiler's helpers a receiverless call names */
+int is_codegen_intrinsic_name(const char *n);   /* those, __exc_class, __rself_bound and __enum_chain(_of): a receiverless call the program never writes */
 int is_enum_item_helper(const char *n);
 int is_load_effect_call(const char *n);    /* a method body's call that defines, writes, loads or runs code the load record cannot follow */
 int is_using_name(const char *n);          /* using */

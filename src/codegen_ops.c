@@ -257,7 +257,7 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
       else if (oint_kind(rk) && !node_is_oint(c, x->id)) buf_printf(b, p[1] == '<' ? "%s(" : ")", oint_arg(rk));
       /* a String Array's element is its handle: the node's text where it
          is the raw read, else the bytes */
-      else if (typed_elem_held(x->rt) == TY_STRBUF && !typed_elem_read_raw(x->rt, x->id))
+      else if (typed_elem_is_handle(x->rt) && !typed_elem_read_raw(x->rt, x->id))
         buf_puts(b, p[1] == '<' ? "SP_STR_B(" : ")");
       p++;
     }
@@ -721,7 +721,7 @@ int emit_builtin_handle_call(Compiler *c, int id, Buf *b) {
   int explicit_kernel = op->recv == BOP_KERNEL && recv >= 0 && nt_kind(c->nt, recv) != NK_SelfNode;
   if (explicit_kernel) { buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "), "); }
   Repr r = repr_of(c, id);
-  int box = r.as_ty != TY_STRBUF && r.kind == RK_BOXED;
+  int box = !native_handle_wanted(c, id) && r.kind == RK_BOXED;
   if (box) buf_puts(b, "SP_STR_BOX(");
   TyKind rt = op->recv == BOP_BOXED_FALLBACK ? TY_POLY : op->recv;
   BopCtx x = { id, recv, argc, rt, op->name, op, NULL, 0 };
@@ -744,11 +744,13 @@ int emit_builtin_boxed_fallback(Compiler *c, int id, int recv, const char *name,
   int argc;
   const BuiltinOp *op = cplan_boxed_fallback_row(c, id, name, slot, &argc);
   if (!op) return 0;
+  int ret_h = bop_returns_handle(op);
+  int slot_h = slot == TY_STRING && native_handle_wanted(c, id);
   TyKind result = bop_native_result(op, TY_POLY);
   BopCtx x = { id, recv, argc, TY_POLY, name, op, rtext, 0 };
-  if (result == slot) return emit_selected_op(c, &x, 0, b);
-  if (result == TY_STRBUF) buf_puts(b, slot == TY_POLY ? "SP_STR_BOX(" : "SP_STR_B(");
-  else buf_puts(b, slot == TY_STRBUF ? "sp_poly_as_strbuf(" : "sp_poly_to_s(");
+  if (ret_h ? (slot == TY_STRING && slot_h) : (!slot_h && result == slot)) return emit_selected_op(c, &x, 0, b);
+  if (ret_h) buf_puts(b, slot == TY_POLY ? "SP_STR_BOX(" : "SP_STR_B(");
+  else buf_puts(b, slot_h ? "sp_poly_as_strbuf(" : "sp_poly_to_s(");
   emit_selected_op(c, &x, 0, b);
   buf_puts(b, ")");
   return 1;
@@ -799,7 +801,7 @@ int emit_builtin_kernel_dispatch_arm(Compiler *c, int id, const char *name, TyKi
   const BuiltinOp *op = cplan_builtin_op_row(c, id, BOP_KERNEL, name, 0, &argc);
   if (!op) return 0;
   BopCtx x = { id, -1, argc, BOP_KERNEL, name, op, NULL, 0 };
-  int read = slot == TY_STRING && bop_native_result(op, BOP_KERNEL) == TY_STRBUF;
+  int read = slot == TY_STRING && bop_returns_handle(op);
   if (read) {
     Buf arm = {0};
     int emitted = emit_selected_op(c, &x, 0, &arm);

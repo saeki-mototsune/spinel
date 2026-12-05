@@ -122,8 +122,14 @@ _Static_assert(sizeof(void *) == 8 ? sizeof(SpNode) == 128 : sizeof(SpNode) <= 1
    adds the load record's slot and declaration ownership. */
 typedef struct { int node, file, slot, first; char *name, *path; } AutoloadRegistration;
 
+/* Candidate graph file ids for a computed LoadNode (`how == "set"`).
+   Stored off-node instead of dynamic `"cand_%d"` int fields (and off
+   `nd->a[]`, which nt_child_next iterates as child node ids). */
+typedef struct { int node; int *files; int n; } LoadCands;
+
 typedef struct {
   AutoloadRegistration *autoloads; int nautoloads, cautoloads;
+  LoadCands *load_cands; int nload_cands, cload_cands;
   SpNode *nodes;
   int count;           /* number of allocated node slots */
   int node_cap;        /* capacity of `nodes`; >= count (for append growth) */
@@ -680,6 +686,8 @@ void nt_add_autoload(NodeTable *nt, int node, int file, const char *name, const 
    is then the run time's question until the load record answers it at the
    read (elab_autoload_read): "constant" while the registration is pending. */
 int nt_autoload_named(const NodeTable *nt, const char *name);
+void nt_add_load_cands(NodeTable *nt, int node, const int *files, int n);
+const int *nt_load_cands(const NodeTable *nt, int node, int *out_n);
 void nt_free(NodeTable *nt);
 
 /* Deep-clone the subtree rooted at `root`; returns the new root id (or -1).
@@ -1145,6 +1153,7 @@ static inline void nt_clear_builtin_call(NodeTable *nt, int id) {
    or reopened on Object — is not what it runs). */
 static inline void nt_set_itself_call(NodeTable *nt, int id) {
   nt_node_set_str(nt, id, "name", "itself");
+  nt_node_set_int(nt, id, "itself_readback", 1);
   nt_set_ignore_visibility(nt, id, 1);
   nt_mark_builtin_call(nt, id);
 }
@@ -1430,6 +1439,16 @@ static inline int nt_paren_single(const NodeTable *nt, int n) {
     n = stmts[0];
   }
   return n;
+}
+/* Also look through synthetic `itself` readbacks, not calls in the source. */
+static inline int nt_value_unwrap(const NodeTable *nt, int n) {
+  for (;;) {
+    n = nt_paren_single(nt, n);
+    if (!nt_int(nt, n, "itself_readback", 0)) return n;
+    int recv = nt_ref(nt, n, "receiver");
+    if (recv < 0) return n;
+    n = recv;
+  }
 }
 /* The arm that continues the ladder `n` (an IfNode or UnlessNode) is an arm
    of, or -1: its `subsequent` when that is an `elsif`, or an `else` whose

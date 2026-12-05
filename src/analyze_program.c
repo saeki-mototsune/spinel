@@ -92,20 +92,17 @@ int prog_load_deferred(const Compiler *c, int f) {
    that LoadNode (state: 0 unknown, 1 being decided, 2 not deferred, 3
    deferred). A file in a cycle of requires, or run by no require, has no
    proof that it runs: deferred. */
-/* The graph file whose tree holds node, or -1. Not the node's node_file
-   itself: that is the #line table's id (879be11b4), which runs past the
-   graph's files once the table holds more names than the graph has files. */
-/* The table id of the file node is written in: node_file, unless a
-   `#<SPINEL_SOURCE>` marker moved that to the marker's file for messages. */
+/* The graph file whose tree holds node, or -1. sp_file_table[0..nfile_roots-1]
+   is pre-seeded in lockstep with the load graph, so a node's physical source
+   file id (node_src_file if `#<SPINEL_SOURCE>` moved node_file, else node_file)
+   is directly its graph file index. */
 static long long prog_node_src_file(const NodeTable *nt, int node) {
   long long s = nt_int(nt, node, "node_src_file", -1);
   return s >= 0 ? s : nt_int(nt, node, "node_file", -1);
 }
 static int prog_file_of(const NodeTable *nt, int node) {
   long long fid = prog_node_src_file(nt, node);
-  for (int f = 0; fid >= 0 && f < nt_nroots(nt); f++)
-    if (prog_node_src_file(nt, nt_root(nt, f)) == fid) return f;
-  return -1;
+  return fid >= 0 && fid < nt_nroots(nt) ? (int)fid : -1;
 }
 static int prog_stamp_deferred(Compiler *c, int f, unsigned char *state) {
   NodeTable *nt = (NodeTable *)c->nt;
@@ -148,12 +145,15 @@ int prog_site_places(const Compiler *c, int id) {
    set): candidate k's file when the parse knows them, or any file of the
    program (open). */
 int prog_load_ncand(const NodeTable *nt, int load) {
-  return is_load_how_set(nt_str(nt, load, "how")) ? (int)nt_int(nt, load, "ncand", 0) : 0;
+  if (!is_load_how_set(nt_str(nt, load, "how"))) return 0;
+  int n = 0;
+  nt_load_cands(nt, load, &n);
+  return n;
 }
 int prog_load_cand(const NodeTable *nt, int load, int k) {
-  char key[32];
-  snprintf(key, sizeof key, "cand_%d", k);
-  return (int)nt_int(nt, load, key, -1);
+  int n = 0;
+  const int *f = nt_load_cands(nt, load, &n);
+  return (k >= 0 && k < n) ? f[k] : -1;
 }
 int prog_load_open(const NodeTable *nt, int load) {
   return is_load_how_set(nt_str(nt, load, "how")) && nt_int(nt, load, "open", 0);
@@ -1865,11 +1865,8 @@ static void prog_unplace_candidates(Compiler *c, const unsigned char *seen, cons
 int prog_node_in_dropped_file(Compiler *c, int node) {
   const NodeTable *nt = c->nt;
   if (node < 0) return 0;
-  long long fid = prog_node_src_file(nt, node);
-  if (fid < 0) return 0;
-  for (int f = 1; f < nt_nroots(nt); f++)
-    if (prog_node_src_file(nt, nt_root(nt, f)) == fid) return nt_int(nt, nt_root(nt, f), "file_dropped", 0) != 0;
-  return 0;
+  int f = prog_file_of(nt, node);
+  return f > 0 && nt_int(nt, nt_root(nt, f), "file_dropped", 0) != 0;
 }
 
 void prog_settle_files(Compiler *c) {

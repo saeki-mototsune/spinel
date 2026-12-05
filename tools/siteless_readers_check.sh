@@ -19,7 +19,8 @@ cd "$ROOT" || exit 2
 # Entries added by the S2-ASKS PR, in three groups. The program-level dispatchers, each emitted once per program for
 # every class (a switch on the class id): emit_user_coerce_dispatch and emit_obj_succ_dispatch (the numeric hooks),
 # hash_reader_ivar (the key hash of a class whose `hash` is a reader), emit_cls_answers_dispatch (Struct's members and
-# keyword_init?), emit_exc_text_tail (the exception text hooks), emit_display_overrides
+# keyword_init?) and cls_record_obj_fallback (whether Object has a method of either name the other class values
+# answer), emit_exc_text_tail (the exception text hooks), emit_display_overrides
 # (the object display hooks), emit_obj_to_str_bridge (implicit String conversion),
 # emit_exc_reinit_dispatch (the initializer for errors the runtime raises), and user_aset_absent (the `[]=` hook's
 # NoMethodError arm for a class with neither `[]=` nor method_missing). No call
@@ -54,6 +55,7 @@ src/analyze.c:synth_struct_each
 src/analyze.c:synth_to_enum_generators
 src/analyze.c:bsu_own_method
 src/analyze.c:desugar_builtin_method_obj
+src/analyze.c:bam_make_kernel_wrapper
 src/analyze_desugar.c:desugar_array_at
 src/analyze_desugar.c:desugar_array_first_last
 src/analyze_desugar.c:desugar_enum_walk_calls
@@ -103,6 +105,7 @@ src/codegen.c:emit_user_coerce_dispatch
 src/codegen.c:emit_obj_succ_dispatch
 src/codegen.c:hash_reader_ivar
 src/codegen.c:emit_cls_answers_dispatch
+src/codegen.c:cls_record_obj_fallback
 src/codegen.c:user_aset_absent
 src/codegen.c:emit_exc_text_tail
 src/codegen.c:sg_delegate_scope
@@ -111,7 +114,6 @@ src/analyze_pass.c:sg_override_ret
 src/codegen.c:obj_each_elems_text
 src/codegen.c:obj_each_gen_text
 src/analyze.c:oa_copy_name
-src/codegen_stmt.c:exc_message_boxed_call
 src/codegen.c:obj_to_json_method
 src/codegen.c:obj_to_json_guarded
 src/codegen.c:obj_to_json_root
@@ -125,6 +127,7 @@ src/codegen.c:emit_kconv_bridge
 src/codegen_call.c:emit_poly_enum_for
 src/analyze.c:an_phase_procs
 src/analyze_desugar.c:send_split_by_owner
+src/analyze_desugar.c:reduce_sym_split_by_owner
 src/analyze_pass.c:bare_call_on_class
 src/analyze_desugar.c:dsend_class_names
 "

@@ -93,7 +93,7 @@ typedef struct {
   int nren;
   const char *brk; int brk_ebase;
   const char *self, *self_deref; int emcls;
-  const char *ypr; TyKind yslot;
+  const char *ypr; TyKind yslot; int yslot_h;
   int lowered; const char *lowered_blk;
 } YieldTarget;
 static YieldTarget g_ytgt[SP_INLINE_DEPTH_MAX + 1];
@@ -154,7 +154,7 @@ static void yield_target_enter(int fe) {
   g_yield_blk_brk_fallback = t->brk; g_yield_blk_brk_efallback = t->brk_ebase;
   g_yield_self_fallback2 = t->self; g_yield_self_deref_fallback2 = t->self_deref;
   g_yield_emitting_class_fallback2 = t->emcls;
-  g_yield_proc_ref_fallback2 = t->ypr; g_yield_slot_ty_fallback2 = t->yslot;
+  g_yield_proc_ref_fallback2 = t->ypr; g_yield_slot_ty_fallback2 = t->yslot; g_yield_slot_handle_fallback2 = t->yslot_h;
 }
 /* Record a literal block passed to an inline, which yields to the block
    current at the call site (saved_block): its context is that call site's,
@@ -184,7 +184,7 @@ BlockRetHome block_ret_home_enter(int block, int saved_block) {
   /* only an inline's funnel (the inliners name it `_yretN`); otherwise the
      block's return is the real function's, as before */
   if (g_method_pr_label && strncmp(g_method_pr_label, "_yret", 5) == 0) {
-    h.label = g_method_pr_label; h.var = g_method_pr_var; h.rt = g_ret_type; h.ro = g_ret_oint;
+    h.label = g_method_pr_label; h.var = g_method_pr_var; h.rt = g_ret_type; h.rh = g_ret_handle; h.ro = g_ret_oint;
     h.exc = g_method_pr_exc_depth; h.ens = g_method_pr_ensure_depth; h.rsc = g_method_pr_rescue_depth; h.set = 1;
   }
   g_blk_ret_home[block] = h;
@@ -212,7 +212,7 @@ int yield_target_push(int block, int saved_block, const char *owner, int nren,
     yt->nren = nren;
     yt->brk = brk; yt->brk_ebase = brk_ebase;
     yt->self = g_self; yt->self_deref = g_self_deref; yt->emcls = g_emitting_class_id;
-    yt->ypr = g_yield_proc_ref; yt->yslot = g_yield_slot_ty;
+    yt->ypr = g_yield_proc_ref; yt->yslot = g_yield_slot_ty; yt->yslot_h = g_yield_slot_handle;
     yt->lowered = g_current_scope_is_lowered; yt->lowered_blk = g_lowered_blk_name;
     g_ytgt_cur = g_nytgt++;
     return 1;
@@ -263,34 +263,29 @@ int local_is_handle(Compiler *c, int a) {
   LocalVar *lv = vs ? scope_local(vs, vn) : NULL;
   return repr_of_slot(c, lv).handle;
 }
-/* --share-strings: a read of an ivar whose slot is the rule's handle */
-static int ivar_read_is_handle(Compiler *c, int a) {
-  if (a < 0 || nt_kind(c->nt, a) != NK_InstanceVariableReadNode) return 0;
-  HolderRef h;
-  return holder_of_node_slot(c, a, &h) && h.idx >= 0 && repr_of_ivar(c, h.cid, h.idx).share;
-}
 /* A local that is the shared handle, as a reference to the handle itself
    rather than the copy a plain read of it takes. 0 when it is none. */
-/* An iterator's element text `src` (of type `want`) bound to block
-   parameter pv: a parameter that is the shared handle (--share-strings)
-   takes a fresh handle of a String element, which keeps a frozen one
-   frozen, or the handle a boxed element holds; any other takes `src`.
-   Without the rule a parameter whose slot is a mutable String is bound
-   the same way: the element is no sp_String * either. A `src` of type
-   TY_STRBUF is the handle a typed container holds (elem_held): the
-   handle itself into a handle slot, its bytes into any other. */
-void emit_strbuf_param_bind(Compiler *c, const LocalVar *pv, TyKind want, const char *src, Buf *b) {
-  int h = repr_of_slot(c, pv).kind == RK_STRBUF;
-  if (want == TY_STRBUF) buf_printf(b, h ? "%s" : "SP_STR_B(%s)", src);
+/* An iterator's element text `src` (of type `want`, handle face when `want_h`)
+   bound to block parameter pv: a parameter that holds the String handle takes
+   a fresh handle of a String element, which keeps a frozen one frozen, or the
+   handle a boxed element holds; any other takes `src`. When `want_h` is set,
+   `src` is the handle a typed container holds: the handle itself into a handle
+   slot, its bytes into any other. */
+void emit_strbuf_param_bind_h(Compiler *c, const LocalVar *pv, TyKind want, int want_h, const char *src, Buf *b) {
+  int h = repr_of_slot(c, pv).handle;
+  if (want_h) buf_printf(b, h ? "%s" : "SP_STR_B(%s)", src);
   /* (one representation: the source may be the element itself, SP_STR_HDL) */
   else if (h && want == TY_STRING) buf_printf(b, "SP_STR_HDL(%s)", src);
   else if (h && want == TY_POLY) buf_printf(b, "sp_poly_as_strbuf(%s)", src);
   else buf_puts(b, src);
 }
+void emit_strbuf_param_bind(Compiler *c, const LocalVar *pv, TyKind want, const char *src, Buf *b) {
+  emit_strbuf_param_bind_h(c, pv, want, 0, src, b);
+}
 int emit_handle_var_ref(Compiler *c, int a, Buf *b) {
-  /* so is a write whose slot holds the rule's handle (--share-strings) */
+  /* so is a write whose slot holds the rule's handle */
   if (emit_strbuf_write_handle(c, a, b)) return 1;
-  /* under --share-strings a global or an ivar holding the handle is one too.
+  /* a global or an ivar holding the handle is one too.
      A String reopening's self has the handle selected by its receiver ABI. */
   if (!local_is_handle(c, a) && !repr_static_share(c, a) &&
       !repr_self_shared(c, a) &&
@@ -301,10 +296,7 @@ int emit_handle_var_ref(Compiler *c, int a, Buf *b) {
      the new String by now (ran_first_handle, as emit_boxed asks it) */
   int th = ran_first_handle(a);
   if (th >= 0) { buf_printf(b, "_t%d", th); return 1; }
-  int svm = view_push_repr(c, a, VR_STRBUF_BOX, 1);
-  int ok = strbuf_slot_text(c, a, b);
-  view_pop(c, svm);
-  return ok;
+  return strbuf_slot_text(c, a, b);
 }
 /* Bind an inlined yielding method's parameters from a call's arguments:
    a splat spread at run time, a keyword hash by name, a rest and its posts
@@ -397,8 +389,14 @@ void emit_inline_bind_params(Compiler *c, Scope *m, int args, const int *argv, i
        pointer of the wrong type, so the rest read back empty (or crashed).
        A keyword hash no parameter takes is its last element, as on the other
        call paths; it was dropped here, `rs(a: 1) { }` binding `[]`. */
-    else if (L->from[i] == ARG_REST)
-      emit_rest_pack_kwh(c, i, L->rest_argc - m->npost_rest, argv, L->rest_kwh, b);
+    else if (L->from[i] == ARG_REST) {
+      /* (typed from the calls that splice the method: spliced_rest_join) */
+      LocalVar *rp = scope_local(m, m->pnames[i]);
+      TyKind rt = rp ? rp->type : TY_POLY_ARRAY;
+      if ((rt == TY_INT_ARRAY || rt == TY_FLOAT_ARRAY || rt == TY_STR_ARRAY) && L->rest_kwh < 0 && !L->gather)
+        emit_rest_pack_typed(c, rt, i, L->rest_argc - m->npost_rest, argv, b);
+      else emit_rest_pack_kwh(c, i, L->rest_argc - m->npost_rest, argv, L->rest_kwh, b);
+    }
     /* a post, from the end of the call's arguments */
     else if (m->rest_idx >= 0 && i > m->rest_idx && i <= m->rest_idx + m->npost_rest)
       emit_arg_or_default(c, m, i, L->from[i] == ARG_NODE ? argv[L->arg[i]] : -1, b);
@@ -892,6 +890,7 @@ int emit_inline_call_x(Compiler *c, int id, Buf *b, int indent, int as_expr) {
     g_yield_lowered_blk_fallback = g_lowered_blk_name;
     g_yield_proc_ref_fallback = g_yield_proc_ref;
     g_yield_slot_ty_fallback = g_yield_slot_ty;
+    g_yield_slot_handle_fallback = g_yield_slot_handle;
   }
   g_current_scope_is_lowered = 0;
   g_lowered_blk_name = NULL;
@@ -908,6 +907,7 @@ int emit_inline_call_x(Compiler *c, int id, Buf *b, int indent, int as_expr) {
     g_yield_emitting_class_fallback = g_emitting_class_id;
     g_yield_proc_ref_fallback2 = sv_yield.proc_ref_fallback;
     g_yield_slot_ty_fallback2 = sv_yield.slot_ty_fallback;
+    g_yield_slot_handle_fallback2 = sv_yield.slot_handle_fallback;
   }
   g_block_id = block;
   /* a forwarded outer block keeps ITS definition depth; a literal block is
@@ -918,7 +918,7 @@ int emit_inline_call_x(Compiler *c, int id, Buf *b, int indent, int as_expr) {
   g_yield_proc_ref = fwd_yield_proc;   /* NULL clears it for a normal inline */
   g_yield_proc_expr = fwd_yield_proc ? fwd_value : -1;
   g_yield_proc_expr_ref = fwd_yield_proc;
-  g_yield_slot_ty = TY_UNKNOWN;        /* set to the inline's return type below */
+  g_yield_slot_ty = TY_UNKNOWN; g_yield_slot_handle = 0;  /* set to the inline's return type below */
   /* the literal block binds to THIS call site's break scope; a forwarded
      BlockArgumentNode block keeps its original definition-site scope */
   inline_block_brk_bind(block == saved_block);
@@ -1058,7 +1058,7 @@ int emit_inline_call_x(Compiler *c, int id, Buf *b, int indent, int as_expr) {
      saved outer label pointer must stay valid across a nested inline). */
   char inl_lbl[32];
   const char *sv_prl = g_method_pr_label, *sv_prv = g_method_pr_var;
-  TyKind sv_prt = g_ret_type;
+  TyKind sv_prt = g_ret_type; int sv_prh = g_ret_handle;
   int sv_prexc = g_method_pr_exc_depth, sv_prrsc = g_method_pr_rescue_depth;
   int sv_prens = g_method_pr_ensure_depth;
   if (as_expr) {
@@ -1066,13 +1066,13 @@ int emit_inline_call_x(Compiler *c, int id, Buf *b, int indent, int as_expr) {
        GCC statement-expression ({ ... result_var; }) context. */
     Repr rr = repr_of(c, id);
     TyKind rt = rr.as_ty;
-    rt = repr_call_result_storage(rt);
-    if (fwd_yield_proc) g_yield_slot_ty = rt;  /* value-position yield unboxes to this */
+    int rt_h = (rt == TY_STRING);
+    if (fwd_yield_proc) { g_yield_slot_ty = rt; g_yield_slot_handle = rt_h; }  /* value-position yield unboxes to this */
     int rtag = ++g_tmp;
     char rvbuf[32]; snprintf(rvbuf, sizeof rvbuf, "_t%d", rtag);
     /* the callee's nullable Integer / Float answer is its oint */
     int ro = oint_kind(rt) && (method_ret_is_oint(m) || node_is_oint(c, id));
-    emit_indent(b, din); emit_res_ctype(c, rt, ro, b);
+    emit_indent(b, din); emit_res_ctype_h(c, rt, rt_h, ro, b);
     /* a value-type object is a struct, whose zero is `{0}`, not NULL */
     buf_printf(b, " _t%d = %s;\n", rtag, ro ? oint_nil(rt) : comp_ty_value_obj(c, rt) ? "{0}" : default_value_from_compiler(c, rt));
     const char *sv_rv = g_result_var; g_result_var = rvbuf;
@@ -1086,10 +1086,11 @@ int emit_inline_call_x(Compiler *c, int id, Buf *b, int indent, int as_expr) {
        fall-through value was a literal `nil` (find_index's "not found" arm)
        read whatever g_result_ty happened to hold from an outer, unrelated
        context and picked that type's default instead of this call's. */
-    TyKind sv_rty = g_result_ty; g_result_ty = rt;
+    TyKind sv_rty = g_result_ty; int sv_rh = g_result_handle;
+    g_result_ty = rt; g_result_handle = rt_h;
     if (m_has_ret) {
       snprintf(inl_lbl, sizeof inl_lbl, "_yret%d", tag);
-      g_method_pr_label = inl_lbl; g_method_pr_var = rvbuf; g_ret_type = rt;
+      g_method_pr_label = inl_lbl; g_method_pr_var = rvbuf; g_ret_type = rt; g_ret_handle = rt_h;
       g_method_pr_exc_depth = g_exc_frame_depth; g_method_pr_rescue_depth = g_rescue_save_depth;
       g_method_pr_ensure_depth = g_ensure_depth;
       /* body in its own scope: the funnel goto then EXITS the scopes of any
@@ -1097,15 +1098,17 @@ int emit_inline_call_x(Compiler *c, int id, Buf *b, int indent, int as_expr) {
          instead of jumping over them in the same scope (a C error). */
       emit_indent(b, din); buf_puts(b, "{\n");
     }
+    int sv_oh = g_one_held; g_one_held = 0;
     emit_stmts_tail(c, m->body, b, m_has_ret ? din + 1 : din);
+    g_one_held = sv_oh;
     if (m_has_ret) {
-      g_method_pr_label = sv_prl; g_method_pr_var = sv_prv; g_ret_type = sv_prt;
+      g_method_pr_label = sv_prl; g_method_pr_var = sv_prv; g_ret_type = sv_prt; g_ret_handle = sv_prh;
       g_method_pr_exc_depth = sv_prexc; g_method_pr_rescue_depth = sv_prrsc;
       g_method_pr_ensure_depth = sv_prens;
       emit_indent(b, din); buf_puts(b, "}\n");
       emit_indent(b, din); buf_printf(b, "_yret%d: ;\n", tag);
     }
-    g_result_var = sv_rv; g_result_poly = sp; g_result_ty = sv_rty; g_result_oint = sv_ro; g_ret_oint = sv_rro;
+    g_result_var = sv_rv; g_result_poly = sp; g_result_ty = sv_rty; g_result_handle = sv_rh; g_result_oint = sv_ro; g_ret_oint = sv_rro;
     /* the frame answers in the call's form (node_is_oint), whatever form
        the callee's slot took */
     int co = oint_kind(rt) && node_is_oint(c, id);
@@ -1229,35 +1232,9 @@ void emit_proc_yield(Compiler *c, const char *ref, int yargc, const int *yargv, 
   int empty_tmp = g_cg.loop.enum_item_empty_tmp > 0 && yargc == 1 ? g_cg.loop.enum_item_empty_tmp : 0;
   if (empty_tmp) buf_printf(b, "(_t%d ? sp_proc_yield(%s, 0, NULL) : ", empty_tmp, ref);
   buf_printf(b, "sp_proc_yield(%s, ", ref);
-  /* a String variable that is the shared handle goes over as the handle,
-     its read marked for the call alone: the same yield spliced into a
-     literal block binds the plain String (#6179) */
-  int vt[32], nv = 0;
-  int nm = yargc < 16 ? yargc : 16;
-  /* the handle's live bytes may ride the plain slot where every target
-     reads the box or only reads the String: the blocks a lowered method's
-     call sites pass, or the proc forwarded into this splice */
-  Scope *ys = nm > 0 ? comp_scope_of(c, yargv[0]) : NULL;
-  int lmi = ys && ys->is_lowered_yield ? (int)(ys - c->scopes) : -1;
-  unsigned live = 0;
-  for (int k = 0; k < nm; k++) {
-    if (!comp_strbuf_box_stored(c, yargv[k]) && (local_is_handle(c, yargv[k]) || ivar_read_is_handle(c, yargv[k]))) {
-      vt[nv++] = view_push_repr(c, yargv[k], VR_STRBUF_BOX, 1);
-      vt[nv++] = view_push(c, yargv[k], TY_STRBUF);
-    }
-    if (lmi >= 0) { if (dyn_yield_live(c, lmi, k)) live |= 1u << k; }
-    else if (g_yield_proc_expr >= 0 && ref && ref == g_yield_proc_ref && g_yield_proc_expr_ref == g_yield_proc_ref) {
-      DynReach r;
-      dyn_value_reach(c, g_yield_proc_expr, k, &r);
-      if (!r.unknown && !r.keeps && !r.unlifted) live |= 1u << k;
-    }
-  }
-  unsigned sv_live = g_yield_live_mask; g_yield_live_mask = live;
   c->proc_arg_src = pf_src;
   emit_proc_call_args(c, -1, yargc, yargv, b, 1);
   if (empty_tmp) buf_puts(b, ")");
-  g_yield_live_mask = sv_live;
-  while (nv > 0) view_pop(c, vt[--nv]);
 }
 
 static const char *used_block_param(Compiler *c, int block) {
@@ -1282,7 +1259,7 @@ static int call_literal_block(Compiler *c, int site) {
    a forwarded materialized proc. as_expr=0 emits a statement (value discarded);
    as_expr=1 emits a value expression, unboxed to result_ty when concrete.
    sp_proc_call returns a raw carrier; the poly result rides _sp_proc_poly_ret. */
-void emit_yield_proc_call(Compiler *c, int site, TyKind result_ty, Buf *b, int indent, int as_expr) {
+void emit_yield_proc_call_h(Compiler *c, int site, TyKind result_ty, int result_h, Buf *b, int indent, int as_expr) {
   const NodeTable *nt = c->nt;
   int yargc; const int *yargv = nt_call_args(nt, site, &yargc);
   int literal = call_literal_block(c, site), ks[16], nk = literal >= 0 ? pivs_callables(c, site, ks, 16) : 0;
@@ -1351,13 +1328,17 @@ void emit_yield_proc_call(Compiler *c, int site, TyKind result_ty, Buf *b, int i
                yt, cb.p ? cb.p : "sp_box_nil()", yt);
     char tref[24]; snprintf(tref, sizeof tref, "_t%d", yt);
     if (ty_is_untyped(result_ty)) buf_puts(b, tref);
-    else emit_unbox_text(c, result_ty, tref, b);
+    else emit_unbox_text_h(c, result_ty, result_h, tref, b);
     free(cb.p);
     return;
   }
   if (ty_is_untyped(result_ty)) buf_puts(b, cb.p ? cb.p : "");
-  else emit_unbox_text(c, result_ty, cb.p ? cb.p : "", b);
+  else emit_unbox_text_h(c, result_ty, result_h, cb.p ? cb.p : "", b);
   free(cb.p);
+}
+
+void emit_yield_proc_call(Compiler *c, int site, TyKind result_ty, Buf *b, int indent, int as_expr) {
+  emit_yield_proc_call_h(c, site, result_ty, 0, b, indent, as_expr);
 }
 
 /* Expand the active block's body, binding its params to the given call
@@ -1386,15 +1367,18 @@ static int ykw_out_of_order(Compiler *c, int blk, int ykw) {
   return 0;
 }
 
-static void emit_block_arg_coerced(Compiler *c, int node, TyKind ot, Buf *b);
+static void emit_block_arg_coerced_h(Compiler *c, int node, TyKind ot, int ot_h, Buf *b);
 /* the same into parameter slot `lv`: one that holds its nil takes the oint */
 static void emit_block_arg_coerced_lv(Compiler *c, int node, LocalVar *lv, TyKind ot, Buf *b) {
   if (lv && slot_is_oint(lv)) emit_oint_expr(c, node, lv->type, b);
-  else emit_block_arg_coerced(c, node, ot, b);
+  else {
+    int ot_h = (lv && ot == lv->type) ? repr_of_slot(c, lv).handle : 0;
+    emit_block_arg_coerced_h(c, node, ot, ot_h, b);
+  }
 }
 /* the yield being emitted in value position is wanted as an oint (set by
    the yield emitter, consumed by emit_block_invoke) */
-static void emit_block_arg_coerced(Compiler *c, int node, TyKind ot, Buf *b) {
+static void emit_block_arg_coerced_h(Compiler *c, int node, TyKind ot, int ot_h, Buf *b) {
   Repr ar = repr_of(c, node);
   TyKind at = ar.as_ty;
   /* an empty `{}` / `[]` stays untyped, and emit_boxed gives it the poly form */
@@ -1416,7 +1400,7 @@ static void emit_block_arg_coerced(Compiler *c, int node, TyKind ot, Buf *b) {
      pruned method's body does) into a typed parameter: the raise, and the
      slot's own value after it, as any typed store takes it */
   else if ((ty_is_unknown_or_void(at)) && !empty_lit && ot != TY_POLY && ot != TY_UNKNOWN && ot != TY_VOID)
-    emit_unresolved_coerced(c, node, ot, b);
+    emit_unresolved_coerced_h(c, node, ot, ot_h, b);
   /* and so is a boxed nil: under --int-overflow=promote an Integer slot
      that can hold nil (an ivar, a local, a method's parameter) is widened
      to the box, while a block parameter it feeds keeps its Integer type,
@@ -1428,23 +1412,12 @@ static void emit_block_arg_coerced(Compiler *c, int node, TyKind ot, Buf *b) {
        (emit_block_arg_coerced_lv); this one is plain: the value, a nil
        raised (the analysis said none reaches it) rather than read as 0 */
     if (oint_kind(ot)) emit_unbox_text(c, ot, t.p ? t.p : "", b);
-    else emit_unbox_nilable_text(c, ot, t.p ? t.p : "", b);
+    else emit_unbox_nilable_text_h(c, ot, ot_h, t.p ? t.p : "", b);
     free(t.p);
   }
-  /* a String into a parameter a mutating callee made a buffer, as a plain
-     assignment of one takes it (#6039). Under --share-strings it takes the
-     String plan's form (emit_str_form's handle face), the handle wherever
-     a method's parameter takes one */
-  else if (ot == TY_STRBUF && at == TY_STRING) emit_str_form_handle(c, node, b);
-  /* the shared handle, its read marked for a proc a yield of it may call,
-     into a plain String parameter: the copy a plain read takes */
-  else if (at == TY_STRBUF && ot == TY_STRING && nk == NK_LocalVariableReadNode) {
-    int svm = view_push_repr(c, node, VR_STRBUF_BOX, 0);
-    int svt = view_push(c, node, TY_STRING);
-    emit_expr(c, node, b);
-    view_pop(c, svt);
-    view_pop(c, svm);
-  }
+  /* a String into a parameter whose slot holds a String handle takes the
+     handle face */
+  else if (ot_h && at == TY_STRING) emit_str_form_handle(c, node, b);
   else emit_expr(c, node, b);
 }
 
@@ -1464,6 +1437,13 @@ static int program_defines_builtin_aset(Compiler *c, int cn) {
          !nt_int(c->nt, c->scopes[mi].def_node, "node_bi", 0);
 }
 int call_targets_yielding_method(Compiler *c, int id);
+/* Does call id's `&` argument raise TypeError, its type no block
+   (cplan_block_arg's CB_RAISE)? */
+static int block_tail_arg_raises(Compiler *c, int id) {
+  const char *cn;
+  int blk = nt_ref(c->nt, id, "block");
+  return blk >= 0 && nt_kind(c->nt, blk) == NK_BlockArgumentNode && cplan_block_arg(c, id, &cn) == CB_RAISE;
+}
 static int block_tail_needs_value_form(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
   /* a tail `yield`: the splice is read for the block's value, and that is
@@ -1570,7 +1550,7 @@ static int block_tail_needs_value_form(Compiler *c, int id) {
       const char *rn = nt_str(nt, r, "name");
       Scope *rs = rn ? comp_scope_of(c, r) : NULL;
       LocalVar *rl = rs ? scope_local(rs, rn) : NULL;
-      if (repr_of_slot(c, rl).kind == RK_STRBUF) return 1;
+      if (repr_of_slot(c, rl).handle) return 1;
     } }
   /* a blockless call to a method that yields (one asking block_given?) is
      spliced too, and its statement form is the same void compound */
@@ -1615,7 +1595,7 @@ void bi_method_side(BiRen *r) {
 }
 
 /* The default dv of block parameter pl (of type pt), on the block side.
-   Under --share-strings a parameter that is the shared handle takes the
+   a parameter that is the shared handle takes the
    handle a default reads off a variable (`|v = s|`, `|v: s|`), as it takes
    a yielded one: coerced, the default bound a copy of s. The default build
    coerces it as before. */
@@ -1709,12 +1689,13 @@ void emit_block_kw_binds(Compiler *c, int blk, int ykw, Scope *bsc, Buf *b, int 
     const char *kpr = kprbuf.p;
     const char *kn = nt_wname(nt, block_keyword_node(c, blk, ki));
     LocalVar *kl = bsc ? scope_local(bsc, kp) : NULL;
-    TyKind kt = kl ? kl->type : TY_UNKNOWN;
+    Repr kr = kl ? repr_of_slot(c, kl) : (Repr){ .as_ty = TY_UNKNOWN };
+    TyKind kt = kr.as_ty; int kh = kr.handle;
     int vn = ykw >= 0 && !ykw_splat ? ie_kwhash_value(c, ykw, kn) : -1;
     int dv = block_keyword_default(c, blk, ki);
     /* a keyword that is the shared handle takes a handle yielded to it
        itself (yield_splice_kw_handles), as a positional one does */
-    if (vn >= 0 && kl && kwh_tmp < 0 && repr_of_slot(c, kl).handle &&
+    if (vn >= 0 && kl && kwh_tmp < 0 && kh &&
         nt_kind(nt, vn) == NK_LocalVariableReadNode) {
       Buf hb; memset(&hb, 0, sizeof hb);
       if (emit_handle_var_ref(c, vn, &hb)) {
@@ -1734,7 +1715,7 @@ void emit_block_kw_binds(Compiler *c, int blk, int ykw, Scope *bsc, Buf *b, int 
                     "sp_box_sym(sp_sym_intern(\"%s\")), &_f); _f ? ", kwh_tmp, kn);
       if (ty_is_untyped(kt)) buf_puts(b, "_v");
       else if (ko) buf_printf(b, "%s(_v)", oint_unbox(kt));
-      else emit_unbox_text(c, kt, "_v", b);
+      else emit_unbox_text_h(c, kt, kh, "_v", b);
       buf_puts(b, " : ");
       if (dv >= 0) emit_block_default(c, kl, dv, kt, bi, b);
       else buf_puts(b, ko ? oint_nil(kt) : kt == TY_RANGE ? "(sp_Range){0}" : default_value_from_compiler(c, kt));
@@ -1927,7 +1908,8 @@ static void emit_block_binds_gathered(Compiler *c, int blk, int t, TyKind at, in
        than the param list the surplus params bind nil (CRuby auto-splat),
        using the same per-slot default the non-splat under-fill path does. */
     LocalVar *bl = bsc ? scope_local(bsc, bp) : NULL;
-    TyKind bt = bl ? bl->type : TY_UNKNOWN;
+    Repr br = bl ? repr_of_slot(c, bl) : (Repr){ .as_ty = TY_UNKNOWN };
+    TyKind bt = br.as_ty; int bh = br.handle;
     /* a parameter that takes the handle (block_splat_pull_args), bound
        from a gathered Array of plain Strings: no value there was pulled
        into the handle (`yield(*[a[0]])`), so the block would append to
@@ -1946,9 +1928,9 @@ static void emit_block_binds_gathered(Compiler *c, int blk, int t, TyKind at, in
        nil tag. Such a parameter holds no other kind: an Integer and a
        Float element box it (ty_unify). */
     else if (et == TY_POLY && !ty_is_untyped(bt) && slot_is_oint(bl))
-      emit_unbox_nilable_text(c, bt, eb.p ? eb.p : "", b);
+      emit_unbox_nilable_text_h(c, bt, bh, eb.p ? eb.p : "", b);
     else if (et == TY_POLY && !ty_is_untyped(bt))
-      emit_unbox_text(c, bt, eb.p ? eb.p : "", b);
+      emit_unbox_text_h(c, bt, bh, eb.p ? eb.p : "", b);
     /* a plain element into a parameter that holds its nil: wrapped */
     else if (oint_kind(et) && slot_is_oint(bl))
       buf_printf(b, "%s(%s)", oint_of(bt), eb.p ? eb.p : "0");
@@ -1981,7 +1963,8 @@ static void emit_block_binds_gathered(Compiler *c, int blk, int t, TyKind at, in
     buf_setf(&oprbuf, "%s", rename_local(op));
     bi_method_side(bi);
     LocalVar *ol = bsc ? scope_local(bsc, op) : NULL;
-    TyKind ot = ol ? ol->type : TY_UNKNOWN;
+    Repr orr = ol ? repr_of_slot(c, ol) : (Repr){ .as_ty = TY_UNKNOWN };
+    TyKind ot = orr.as_ty; int oh = orr.handle;
     int dv = block_opt_default(c, blk, oi);
     const char *odflt = slot_is_oint(ol) ? oint_nil(ot) : ot == TY_RANGE ? "(sp_Range){0}" : default_value_from_compiler(c, ot);
     if (!as_expr) emit_indent(b, indent);
@@ -1991,8 +1974,8 @@ static void emit_block_binds_gathered(Compiler *c, int blk, int t, TyKind at, in
     buf_printf(b, "(%d < _t%d ? ", oi, t_ot);
     if (ot == TY_POLY && !ty_is_untyped(et)) emit_boxed_text(c, et, eb.p ? eb.p : "0", b);
     else if (et == TY_POLY && !ty_is_untyped(ot) && slot_is_oint(ol))
-      emit_unbox_nilable_text(c, ot, eb.p ? eb.p : "", b);
-    else if (et == TY_POLY && !ty_is_untyped(ot)) emit_unbox_text(c, ot, eb.p ? eb.p : "", b);
+      emit_unbox_nilable_text_h(c, ot, oh, eb.p ? eb.p : "", b);
+    else if (et == TY_POLY && !ty_is_untyped(ot)) emit_unbox_text_h(c, ot, oh, eb.p ? eb.p : "", b);
     else if (oint_kind(et) && slot_is_oint(ol)) buf_printf(b, "%s(%s)", oint_of(ot), eb.p ? eb.p : "0");
     else buf_puts(b, eb.p ? eb.p : "");
     buf_puts(b, " : ");
@@ -2043,7 +2026,8 @@ static void emit_block_binds_gathered(Compiler *c, int blk, int t, TyKind at, in
     buf_setf(&qprbuf, "%s", rename_local(qp));
     bi_method_side(bi);
     LocalVar *ql = bsc ? scope_local(bsc, qp) : NULL;
-    TyKind qt = ql ? ql->type : TY_UNKNOWN;
+    Repr qr = ql ? repr_of_slot(c, ql) : (Repr){ .as_ty = TY_UNKNOWN };
+    TyKind qt = qr.as_ty; int qh = qr.handle;
     const char *qdflt = qt == TY_RANGE ? "(sp_Range){0}" : default_value_from_compiler(c, qt);
     if (!as_expr) emit_indent(b, indent);
     buf_printf(b, "lv_%s = ", qprbuf.p);
@@ -2064,7 +2048,7 @@ static void emit_block_binds_gathered(Compiler *c, int blk, int t, TyKind at, in
       buf_puts(b, bx.p ? bx.p : acc); free(bx.p);
     }
     else if (et == TY_POLY && !ty_is_untyped(qt))
-      emit_unbox_text(c, qt, acc, b);
+      emit_unbox_text_h(c, qt, qh, acc, b);
     else buf_puts(b, acc);
     buf_printf(b, " : %s); })", qo ? oint_nil(qt) : qdflt);
     buf_puts(b, as_expr ? "; " : ";\n");
@@ -2449,7 +2433,8 @@ void emit_block_binds(Compiler *c, int blk, const int *yargs, int yc,
     buf_printf(b, "lv_%s = ", bpr);
     if (poly_splat_tmp >= 0) {
       LocalVar *bl = bsc ? scope_local(bsc, bp) : NULL;
-      TyKind bt = bl ? bl->type : TY_UNKNOWN;
+      Repr br = bl ? repr_of_slot(c, bl) : (Repr){ .as_ty = TY_UNKNOWN };
+      TyKind bt = br.as_ty; int bh = br.handle;
       char psrc[160];
       if (k == 0)
         snprintf(psrc, sizeof psrc, "(_fs%d ? sp_poly_index_poly(_t%d, sp_box_int(0)) : _t%d)",
@@ -2458,7 +2443,7 @@ void emit_block_binds(Compiler *c, int blk, const int *yargs, int yc,
         snprintf(psrc, sizeof psrc, "(_fs%d ? sp_poly_index_poly(_t%d, sp_box_int(%d)) : sp_box_nil())",
                  poly_splat_tmp, poly_splat_tmp, k);
       if (ty_is_untyped(bt)) buf_puts(b, psrc);
-      else emit_unbox_text(c, bt, psrc, b);
+      else emit_unbox_text_h(c, bt, bh, psrc, b);
     }
     else if (k < yc) {
       /* boxed into a poly slot, unboxed into a typed one, and an empty `[]`
@@ -2502,7 +2487,7 @@ void emit_block_binds(Compiler *c, int blk, const int *yargs, int yc,
     bi_method_side(bi);
     const char *opr = oprbuf.p;
     LocalVar *ol = bsc ? scope_local(bsc, op) : NULL;
-    TyKind ot = ol ? ol->type : TY_UNKNOWN;
+    TyKind ot = ol ? repr_of_slot(c, ol).as_ty : TY_UNKNOWN;
     int dv = block_opt_default(c, blk, oi);
     int yi = P + oi;
     const char *odflt = ot == TY_RANGE ? "(sp_Range){0}" : default_value_from_compiler(c, ot);
@@ -2648,8 +2633,8 @@ static int block_site_tail_untyped(Compiler *c) {
    body emitted in place, as statements at `indent`, or with as_expr as a
    statement expression whose value is the block's, read into a slot of
    type want_ty. */
-void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr,
-                       TyKind want_ty) {
+void emit_block_invoke_h(Compiler *c, int site, Buf *b, int indent, int as_expr,
+                         TyKind want_ty, int want_h) {
   /* want_ty: the consumer's slot type for the block's value (the YieldNode's
      unified type). A poly slot must receive sp_RbVal even when THIS block's
      tail is concrete (a yield-result union of an rbs-seeded Hash and a class
@@ -2744,7 +2729,7 @@ void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr,
      `return` inside it exits that method, not the inlined region. */
   g_method_pr_label = g_fn_pr_label; g_method_pr_var = g_fn_pr_var;
   /* (and the slot's form: an inline answering its oint set g_ret_oint) */
-  g_ret_type = g_fn_ret_type; g_ret_oint = g_fn_ret_oint;
+  g_ret_type = g_fn_ret_type; g_ret_handle = g_fn_ret_handle; g_ret_oint = g_fn_ret_oint;
   g_method_pr_exc_depth = 0;   /* the real function's funnel sits at depth 0 */
   g_method_pr_rescue_depth = 0;
   g_method_pr_ensure_depth = 0;
@@ -2752,7 +2737,7 @@ void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr,
      spliced: its `return` leaves that inline */
   { const BlockRetHome *h = block_ret_home(blk);
     if (h) {
-      g_method_pr_label = h->label; g_method_pr_var = h->var; g_ret_type = h->rt; g_ret_oint = h->ro;
+      g_method_pr_label = h->label; g_method_pr_var = h->var; g_ret_type = h->rt; g_ret_handle = h->rh; g_ret_oint = h->ro;
       g_method_pr_exc_depth = h->exc; g_method_pr_ensure_depth = h->ens; g_method_pr_rescue_depth = h->rsc;
     } }
   /* likewise, the block body's `self` and emitting-class are the CALLER's */
@@ -2770,8 +2755,10 @@ void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr,
   g_lowered_blk_name = g_yield_lowered_blk_fallback;
   g_yield_proc_ref = g_yield_proc_ref_fallback;
   g_yield_slot_ty = g_yield_slot_ty_fallback;
+  g_yield_slot_handle = g_yield_slot_handle_fallback;
   g_yield_proc_ref_fallback = g_yield_proc_ref_fallback2;
   g_yield_slot_ty_fallback = g_yield_slot_ty_fallback2;
+  g_yield_slot_handle_fallback = g_yield_slot_handle_fallback2;
   /* The fallback level just consumed, refilled from the yield-target entries
      when the block now current has one */
   {
@@ -2785,7 +2772,7 @@ void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr,
   char nxbuf[32]; int nx_tmp = 0;
   int nx_carried = 0;   /* the splice ends in the `next` carrier, its value */
   int bn3 = 0; const int *bd3 = bbody >= 0 ? nt_arr(nt, bbody, "body", &bn3) : NULL;
-  TyKind nx_bt = TY_NIL; int nx_tail_stmt = 0;
+  TyKind nx_bt = TY_NIL; int nx_h = 0; int nx_tail_stmt = 0;
   if (nx_own) {
     g_loop_exc_base = g_exc_frame_depth; g_loop_rescue_base = g_rescue_save_depth;
     g_loop_ensure_base = g_ensure_depth;
@@ -2803,9 +2790,9 @@ void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr,
          Integer next is the nullable Integer, not nil */
       { TyKind nxv = block_next_value_ntype(c, bbody);
         if (!ty_is_unknown_or_void(nxv)) nx_bt = ty_unify(nx_bt, nxv); }
-      /* a yield read as the shared handle (emit_strbuf_route): the carrier
+      /* a yield read as the shared handle: the carrier
          is the handle, which each `next` and the tail hand on */
-      if (want_ty == TY_STRBUF) nx_bt = TY_STRBUF;
+      if (want_h) { nx_bt = TY_STRING; nx_h = 1; }
       if (bn3 > 0) {
         NodeKind tty3_k = nt_kind(nt, bd3[bn3 - 1]);
         nx_tail_stmt = (tty3_k == NK_IfNode || tty3_k == NK_CaseNode ||
@@ -2825,8 +2812,9 @@ void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr,
                                                        oint_kind(nx_bt) || stmts_diverge(c, bbody)));
       /* a `next nil` into an Integer or Float slot is the slot's nil, and
          a `next` into the handle carrier adopts its value */
-      g_ie_next_ty = (nx_bt == TY_INT || nx_bt == TY_FLOAT || nx_bt == TY_STRBUF ||
+      g_ie_next_ty = (nx_bt == TY_INT || nx_bt == TY_FLOAT || nx_bt == TY_STRING || nx_h ||
                       ty_is_array(nx_bt) || ty_is_hash(nx_bt)) ? nx_bt : TY_UNKNOWN;
+      g_ie_next_handle = nx_h;
       g_ie_next_oint = ywo && oint_kind(nx_bt);
       /* the carrier holds the value while an `ensure` the block leaves
          through runs, before the yield's caller takes it: rooted then
@@ -2840,11 +2828,11 @@ void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr,
       else if (nx_bt == TY_INT || nx_bt == TY_BOOL || nx_bt == TY_SYMBOL)
         buf_printf(b, "sp_int _t%d = 0; ", nx_tmp);
       else if (proc_slot_is_ptr(nx_bt)) {
-        emit_ctype(c, nx_bt, b); buf_printf(b, " _t%d = NULL; ", nx_tmp);
+        emit_ctype_h(c, nx_bt, nx_h, b); buf_printf(b, " _t%d = NULL; ", nx_tmp);
         if (ty_is_array(nx_bt) || ty_is_hash(nx_bt)) {
           emit_gc_root_tmp(c, nx_bt, nx_tmp, b); buf_puts(b, " ");
         }
-        else if (emit_bv_root(c, bbody, nx_bt, nx_tmp, b)) buf_puts(b, " ");
+        else if (emit_bv_root_h(c, bbody, nx_bt, nx_h, nx_tmp, b)) buf_puts(b, " ");
       }
       /* a Float, a Range, a Rational ...: the carrier is the value's own C
          type, not the sp_int it was declared as (a Float next truncated, a
@@ -2865,7 +2853,7 @@ void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr,
       buf_puts(b, "do { ");
     }
     else {
-      g_ie_next_var = NULL; g_ie_res_poly = 0; g_ie_next_ty = TY_UNKNOWN; g_ie_next_oint = 0;
+      g_ie_next_var = NULL; g_ie_res_poly = 0; g_ie_next_ty = TY_UNKNOWN; g_ie_next_handle = 0; g_ie_next_oint = 0;
       emit_indent(b, indent); buf_puts(b, "do {\n");
     }
   }
@@ -2916,7 +2904,7 @@ void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr,
       if (void_tail) emit_expr(c, tl3, &tb);
       else if (g_ie_res_poly) emit_boxed(c, tl3, &tb);
       else if (g_ie_next_oint && oint_kind(nx_bt)) emit_oint_expr(c, tl3, nx_bt, &tb);   /* the next-var is the oint */
-      else if (nx_bt == TY_STRBUF) emit_strbuf_handle_of(c, tl3, &tb);
+      else if (nx_h) emit_strbuf_handle_of(c, tl3, &tb);
       else emit_expr_slot(c, tl3, nx_bt, &tb);
       cg_pre_leave(svp3);
       if (void_tail) buf_puts(b, "(void)(");
@@ -2943,14 +2931,15 @@ void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr,
     }
     if (rd_lbl && rd_head >= bn3 - 1) buf_printf(b, "_redo_%d: ; ", rd_lbl);
     const char *sv_rv = g_result_var; int sv_rp = g_result_poly; TyKind sv_rty = g_result_ty;
-    int sv_ro = g_result_oint;
-    g_result_var = nxbuf; g_result_poly = g_ie_res_poly; g_result_ty = g_ie_res_poly ? TY_POLY : nx_bt;
+    int sv_rh = g_result_handle; int sv_ro = g_result_oint;
+    g_result_var = nxbuf; g_result_poly = g_ie_res_poly;
+    g_result_ty = g_ie_res_poly ? TY_POLY : nx_bt; g_result_handle = g_ie_res_poly ? 0 : nx_h;
     g_result_oint = g_ie_next_oint && !g_ie_res_poly && oint_kind(nx_bt);   /* the carrier is the oint: the arms store that form */
     emit_stmt_tail(c, bd3[bn3 - 1], b, 0);
-    g_result_var = sv_rv; g_result_poly = sv_rp; g_result_ty = sv_rty; g_result_oint = sv_ro;
+    g_result_var = sv_rv; g_result_poly = sv_rp; g_result_ty = sv_rty; g_result_handle = sv_rh; g_result_oint = sv_ro;
   }
-  else if (as_expr && !nx_own && want_ty == TY_STRBUF && bn3 > 0 && !stmts_diverge(c, bbody)) {
-    /* --share-strings: a yield read as the shared handle (emit_strbuf_route)
+  else if (as_expr && !nx_own && want_h && bn3 > 0 && !stmts_diverge(c, bbody)) {
+    /* a yield read as the shared handle
        answers its block's String as one */
     /* (a block that ends in a raise has no String to answer: asked for its
        handle, `raise "b"` was wrapped as one, a void in SP_STR_HDL, and the
@@ -3025,6 +3014,27 @@ void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr,
     buf_puts(b, "; ");
   }
   else if (as_expr && !nx_own && want_poly && bn3 > 0 &&
+           nt_kind(nt, bd3[bn3 - 1]) == NK_CallNode && block_tail_arg_raises(c, bd3[bn3 - 1])) {
+    /* a call whose `&` argument cannot become a block raises TypeError
+       before it runs (`t { xs.each(&[1]) }`): its value never comes, and
+       the boxed slot takes nil, where the statement form re-read the
+       iterator's receiver into it */
+    if (block_of_body(c, bbody) >= 0) emit_block_locals_reset(c, block_of_body(c, bbody), b, 0);
+    for (int k3 = 0; k3 < bn3 - 1; k3++) {
+      if (rd_lbl && k3 == rd_head) buf_printf(b, "_redo_%d: ; ", rd_lbl);
+      emit_stmt(c, bd3[k3], b, 0);
+    }
+    if (rd_lbl && rd_head >= bn3 - 1) buf_printf(b, "_redo_%d: ; ", rd_lbl);
+    { Buf tb; memset(&tb, 0, sizeof tb);
+      CgPre svp3 = cg_pre_enter(b, 0);
+      emit_expr(c, bd3[bn3 - 1], &tb);
+      cg_pre_leave(svp3);
+      buf_puts(b, "(void)(");
+      buf_drain_to(&tb, b);
+      buf_puts(b, "); sp_box_nil(); ");
+      }
+  }
+  else if (as_expr && !nx_own && want_poly && bn3 > 0 &&
            (ty_is_object(comp_ntype(c, bd3[bn3 - 1])) ||
             /* A CALL whose value the statement form does not carry: `p x`
                emits as fputs + putchar, so the statement expression's value is
@@ -3038,7 +3048,7 @@ void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr,
                String): boxed, or the splice handed the raw sp_int to an
                sp_RbVal (`groups[yield(x)] ||= []` under two block kinds) */
             comp_ntype(c, bd3[bn3 - 1]) == TY_INT || comp_ntype(c, bd3[bn3 - 1]) == TY_FLOAT ||
-            comp_ntype(c, bd3[bn3 - 1]) == TY_STRING || repr_of(c, bd3[bn3 - 1]).kind == RK_STRBUF ||
+            comp_ntype(c, bd3[bn3 - 1]) == TY_STRING || repr_is_strbuf(repr_of(c, bd3[bn3 - 1])) ||
             comp_ntype(c, bd3[bn3 - 1]) == TY_BOOL ||
             comp_ntype(c, bd3[bn3 - 1]) == TY_SYMBOL ||
             /* an Array or a Hash tail likewise (`{ |x| [x, nil] }` beside a
@@ -3256,6 +3266,11 @@ void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr,
   ren_copy_free(&bi.k);
   #undef BI_BLOCK_SIDE
   #undef BI_METHOD_SIDE
+}
+
+void emit_block_invoke(Compiler *c, int site, Buf *b, int indent, int as_expr,
+                       TyKind want_ty) {
+  emit_block_invoke_h(c, site, b, indent, as_expr, want_ty, 0);
 }
 
 /* Inline a yielding method call in expression position: ({ ...; value; }).
@@ -4063,7 +4078,46 @@ static int emit_polls(Compiler *c, int body, Buf *b, int indent, int uncounted, 
   return 0;
 }
 
+/* The body of the caller's literal block, when a loop runs it in place of a
+   forwarded `&` (emit_iteration_stmt_body: `def each(&block) =
+   @items.each(&block)` with @items not typed when the forward desugar ran).
+   That body is the caller's code, as a yield's spliced block is: it runs
+   with the caller's renames, self and break target, and a yield in it goes
+   to the block one level out, as emit_block_invoke switches them. Run
+   under the callee's, a yield in the body came back to this same block
+   (map's `__enum_acc << yield(e)` pushed its own accumulator), and an ivar
+   in it was read off the callee's self. */
+static int g_fwd_splice_body = -1;
 void emit_loop_body(Compiler *c, int body, Buf *b, int indent) {
+  if (body >= 0 && body == g_fwd_splice_body) {
+    g_fwd_splice_body = -1;
+    CgYieldState svy = g_cg.yield; CgSelfBind svs = { g_self, g_self_deref, g_emitting_class_id };
+    BiRen bi = { .cs_nren = g_nren };
+    bi.bi_nren = g_block_nren < bi.cs_nren ? g_block_nren : bi.cs_nren;
+    bi.cnt = bi.cs_nren - bi.bi_nren;
+    bi_block_side(&bi);
+    g_block_id = g_yield_block_fallback; g_yield_block_fallback = -1;
+    g_block_nren = g_yield_block_fallback_nren;
+    g_block_param_name = g_block_owner_param_name;
+    g_block_owner_param_name = g_yield_block_fallback_param_name;
+    if (g_yield_self_fallback) { g_self = g_yield_self_fallback; g_self_deref = g_yield_self_deref_fallback; g_emitting_class_id = g_yield_emitting_class_fallback; }
+    g_yield_self_fallback = g_yield_self_fallback2;
+    g_yield_self_deref_fallback = g_yield_self_deref_fallback2;
+    g_yield_emitting_class_fallback = g_yield_emitting_class_fallback2;
+    CgLoopState svl = g_cg.loop;
+    g_brk_ser_var = g_block_brk_var;
+    g_brk_ensure_base = g_block_brk_ebase;
+    g_brk_exc_base = g_block_brk_exc_base;
+    g_brk_rescue_base = g_block_brk_rescue_base;
+    g_block_brk_var = g_yield_blk_brk_fallback;
+    g_block_brk_ebase = g_yield_blk_brk_efallback;
+    emit_loop_body(c, body, b, indent);
+    g_cg.loop = svl;
+    bi_method_side(&bi); ren_copy_free(&bi.k);
+    g_cg.yield = svy; g_self = svs.self; g_self_deref = svs.deref; g_emitting_class_id = svs.cls;
+    g_fwd_splice_body = body;
+    return;
+  }
   int poll_uncounted = g_loop_poll.uncounted; g_loop_poll.uncounted = 0;
   int poll_nest = ++g_loop_poll.poll_nest;
   /* break/next inside this body exit THIS C loop: record the live
@@ -4076,7 +4130,7 @@ void emit_loop_body(Compiler *c, int body, Buf *b, int indent) {
   /* A `next <v>` in this body leaves THIS loop's iteration, so the value slot
      an enclosing collecting block opened (g_ie_next_var) is not its target.
      g_ie_res_poly stays: the while-as-value emitter sets it for its `break`. */
-  g_ie_next_var = NULL; g_ie_next_ty = TY_UNKNOWN;
+  g_ie_next_var = NULL; g_ie_next_ty = TY_UNKNOWN; g_ie_next_handle = 0;
   int lbl = subtree_has_own_redo(c->nt, body) ? redo_label_push(body) : 0;
   int has_redo = lbl != 0;
   /* a block body's label goes after its setup, where emit_stmts puts it */
@@ -4158,23 +4212,7 @@ int emit_tap_then_expr(Compiler *c, int id, Buf *b) {
 
   int tr = ++g_tmp;
   Buf rb; memset(&rb, 0, sizeof rb);
-  /* --share-strings: a block parameter that is the shared handle is bound
-     to the receiver's own String: a handle receiver's handle, a fresh
-     String as a handle of its own (emit_strbuf_handle_of), and tap answers
-     it. A copy wrapped as a new handle forked the parameter off the
-     receiver. */
-  int hparam = 0;
-  if (et == TY_STRING && p0) {
-    Scope *hsc = comp_scope_of(c, block);
-    /* (an inlined method's parameter is renamed; its slot keeps the name it
-       was declared under) */
-    LocalVar *hlv = hsc ? scope_local(hsc, p0) : NULL;
-    if (!hlv && hsc) hlv = scope_local(hsc, block_param_name(c, block, 0));
-    hparam = repr_of_slot(c, hlv).handle;
-  }
-  /* A String tap retains the receiver it will return. The block can
-     rebind its slot or move its payload before a byte consumer reads it. */
-  int tap_handle = is_tap && et == TY_STRING;
+  int et_h = 0;
   /* the adopted empty-literal receiver materializes as a FRESH mutable container
      of the block-param type -- emit_expr would render `[]` as its own untyped
      default (sp_IntArray_new()), mismatching et (#3200). */
@@ -4182,15 +4220,15 @@ int emit_tap_then_expr(Compiler *c, int id, Buf *b) {
     if (et == TY_POLY_ARRAY) buf_puts(&rb, "sp_PolyArray_new()");
     else buf_printf(&rb, "sp_%sArray_new()", array_kind(et) ? array_kind(et) : "Int");
   }
-  else if (hparam || tap_handle) {
+  else if (et == TY_STRING) {
     emit_strbuf_handle_of(c, recv, &rb);
-    et = TY_STRBUF;
+    et_h = 1;
   }
   /* a receiver that can be nil is held as its oint: the parameter gets
      the nil (`x = nil; x.then { |y| y.nil? }`), and unwrapping it here
      raised before the block ran */
-  int ro = !empty_arr_adopt && !hparam && !et_nil && !et_void && oint_kind(et) && node_is_oint(c, recv);
-  if (empty_arr_adopt || hparam || tap_handle) ;
+  int ro = !empty_arr_adopt && !et_h && !et_nil && !et_void && oint_kind(et) && node_is_oint(c, recv);
+  if (empty_arr_adopt || et_h) ;
   else if (et_void) {
     Buf vb; memset(&vb, 0, sizeof vb);
     emit_expr(c, recv, &vb);
@@ -4201,21 +4239,21 @@ int emit_tap_then_expr(Compiler *c, int id, Buf *b) {
   else if (ro) emit_oint_expr(c, recv, et, &rb);
   else if (et_nil) emit_boxed(c, recv, &rb); else emit_expr_face(c, recv, et, &rb);
   emit_indent(g_pre, g_indent);
-  if (ro) buf_puts(g_pre, oint_ctype(et)); else emit_ctype(c, et, g_pre);
+  if (ro) buf_puts(g_pre, oint_ctype(et)); else emit_ctype_h(c, et, et_h, g_pre);
   buf_printf(g_pre, " _t%d = %s;\n", tr, rb.p ? rb.p : ""); free(rb.p);
-  if (needs_root(et)) { emit_indent(g_pre, g_indent); emit_gc_root_tmp(c, et, tr, g_pre); buf_puts(g_pre, "\n"); }
+  if (needs_root(et)) { emit_indent(g_pre, g_indent); emit_gc_root_tmp_h(c, et, et_h, tr, g_pre); buf_puts(g_pre, "\n"); }
 
   /* a then result temp is declared outside the (optional) shadow block so the
      block value escapes it. */
-  int tres = 0, tres_o = 0; TyKind rett = TY_VOID;
-  /* --share-strings: `then` read as the handle (emit_strbuf_route), or
-     stored as one (a call marked to hand out the handle), answers its
-     block's value as one */
-  int hres = is_then && (repr_of(c, id).demand || repr_of(c, id).as_ty == TY_STRBUF);
+  int tres = 0, tres_o = 0; TyKind rett = TY_VOID; int rett_h = 0;
+  /* `then` read as the handle, or stored as one (a call
+     marked to hand out the handle), answers its block's value as one */
+  int hres = is_then && native_handle_wanted(c, id);
   /* (one representation: a String value of either face is collected as the handle) */
   if (is_then && repr_of(c, id).as_ty == TY_STRING) hres = 1;
   if (is_then) {
-    rett = hres ? TY_STRBUF : repr_of(c, id).as_ty;
+    rett = hres ? TY_STRING : repr_of(c, id).as_ty;
+    rett_h = hres;
     /* A body that always `break`s completes normally nowhere, so it publishes
        no result type and `void` cannot declare the slot the substrate writes
        (#3986). The break itself delivers its value through sp_brk_val, and the
@@ -4228,9 +4266,9 @@ int emit_tap_then_expr(Compiler *c, int id, Buf *b) {
        slot is its oint, the substrate stores that form (g_oint.bv_dest_oint) */
     tres_o = oint_kind(rett) && node_is_oint(c, id);
     emit_indent(g_pre, g_indent);
-    if (tres_o) buf_puts(g_pre, oint_ctype(rett)); else emit_ctype(c, rett, g_pre);
+    if (tres_o) buf_puts(g_pre, oint_ctype(rett)); else emit_ctype_h(c, rett, rett_h, g_pre);
     buf_printf(g_pre, " _t%d = %s;\n", tres, tres_o ? oint_nil(rett) : default_value_from_compiler(c, rett));
-    if (needs_root(rett)) { emit_indent(g_pre, g_indent); emit_gc_root_tmp(c, rett, tres, g_pre); buf_puts(g_pre, "\n"); }
+    if (needs_root(rett)) { emit_indent(g_pre, g_indent); emit_gc_root_tmp_h(c, rett, rett_h, tres, g_pre); buf_puts(g_pre, "\n"); }
   }
 
   /* pin the block param to the receiver type if inference widened it */
@@ -4240,7 +4278,8 @@ int emit_tap_then_expr(Compiler *c, int id, Buf *b) {
      slot holds its nil was bound plain and the C did not build) */
   LocalVar *tlv0 = (tsc && p0) ? scope_local(tsc, block_param_name(c, block, 0)) : NULL;
   TyKind tsaved0 = tlv0 ? tlv0->type : TY_UNKNOWN;
-  int use_shadow = tlv0 && tlv0->type != et && et != TY_UNKNOWN;
+  Repr tlvr = tlv0 ? repr_of_slot(c, tlv0) : (Repr){0};
+  int use_shadow = tlv0 && (tlvr.as_ty != et || tlvr.handle != et_h) && et != TY_UNKNOWN;
   /* A boxed receiver over a SCALAR block parameter keeps the parameter typed
      and unboxes the value into it, rather than shadowing the parameter as
      boxed: the body was inferred against the scalar and reads it as one
@@ -4270,7 +4309,7 @@ int emit_tap_then_expr(Compiler *c, int id, Buf *b) {
     for (int j = 0; j < bn; j++) infer_subtree(c, bb[j]);
     emit_indent(g_pre, g_indent); buf_puts(g_pre, "{\n");
     din = g_indent + 1;
-    emit_indent(g_pre, din); emit_ctype(c, et, g_pre);
+    emit_indent(g_pre, din); emit_ctype_h(c, et, et_h, g_pre);
     if (ro) buf_printf(g_pre, " lv_%s = %s(_t%d);\n", p0, oint_arg(et), tr);
     else buf_printf(g_pre, " lv_%s = _t%d;\n", p0, tr);
     if (!(cg_is_captured(p0)))
@@ -4317,8 +4356,9 @@ int emit_tap_then_expr(Compiler *c, int id, Buf *b) {
        the arms and the tail on the tail's kind (#4747). */
     Repr tailr = repr_of(c, bb[bn - 1]);
     TyKind tailt = tailr.as_ty;
-    g_oint.bv_dest_ty = hres ? TY_STRBUF
+    g_oint.bv_dest_ty = hres ? TY_STRING
                  : (rett == TY_POLY_ARRAY && tailr.elem != TY_POLY && array_to_poly_fn(tailt)) ? rett : TY_UNKNOWN;
+    g_oint.bv_dest_handle = hres;
     if (tres_o) g_oint.bv_dest_oint = 1;
     emit_block_value_into(c, block, destbuf, rett == TY_POLY, din);
   }
@@ -4342,15 +4382,14 @@ int emit_tap_then_expr(Compiler *c, int id, Buf *b) {
   /* The retained receiver supplies tap's result after the block. Its
      bytes view uses the live payload so a subsequent box keeps the
      same String object. */
-  TyKind result_view = TY_UNKNOWN;
-  if (is_tap && et == TY_STRBUF && repr_of(c, id).as_ty == TY_STRING &&
-      !repr_of(c, id).demand && !(view_type_top(id, &result_view) && result_view == TY_STRBUF))
+  if (is_tap && et_h && repr_of(c, id).as_ty == TY_STRING &&
+      !native_handle_wanted(c, id))
     buf_printf(b, "sp_strbuf_read(_t%d)", tr);
   /* tap's value is the receiver's oint, unwrapped for a plain reader */
   else if (is_tap && ro && !node_is_oint(c, id)) buf_printf(b, "%s(_t%d)", oint_arg(et), tr);
   /* (one representation: a then the mode collected as the handle answers
      its bytes face where the node is a String) */
-  else if (!is_tap && repr_of(c, id).as_ty == TY_STRING) buf_printf(b, "SP_STR_B(_t%d)", tres);
+  else if (!is_tap && !native_handle_wanted(c, id) && repr_of(c, id).as_ty == TY_STRING) buf_printf(b, "SP_STR_B(_t%d)", tres);
   else buf_printf(b, "_t%d", is_tap ? tr : tres);
   return 1;
 }
@@ -4380,9 +4419,10 @@ static void emit_block_param_nil(Compiler *c, TyKind pt, Buf *b) {
    container, so emit_unbox_text is never asked for a struct-by-value slot. */
 void emit_block_param_from_boxed(Compiler *c, const char *pname, TyKind pt,
                                  const char *src, Buf *b) {
+  int is_h = (pt == TY_STRING);
   buf_printf(b, "lv_%s = ", pname);
   if (pt == TY_POLY) buf_puts(b, src);
-  else emit_unbox_text(c, pt, src, b);
+  else emit_unbox_text_h(c, pt, is_h, src, b);
   buf_puts(b, ";\n");
 }
 
@@ -4521,7 +4561,11 @@ int iter_value_answers_recv(Compiler *c, int id) {
           comp_ntype(c, nt_ref(nt, id, "receiver")) == TY_OBJ_RANGE)) ||
         /* a Range of objects' each answers the Range too */
         (sp_streq(name, "each") && nt_ref(nt, id, "block") >= 0 && nt_ref(nt, id, "receiver") >= 0 &&
-         comp_ntype(c, nt_ref(nt, id, "receiver")) == TY_OBJ_RANGE);
+         comp_ntype(c, nt_ref(nt, id, "receiver")) == TY_OBJ_RANGE) ||
+        /* a String's upto the Range lowering left (a boxed end or flag, the
+           arm of a rest's splat) answers the String */
+        (sp_streq(name, "upto") && nt_ref(nt, id, "block") >= 0 && nt_ref(nt, id, "receiver") >= 0 &&
+         comp_ntype(c, nt_ref(nt, id, "receiver")) == TY_STRING);
 }
 
 /* A receiver the value of an iteration answers is read twice, once under the
@@ -4769,7 +4813,7 @@ static void emit_filter_body(Compiler *c, int body, int tnv, int tk, int is_rej,
   int bn = 0; const int *bb = nt_arr(nt, body, "body", &bn);
   CgLoopState sv_loop = g_cg.loop;
   char nxbuf[32]; snprintf(nxbuf, sizeof nxbuf, "_t%d", tnv);
-  g_ie_next_var = nxbuf; g_ie_res_poly = 1; g_ie_next_ty = TY_UNKNOWN;
+  g_ie_next_var = nxbuf; g_ie_res_poly = 1; g_ie_next_ty = TY_UNKNOWN; g_ie_next_handle = 0;
   g_loop_exc_base = g_exc_frame_depth; g_loop_rescue_base = g_rescue_save_depth; g_loop_ensure_base = g_ensure_depth;
   g_c_loop_depth++;
   /* The loop may be the builtin arm of a poly dispatch, beside a class's
@@ -4861,7 +4905,7 @@ int emit_hash_filter_loop(Compiler *c, int recv, int block, TyKind rt, const cha
   buf_printf(b, " if (_t%d->len > _t%d) sp_raise_cls(\"RuntimeError\","
                 " \"can't add a new key into hash during iteration\");", t, tn);
   buf_printf(b, " if (_t%d < 0) _t%d = %ssp_poly_truthy(_t%d);", tk, tk, is_rej ? "!" : "", tnv);
-  buf_printf(b, " if (!_t%d) sp_%sHash_delete%s(_t%d, _t%d);", tk, hn, rt == TY_STR_POLY_HASH ? "_bytes" : "", t, tkey);
+  buf_printf(b, " if (!_t%d) sp_%sHash_delete(_t%d, _t%d);", tk, hn, t, tkey);
   buf_printf(b, " else if (_t%d < _t%d->len && ", ti, t);
   if (hkt == TY_POLY) buf_printf(b, "sp_rbval_eql_key(_t%d->keys[_t%d->order[_t%d]], _t%d)", t, t, ti, tkey);
   else if (hkt == TY_STRING) buf_printf(b, "sp_str_eq(_t%d->order[_t%d], _t%d)", t, ti, tkey);
@@ -4910,11 +4954,16 @@ int emit_hash_filter_loop(Compiler *c, int recv, int block, TyKind rt, const cha
      the pair itself, or is reassigned, and then allocates, so a collectable
      one is rooted, as the each loop's are */
   if (kp) {
-    emit_indent(b, indent + 1); emit_ctype(c, hkt, b);
-    buf_printf(b, " lv_%s = _t%d;", kp, tkey);
-    if (hkt == TY_POLY) buf_printf(b, " SP_GC_ROOT_RBVAL(lv_%s);", kp);
-    else if (hkt == TY_STRING) buf_printf(b, " SP_GC_ROOT_STR(lv_%s);", kp);
-    buf_puts(b, "\n");
+    emit_indent(b, indent + 1);
+    if (hkt == TY_STRING) {
+      buf_printf(b, "sp_String *lv_%s = sp_String_key_handle(_t%d); SP_GC_ROOT(lv_%s);\n", kp, tkey, kp);
+    }
+    else {
+      emit_ctype(c, hkt, b);
+      buf_printf(b, " lv_%s = _t%d;", kp, tkey);
+      if (hkt == TY_POLY) buf_printf(b, " SP_GC_ROOT_RBVAL(lv_%s);", kp);
+      buf_puts(b, "\n");
+    }
   }
   if (vp && hash_int_vals_nil(c, recv, rt)) {
     /* a value that can be nil (D3b-ii), bound as the parameter holds it */
@@ -4927,11 +4976,11 @@ int emit_hash_filter_loop(Compiler *c, int recv, int block, TyKind rt, const cha
   else if (vp) {
     /* a value of a Hash that holds the handle (elem_held) binds as that
        handle into a parameter whose slot is one, its bytes into any other */
-    int vh = typed_elem_held(rt) == TY_STRBUF && repr_of_slot(c, vlv).kind == RK_STRBUF;
+    int vh = typed_elem_is_handle(rt) && repr_of_slot(c, vlv).handle;
     emit_indent(b, indent + 1);
     if (vh) buf_puts(b, "sp_String *"); else emit_ctype(c, hvt, b);
     buf_printf(b, " lv_%s = ", vp);
-    if (typed_elem_held(rt) == TY_STRBUF) emit_strbuf_param_bind(c, vlv, TY_STRBUF, hash_order_val(rt, t, ti), b);
+    if (typed_elem_is_handle(rt)) emit_strbuf_param_bind_h(c, vlv, TY_STRING, 1, hash_order_val(rt, t, ti), b);
     else buf_puts(b, hash_order_val(rt, t, ti));
     buf_puts(b, ";");
     if (hvt == TY_POLY) buf_printf(b, " SP_GC_ROOT_RBVAL(lv_%s);", vp);
@@ -5000,7 +5049,7 @@ int emit_array_filter_loop(Compiler *c, int recv, int block, TyKind rt, const ch
   /* (one-String mode: a String Array's element is its handle, which a
      parameter the scope holds as the handle takes as it is, so a bang in
      the block changes the element; the loop reads and writes the handles) */
-  int one_h = et == TY_STRING && flv && repr_of_slot(c, flv).kind == RK_STRBUF &&
+  int one_h = et == TY_STRING && flv && repr_of_slot(c, flv).handle &&
               !block_binds_gathered(c, block) && !(g_face_live_box && g_face_live_recv == recv);
   /* a boxed parameter that a nested block captures lives in a cell, which
      the frame declares boxed. A shadow cannot retype that cell, so an
@@ -5009,13 +5058,14 @@ int emit_array_filter_loop(Compiler *c, int recv, int block, TyKind rt, const ch
   /* A String Array that holds the handle (a flat_map's result, whose block
      parameter the scope left widened): the parameter shadowed over it is
      the handle too, as one the scope holds so is (one_h), not the bytes */
-  int held_h = flv && !one_h && !boxed_cell && et == TY_STRING && typed_elem_held(rt) == TY_STRBUF &&
+  int held_h = flv && !one_h && !boxed_cell && et == TY_STRING && typed_elem_is_handle(rt) &&
                !block_binds_gathered(c, block) && !(g_face_live_box && g_face_live_recv == recv);
   if (flv && !one_h && !boxed_cell) {
     /* a widened parameter shadowed at a numeric element type still holds
        the element's nil */
     if (fsaved == TY_POLY && (ty_is_int_or_float(et))) flv->nullable_int = 1;
-    lv_set_storage_type(flv, held_h ? TY_STRBUF : et); for (int j = 0; j < bn; j++) infer_subtree(c, bb[j]);
+    lv_set_storage_type(flv, et);
+    for (int j = 0; j < bn; j++) infer_subtree(c, bb[j]);
   }
   int t = ++g_tmp, ti = ++g_tmp, to = ++g_tmp, tw = ++g_tmp, tk = ++g_tmp, tnv = ++g_tmp, te = ++g_tmp;
   int eid = ++g_tmp, tj = ++g_tmp;
@@ -5071,7 +5121,7 @@ int emit_array_filter_loop(Compiler *c, int recv, int block, TyKind rt, const ch
   buf_printf(b, " sp_RbVal _t%d = sp_box_nil(); SP_GC_ROOT_RBVAL(_t%d);\n", tnv, tnv);
   emit_indent(b, indent);
   if (ote) buf_printf(b, "%s _t%d = %s;\n", oint_ctype(et), te, oint_nil(et));
-  else if (typed_elem_held(hrt) == TY_STRBUF) buf_printf(b, "sp_String *_t%d = NULL; SP_GC_ROOT(_t%d);\n", te, te);
+  else if (typed_elem_is_handle(hrt)) buf_printf(b, "sp_String *_t%d = NULL; SP_GC_ROOT(_t%d);\n", te, te);
   else {
     emit_ctype(c, et, b);
     if (et == TY_POLY) buf_printf(b, " _t%d = sp_box_nil(); SP_GC_ROOT_RBVAL(_t%d);\n", te, te);
@@ -5093,10 +5143,10 @@ int emit_array_filter_loop(Compiler *c, int recv, int block, TyKind rt, const ch
       emit_indent(b, indent);
       /* a number slot holding its nil beside the value is the oint */
       if (oint_kind(g_ret_type) && g_ret_oint) buf_printf(b, "%s _retv%d = %s;\n", oint_ctype(g_ret_type), eid, oint_nil(g_ret_type));
-      else { emit_ctype(c, g_ret_type, b); buf_printf(b, " _retv%d = %s;\n", eid, default_value_from_compiler(c, g_ret_type)); }
+      else { emit_ctype_h(c, g_ret_type, g_ret_handle, b); buf_printf(b, " _retv%d = %s;\n", eid, default_value_from_compiler(c, g_ret_type)); }
     }
     g_ensure_stack[g_ensure_depth++] = (EnsureCtx){ .lid = eid, .has_retval = has_retval, .exc_base = g_exc_frame_depth,
-                                                    .retv_ty = g_ret_type, .rescue_base = g_rescue_save_depth,
+                                                    .retv_ty = g_ret_type, .retv_h = g_ret_handle, .rescue_base = g_rescue_save_depth,
                                                     .retv_o = g_ret_oint };
     emit_indent(b, indent); buf_puts(b, "sp_exc_check_depth();\n");
     emit_indent(b, indent); buf_puts(b, "sp_exc_rootmark[sp_exc_top] = sp_gc_nroots; sp_rescue_mark[sp_exc_top] = sp_rescue_sp;\n");
@@ -5122,7 +5172,7 @@ int emit_array_filter_loop(Compiler *c, int recv, int block, TyKind rt, const ch
      the first name alone, `|*qs|` was never bound and read nil, and
      `|a, b|` took the whole element. */
   char es[32]; snprintf(es, sizeof es, "_t%d", te);
-  /* --share-strings: the elements of a PolyArray of handles (a fresh String
+  /* the elements of a PolyArray of handles (a fresh String
      Array's, emit_array_filter_loop_handles) are Strings, not tuples to
      spread, bound to a parameter the scope holds as the handle */
   int handle_param = et == TY_POLY && (ty_is_string(fsaved));
@@ -5154,7 +5204,7 @@ int emit_array_filter_loop(Compiler *c, int recv, int block, TyKind rt, const ch
     /* a parameter slot that holds its nil reads the element with it */
     Scope *fbs = comp_scope_of(c, block);
     LocalVar *fpl = fbs && bp0 ? scope_local(fbs, bp0) : NULL;
-    /* under --share-strings a parameter the scope holds as the handle over
+    /* a parameter the scope holds as the handle over
        a PolyArray of handles (emit_array_filter_loop_handles) is shadowed
        boxed, as a typed one is */
     int boxed_shadow = handle_param;
@@ -5268,12 +5318,13 @@ int emit_array_filter_loop(Compiler *c, int recv, int block, TyKind rt, const ch
    slot's own nil so a shorter operand still yields nil. */
 void emit_zip_block_param(Compiler *c, TyKind slot, TyKind src_ty,
                           const char *src, Buf *b) {
+  int slot_h = (slot == TY_STRING);
   if (slot == TY_POLY && src_ty != TY_POLY) emit_boxed_elem_read(c, src_ty, src, b);
   /* a String element into a param held as a String handle (one the block
      stores or mutates), as the each walk binds it */
-  else if (slot == TY_STRBUF && src_ty == TY_STRING) buf_printf(b, "sp_String_new_shared(%s)", src);
+  else if (slot_h && src_ty == TY_STRING) buf_printf(b, "sp_String_new_shared(%s)", src);
   else if (src_ty == TY_POLY && !ty_is_untyped(slot))
-    emit_unbox_nilable_text(c, slot, src, b);
+    emit_unbox_nilable_text_h(c, slot, slot_h, src, b);
   else buf_puts(b, src);
 }
 
@@ -5389,7 +5440,7 @@ static int emit_iteration_stmt_sn(Compiler *c, int id, Buf *b, int indent) {
      statement that runs it) */
   Buf rpre; memset(&rpre, 0, sizeof rpre);
   Buf *sv_pre = g_pre;
-  /* (--share-strings: what the guarded form put ahead of the statement goes
+  /* (what the guarded form put ahead of the statement goes
      with a declined guard too) */
   size_t pre0_mark = sv_pre ? sv_pre->len : 0;
   g_pre = &rpre;
@@ -5441,7 +5492,9 @@ int emit_iteration_stmt(Compiler *c, int id, Buf *b, int indent) {
   }
   /* an Integer block loop keeps its arrays' headers as a while does */
   void *hc = hc_iter_begin(c, id, &b);
+  int sv_fwd = g_fwd_splice_body;
   int r = emit_ivar_nil_guarded(c, id, b, indent, emit_iteration_stmt_body);
+  g_fwd_splice_body = sv_fwd;
   hc_iter_end(hc, &b, indent, r);
   return r;
 }
@@ -5577,20 +5630,13 @@ static int iter_tap_slice_string_arms(Compiler *c, int id, Buf *b, int indent, c
     Scope *tsc = p0_orig ? comp_scope_of(c, block) : NULL;
     LocalVar *tlv0 = (tsc && p0_orig) ? scope_local(tsc, p0_orig) : NULL;
     TyKind tsaved0 = tlv0 ? tlv0->type : TY_UNKNOWN;
-    int use_shadow_t = tlv0 && tlv0->type != et && et != TY_UNKNOWN;
+    Repr tlvr_t = tlv0 ? repr_of_slot(c, tlv0) : (Repr){0};
+    int et_h = (et == TY_STRING);
+    int use_shadow_t = tlv0 && (tlvr_t.as_ty != et || tlvr_t.handle != et_h) && et != TY_UNKNOWN;
     int tr = ++g_tmp;
     /* a receiver that can be nil is held as its oint, the parameter's nil
        (emit_tap_then_expr) */
     int ro = oint_kind(et) && node_is_oint(c, recv);
-    /* --share-strings: a block parameter that is the shared handle is bound
-       to the receiver's own String, as the expression form binds it
-       (emit_tap_then_expr) */
-    int hparam = 0;
-    if (et == TY_STRING && p0) {
-      LocalVar *hlv = tsc ? scope_local(tsc, p0) : NULL;
-      if (!hlv && tsc) hlv = scope_local(tsc, p0_orig);
-      hparam = hlv && repr_of_slot(c, hlv).handle;
-    }
     Buf rb; memset(&rb, 0, sizeof rb);
     if (no_value) {
       emit_expr(c, recv, &rb);
@@ -5599,12 +5645,12 @@ static int iter_tap_slice_string_arms(Compiler *c, int id, Buf *b, int indent, c
       memset(&rb, 0, sizeof rb);
       buf_puts(&rb, "sp_box_nil()");
     }
-    else if (hparam) { emit_strbuf_handle_of(c, recv, &rb); et = TY_STRBUF; use_shadow_t = tlv0 && tlv0->type != et; }
+    else if (et_h) emit_strbuf_handle_of(c, recv, &rb);
     else if (ro) emit_oint_expr(c, recv, et, &rb); else emit_expr(c, recv, &rb);
     emit_indent(b, indent);
-    if (ro) buf_puts(b, oint_ctype(et)); else emit_ctype(c, et, b);
+    if (ro) buf_puts(b, oint_ctype(et)); else emit_ctype_h(c, et, et_h, b);
     buf_printf(b, " _t%d = %s;\n", tr, rb.p ? rb.p : ""); free(rb.p);
-    if (hparam) { emit_indent(b, indent); emit_gc_root_tmp(c, et, tr, b); buf_puts(b, "\n"); }
+    if (et_h) { emit_indent(b, indent); emit_gc_root_tmp_h(c, et, et_h, tr, b); buf_puts(b, "\n"); }
     /* An OBJECT-receiver tap whose param widened to poly (it escaped through
        yield(_1) / a store) cannot be shadowed with a concrete object slot;
        box the receiver into the poly param instead (#3140). An array/hash
@@ -5634,7 +5680,7 @@ static int iter_tap_slice_string_arms(Compiler *c, int id, Buf *b, int indent, c
       lv_set_storage_type(tlv0, et);
       arm_body_infer(c, ARM_SITE_TAP, block, et, tbody_bb, tbody_bn);
       emit_indent(b, indent); buf_puts(b, tap_next ? "do {\n" : "{\n");
-      emit_indent(b, indent + 1); emit_ctype(c, et, b);
+      emit_indent(b, indent + 1); emit_ctype_h(c, et, et_h, b);
       if (ro) buf_printf(b, " lv_%s = %s(_t%d);\n", p0, oint_arg(et), tr);
       else buf_printf(b, " lv_%s = _t%d;\n", p0, tr);
       emit_loop_body(c, body, b, indent + 1);
@@ -5683,7 +5729,11 @@ static int iter_tap_slice_string_arms(Compiler *c, int id, Buf *b, int indent, c
     const int *es_opts = NULL;
     int nopt_es = row_block_optionals(nt, block, &es_opts);
     Scope *csc = p0 ? comp_scope_of(c, block) : NULL;
-    LocalVar *clv0 = (csc && p0) ? scope_local(csc, p0) : NULL;
+    /* (looked up by the block's own name: p0 is renamed where the method
+       holding the loop is inlined, `_y48___fwd_..`, and with no local found
+       the slice was stored raw into a boxed slot) */
+    const char *es_p0_orig = p0 ? block_param_name(c, block, 0) : NULL;
+    LocalVar *clv0 = (csc && es_p0_orig) ? scope_local(csc, es_p0_orig) : NULL;
     TyKind csaved0 = clv0 ? clv0->type : TY_UNKNOWN;
     int use_shadow_es = np_es == 1 && clv0 && clv0->type != rt && rt != TY_UNKNOWN;
     int ta = ++g_tmp, ts = ++g_tmp, ti = ++g_tmp;
@@ -5793,16 +5843,14 @@ static int iter_tap_slice_string_arms(Compiler *c, int id, Buf *b, int indent, c
       /* (the element is the handle the Array keeps, so a change through the
          parameter shows in the Array, and so is the parameter that holds
          it, its body inferred over that slot) */
-      int ss0 = clv0->str_shared;
-      clv0->str_shared = 1; comp_touch_scope(clv0->owner);
-      lv_set_storage_type(clv0, TY_STRBUF);
-      arm_body_infer(c, ARM_SITE_SPLIT, block, TY_STRBUF, sb_bb, sb_bn);
+      lv_set_storage_type(clv0, TY_STRING);
+      arm_body_infer(c, ARM_SITE_SPLIT, block, TY_STRING, sb_bb, sb_bn);
       emit_indent(b, spIndent); buf_puts(b, "{\n"); spIndent++;
       emit_indent(b, spIndent); buf_printf(b, "sp_String *lv_%s = sp_StrArray_get_e(_t%d, _t%d);\n", p0, tm, ti);
       emit_loop_body(c, body, b, spIndent);
       spIndent--;
       emit_indent(b, spIndent); buf_puts(b, "}\n");
-      lv_set_storage_type(clv0, csaved0); { clv0->str_shared = ss0; comp_touch_scope(clv0->owner); }
+      lv_set_storage_type(clv0, csaved0);
     }
     else {
       if (p0) {
@@ -5833,11 +5881,11 @@ static int iter_tap_slice_string_arms(Compiler *c, int id, Buf *b, int indent, c
     Scope *csc = p0 ? comp_scope_of(c, block) : NULL;
     LocalVar *clv0 = (csc && p0) ? scope_local(csc, p0) : NULL;
     TyKind csaved0 = clv0 ? clv0->type : TY_UNKNOWN;
-    /* --share-strings: a parameter that is the shared handle takes each
+    /* a parameter that is the shared handle takes each
        match, a fresh String, as a handle of its own (a plain String under
        a String-typed shadow would hand the body a copy) */
     LocalVar *sclv = (csc && p0_orig) ? scope_local(csc, p0_orig) : NULL;
-    int sc_handle = sclv && repr_of_slot(c, sclv).kind == RK_STRBUF;
+    int sc_handle = sclv && repr_of_slot(c, sclv).handle;
     int use_shadow_sc = clv0 && clv0->type != et && et != TY_UNKNOWN && !sc_handle;
     int tm = ++g_tmp, ti = ++g_tmp;
     /* (one representation: the subject is one String the block can change:
@@ -5880,16 +5928,14 @@ static int iter_tap_slice_string_arms(Compiler *c, int id, Buf *b, int indent, c
     int bodyIndent = indent + 1;
     if (use_shadow_sc) {
       int scb_bn = 0; const int *scb_bb = body >= 0 ? nt_arr(nt, body, "body", &scb_bn) : NULL;
-      int ss0 = clv0->str_shared;   /* (see the split form) */
-      clv0->str_shared = 1; comp_touch_scope(clv0->owner);
-      lv_set_storage_type(clv0, TY_STRBUF);
-      arm_body_infer(c, ARM_SITE_SCAN, block, TY_STRBUF, scb_bb, scb_bn);
+      lv_set_storage_type(clv0, TY_STRING);
+      arm_body_infer(c, ARM_SITE_SCAN, block, TY_STRING, scb_bb, scb_bn);
       emit_indent(b, bodyIndent); buf_puts(b, "{\n"); bodyIndent++;
       emit_indent(b, bodyIndent); buf_printf(b, "sp_String *lv_%s = %s;\n", p0, sc_get_e);
       emit_loop_body(c, body, b, bodyIndent);
       bodyIndent--;
       emit_indent(b, bodyIndent); buf_puts(b, "}\n");
-      lv_set_storage_type(clv0, csaved0); { clv0->str_shared = ss0; comp_touch_scope(clv0->owner); }
+      lv_set_storage_type(clv0, csaved0);
     }
     else {
       if (p0) {
@@ -5976,14 +6022,12 @@ static int iter_range_upto_arms(Compiler *c, int id, Buf *b, int indent, const N
         buf_printf(b, "for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++) {\n", ti, ti, ta, ti);
         if (use_shadow) {
           int sbn = 0; const int *sbb = body >= 0 ? nt_arr(nt, body, "body", &sbn) : NULL;
-          int ss0 = slv->str_shared;   /* (see the split form) */
-          slv->str_shared = 1; comp_touch_scope(slv->owner);
-          lv_set_storage_type(slv, TY_STRBUF);
-          arm_body_infer(c, ARM_SITE_STR_UPTO, block, TY_STRBUF, sbb, sbn);
+          lv_set_storage_type(slv, TY_STRING);
+          arm_body_infer(c, ARM_SITE_STR_UPTO, block, TY_STRING, sbb, sbn);
           emit_indent(b, indent + 1);
           buf_printf(b, "sp_String *lv_%s = sp_StrArray_get_e(_t%d, _t%d);\n", p0, ta, ti);
           emit_loop_body(c, body, b, indent + 1);
-          lv_set_storage_type(slv, saved); { slv->str_shared = ss0; comp_touch_scope(slv->owner); }
+          lv_set_storage_type(slv, saved);
         }
         else {
           emit_indent(b, indent + 1);
@@ -6148,12 +6192,23 @@ static int iter_range_upto_arms(Compiler *c, int id, Buf *b, int indent, const N
      (sp_StrArray_from_string_range), the receiver evaluated first */
   if (sp_streq(name, "upto") && rt == TY_STRING && p0) {
     int argc; const int *argv = nt_call_args(nt, id, &argc);
-    if (argc != 1) return 0;
+    if (argc != 1 && argc != 2) return 0;
+    /* the end and the exclusive flag as they come: a boxed end is checked
+       for a String as CRuby's conversion does, a flag is its truth */
+    for (int k = 0; k < argc; k++) {
+      NodeKind ak = nt_kind(nt, argv[k]);
+      if (ak == NK_SplatNode || ak == NK_KeywordHashNode || ak == NK_BlockArgumentNode) return 0;
+    }
+    TyKind ht = comp_ntype(c, argv[0]);
+    if (ht != TY_STRING && ht != TY_POLY) return 0;
     int tc = ++g_tmp, ta = ++g_tmp, ti = ++g_tmp;
     emit_indent(b, indent); buf_printf(b, "const char *_t%d = ", tc); emit_expr(c, recv, b); buf_puts(b, ";\n");
     emit_indent(b, indent); buf_printf(b, "SP_GC_ROOT_STR(_t%d);\n", tc);
     emit_indent(b, indent); buf_printf(b, "sp_StrArray *_t%d = sp_StrArray_from_string_range(_t%d, ", ta, tc);
-    emit_expr(c, argv[0], b); buf_puts(b, ", 0);\n");
+    if (ht == TY_POLY) { buf_puts(b, "sp_poly_arg_str_chk("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
+    else emit_expr(c, argv[0], b);
+    if (argc == 2) { buf_puts(b, ", ("); emit_cond(c, argv[1], b); buf_puts(b, ") ? 1 : 0);\n"); }
+    else buf_puts(b, ", 0);\n");
     emit_indent(b, indent); buf_printf(b, "SP_GC_ROOT(_t%d);\n", ta);
     emit_indent(b, indent); buf_printf(b, "for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++) {\n", ti, ti, ta, ti);
     emit_indent(b, indent + 1); buf_printf(b, "lv_%s = SP_STR_TO(lv_%s, _t%d->data[_t%d]);\n", p0, p0, ta, ti);
@@ -6416,7 +6471,8 @@ static int iter_enum_poly_walk_arms(Compiler *c, int id, Buf *b, int indent, con
       if (p0) {
         Scope *bs0 = comp_scope_of(c, block);
         LocalVar *b0 = p0_orig ? scope_local(bs0, p0_orig) : NULL;
-        TyKind p0t = (b0 && b0->type != TY_UNKNOWN) ? b0->type : TY_POLY;
+        Repr p0r = (b0 && b0->type != TY_UNKNOWN) ? repr_of_slot(c, b0) : (Repr){ .as_ty = TY_POLY };
+        TyKind p0t = p0r.as_ty; int p0h = p0r.handle;
         char vb0[48];
         snprintf(vb0, sizeof vb0, "sp_PolyArray_get(_t%d, _t%d)", ta, ti);
         emit_indent(b, indent + 1);
@@ -6424,8 +6480,8 @@ static int iter_enum_poly_walk_arms(Compiler *c, int id, Buf *b, int indent, con
         if (p0t == TY_POLY) buf_puts(b, vb0);
         /* an element that is nil binds a nullable parameter's own nil, where
            `.v.i` read the 0 under the tag */
-        else if (b0->nullable_int) emit_unbox_nilable_text(c, p0t, vb0, b);
-        else emit_unbox_text(c, p0t, vb0, b);
+        else if (b0->nullable_int) emit_unbox_nilable_text_h(c, p0t, p0h, vb0, b);
+        else emit_unbox_text_h(c, p0t, p0h, vb0, b);
         buf_puts(b, ";\n");
       }
       if (p1) {
@@ -6463,7 +6519,7 @@ static int iter_enum_poly_walk_arms(Compiler *c, int id, Buf *b, int indent, con
       buf_printf(b, "sp_PolyArray *_t%d = sp_Enumerator_to_a(%s);\n", ta, rb.p ? rb.p : "");
     /* a receiver that can be nil raises on it, as the typed walks' do (an
        Array of Integers under promote is one of these) */
-    else if (!nt_safe_nav(c->nt, id) && repr_of(c, recv).may_nil && !repr_of(c, recv).nil_tested)
+    else if (!nt_safe_nav(c->nt, id) && repr_of(c, recv).may_nil && !view_nil_tested(c, recv))
       buf_printf(b, "sp_PolyArray *_t%d = %s; if (SP_UNLIKELY(!_t%d)) sp_nil_recv(\"each\");\n", ta, rb.p ? rb.p : "", ta);
     else
       buf_printf(b, "sp_PolyArray *_t%d = %s;\n", ta, rb.p ? rb.p : "");
@@ -6538,6 +6594,13 @@ static int iter_enum_poly_walk_arms(Compiler *c, int id, Buf *b, int indent, con
         }
       }
     }
+    /* a splat-only block (`|*a|`, the generator step's `|*__ev|` reached
+       through a forwarding each) takes the element wrapped, as the typed
+       walks' emit_iter_bind_rest binds it: unbound, it read NULL */
+    if (!p0 && rt == TY_POLY_ARRAY) {
+      char src[64]; snprintf(src, sizeof src, "sp_PolyArray_get(_t%d, _t%d)", ta, t);
+      emit_iter_bind_rest(c, block, 0, TY_POLY, src, b, indent + 1);
+    }
     emit_loop_body(c, body, b, indent + 1);
     emit_indent(b, indent); buf_puts(b, "}\n");
     if (outer_pa) { emit_indent(b, indent); buf_printf(b, "lv_%s = _t%d;\n", p0, ts_pa); }
@@ -6553,7 +6616,7 @@ static int iter_enum_poly_walk_arms(Compiler *c, int id, Buf *b, int indent, con
     /* a receiver the nil fact says can be nil, which nothing tested ahead
        (a safe navigation guards it itself), raises CRuby's NoMethodError:
        the walk read the NULL Array as an empty one */
-    int rnn = !nt_safe_nav(c->nt, id) && repr_of(c, recv).may_nil && !repr_of(c, recv).nil_tested;
+    int rnn = !nt_safe_nav(c->nt, id) && repr_of(c, recv).may_nil && !view_nil_tested(c, recv);
     int trn = rnn ? ++g_tmp : 0;
     if (rnn) buf_printf(&rb, "({ __auto_type _t%d = ", trn);
     emit_expr(c, recv, &rb);
@@ -6568,14 +6631,14 @@ static int iter_enum_poly_walk_arms(Compiler *c, int id, Buf *b, int indent, con
        array (a widened slot, #4188): the element binds boxed into it, the
        way the shadowed outer's would (the take_while of a Ruby definition
        whose block parameter widened assigned a const char * to it) */
-    int to_strbuf = repr_of_slot(c, outer).kind == RK_STRBUF && et == TY_STRING;
+    int to_strbuf = repr_of_slot(c, outer).handle && et == TY_STRING;
     if (!box_to_poly && p0 && et != TY_POLY) {
       Scope *bsc = comp_scope_of(c, block);
       LocalVar *blv = bsc ? scope_local(bsc, p0_orig ? p0_orig : p0) : NULL;
       if (blv && blv->type == TY_POLY) box_to_poly = 1;
       /* a slot a mutating callee made a String buffer takes a String
          element as one, as a plain assignment to it does (#6038) */
-      if (repr_of_slot(c, blv).kind == RK_STRBUF && et == TY_STRING) to_strbuf = 1;
+      if (repr_of_slot(c, blv).handle && et == TY_STRING) to_strbuf = 1;
     }
     int ts = 0;
     if (outer) {
@@ -6679,12 +6742,12 @@ static int iter_enum_poly_walk_arms(Compiler *c, int id, Buf *b, int indent, con
         buf_printf(b, "lv_%s = sp_StrArray_get%s(", p0, typed_elem_store_sfx(TY_STR_ARRAY));
         buf_puts(b, rb.p); buf_printf(b, ", _t%d);\n", t);
       }
-      else if (et == TY_POLY && repr_of_slot(c, bp0).kind == RK_STRBUF) {
+      else if (et == TY_POLY && repr_of_slot(c, bp0).handle) {
         /* Sharing can box the source array after the parameter has
            settled as a String handle. Bind the box through its slot. */
         Buf src = {0};
         buf_printf(&src, "sp_PolyArray_get(%s, _t%d)", rb.p, t);
-        emit_block_param_from_boxed(c, p0, TY_STRBUF, src.p, b);
+        emit_block_param_from_boxed(c, p0, TY_STRING, src.p, b);
         free(src.p);
       }
       else {
@@ -7140,7 +7203,7 @@ static int iter_ewi_zip_poly_arms(Compiler *c, int id, Buf *b, int indent, const
               cargc++;
             } }
         Buf pb; memset(&pb, 0, sizeof pb);
-        if (emit_poly_cls_value_prearm(c, id, name, cargc, cargc ? catmp : NULL, cargc ? catty : NULL, NULL, NULL,
+        if (emit_poly_cls_value_prearm(c, id, name, cargc, cargc ? catmp : NULL, cargc ? catty : NULL, NULL, NULL, NULL,
                                        ta, trc, TY_POLY, -1, &pb)) {
           if (ab.p) { emit_indent(b, indent); buf_puts(b, ab.p); }
           emit_indent(b, indent); buf_printf(b, "sp_RbVal _t%d = sp_box_nil(); (void)_t%d;\n", trc, trc);
@@ -7543,7 +7606,7 @@ static int iter_hash_arms(Compiler *c, Buf *b, int indent, int block, const char
          parameter holds one */
       else if (want0 == TY_POLY && pv0 && !ty_is_untyped(pv0->type)) {
         if (slot_is_oint(pv0) && oint_kind(pv0->type)) buf_printf(b, "%s(%s)", oint_unbox(pv0->type), src0);
-        else emit_unbox_text(c, pv0->type, src0, b);
+        else { Repr r0 = repr_of_slot(c, pv0); emit_unbox_text_h(c, r0.as_ty, r0.handle, src0, b); }
       }
       else emit_strbuf_param_bind(c, pv0, want0, src0, b);
       buf_puts(b, ";\n");
@@ -7562,6 +7625,7 @@ static int iter_hash_arms(Compiler *c, Buf *b, int indent, int block, const char
                  vn1 ? "" : typed_elem_store_sfx(rt), rb.p, rb.p, t);
       /* (the value as the Hash holds it, elem_held) */
       want1 = typed_elem_held(rt);
+      int want1_h = typed_elem_is_handle(rt);
       emit_indent(b, indent + 1);
       buf_printf(b, "lv_%s = ", p1);
       /* a value that can be nil (D3b-ii): already the oint */
@@ -7574,8 +7638,9 @@ static int iter_hash_arms(Compiler *c, Buf *b, int indent, int block, const char
       }
       /* a boxed value into a typed parameter: unboxed to its type */
       else if (want1 == TY_POLY && pv1 && !ty_is_untyped(pv1->type) && !box1)
-        emit_unbox_text(c, pv1->type, src1, b);
-      else if (box1) emit_held_boxed_text(c, want1, src1, b); else emit_strbuf_param_bind(c, pv1, want1, src1, b);
+        { Repr r1 = repr_of_slot(c, pv1); emit_unbox_text_h(c, r1.as_ty, r1.handle, src1, b); }
+      else if (box1) emit_held_boxed_text(c, want1, src1, b);
+      else emit_strbuf_param_bind_h(c, pv1, want1, want1_h, src1, b);
       buf_puts(b, ";\n");
     }
     emit_loop_body(c, body, b, indent + 1);
@@ -7647,8 +7712,8 @@ static int iter_hash_arms(Compiler *c, Buf *b, int indent, int block, const char
       buf_printf(b, "lv_%s = ", p0);
       if (is_val && hash_int_vals_nil(c, recv, rt)) iter_bind_hash_oval(c, pv, src, b);
       else if (box) emit_held_boxed_text(c, want, src, b);
-      else if (unbox) emit_unbox_text(c, pv->type, src, b);
-      else emit_strbuf_param_bind(c, pv, want, src, b);
+      else if (unbox) { Repr rp = repr_of_slot(c, pv); emit_unbox_text_h(c, rp.as_ty, rp.handle, src, b); }
+      else emit_strbuf_param_bind_h(c, pv, want, is_val && rt != TY_POLY_POLY_HASH && typed_elem_is_handle(rt), src, b);
       buf_puts(b, ";\n");
     }
     emit_loop_body(c, body, b, indent + 1);
@@ -7716,7 +7781,7 @@ void emit_srange_walk_open(Compiler *c, int recv, int stride, char *elem, size_t
 
 /* Bind a String Range walk's member `elem` to the block parameter: the String
    itself, or a fresh shared handle over it where the scope holds the
-   parameter as one (--share-strings), as the member Array's walk bound it. */
+   parameter as one, as the member Array's walk bound it. */
 void emit_srange_member_param(Compiler *c, int block, const char *p0_orig, const char *p0, const char *elem, Buf *b, int indent) {
   Scope *sc = comp_scope_of(c, block);
   LocalVar *lv = sc ? scope_local(sc, p0_orig) : NULL;
@@ -7725,7 +7790,7 @@ void emit_srange_member_param(Compiler *c, int block, const char *p0_orig, const
      (sp_srange_box_end) */
   int fnode = -1; TyKind fkind = TY_UNKNOWN;
   int faced = view_face_top(&fnode, &fkind) && fnode == g_srange_walk_recv && fkind == TY_STR_RANGE;
-  if (lv && elem_param_is_handle(lv, TY_STRING)) {
+  if (lv && elem_param_is_handle(c, lv, TY_STRING)) {
     emit_indent(b, indent);
     buf_printf(b, "lv_%s = SP_STR_HDL(%s);\n", p0, elem);   /* (one representation: the element of either face) */
   }
@@ -7771,13 +7836,29 @@ static int step_bind_recv(Compiler *c, int id, int recv, const char *cty, void (
    answer is the call's, and the statement form below drops it: at a
    method's tail the value form carries it (emit_stmt_tail_inner), and at a
    block's tail an inlined yield reads (emit_block_invoke). */
+/* Does call id hand a callable it forwards to the driver from a typed
+   Array, one the forward desugar did not reach because its slot was typed
+   after that pass (`@items = other.items` elsewhere)? Only where the
+   callable is never nil (an_fwd_block_never_nil, a guard such as `return
+   to_enum unless block` included): with none the call answers as written
+   blockless (an Enumerator, a count, a sum), which the driver does not
+   build, and the call stays unrouted. */
+int fwd_typed_ary_to_driver(Compiler *c, int id) {
+  int recv = nt_ref(c->nt, id, "receiver");
+  /* (the driver takes no positional argument: `a.each(1, &blk)` is not its call) */
+  if (recv < 0 || nt_ref(c->nt, id, "arguments") >= 0 || !an_fwd_block_is_named_param(c, id) || !ty_is_array(comp_ntype(c, recv)) ||
+      !an_fwd_block_never_nil(c, id))
+    return 0;
+  return repr_of(c, recv).kind != RK_BOXED;
+}
 int iter_fwd_proc_to_driver(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
   int rfb = resolve_forwarded_block(c, nt_ref(nt, id, "block"));
   const char *nm = nt_str(nt, id, "name");
   int recv = nt_ref(nt, id, "receiver");
-  return rfb >= 0 && nt_kind(nt, rfb) == NK_BlockArgumentNode && nm && poly_enum_op_for(nm) &&
-         recv >= 0 && repr_of(c, recv).kind == RK_BOXED;
+  if (!(rfb >= 0 && nt_kind(nt, rfb) == NK_BlockArgumentNode && nm && poly_enum_op_for(nm) && recv >= 0)) return 0;
+  Repr rr = repr_of(c, recv);
+  return rr.kind == RK_BOXED || fwd_typed_ary_to_driver(c, id);
 }
 
 /* The block attached to Kernel#loop breaks out of its own loop. */
@@ -7919,7 +8000,7 @@ static int emit_iteration_stmt_body(Compiler *c, int id, Buf *b, int indent) {
         emit_indent(b, indent + 1); buf_puts(b, "else {\n");
         free(pb.p);
       }
-      /* --share-strings: the walk starts here and reads a copy of its own
+      /* the walk starts here and reads a copy of its own
          (sp_enum_walk) */
       int live_walk = str_enum_h_made(c);
       int tbw = live_walk ? ++g_tmp : 0;
@@ -7961,7 +8042,7 @@ static int emit_iteration_stmt_body(Compiler *c, int id, Buf *b, int indent) {
           emit_indent(b, indent + 1);
           if (oint_kind(g_ret_type) && g_ret_oint) buf_printf(b, "%s _retv%d = %s;", oint_ctype(g_ret_type), eid, oint_nil(g_ret_type));
           else {
-            emit_ctype(c, g_ret_type, b);
+            emit_ctype_h(c, g_ret_type, g_ret_handle, b);
             if (ty_is_object(g_ret_type) && comp_ty_value_obj(c, g_ret_type))
               buf_printf(b, " _retv%d = (sp_%s){0};", eid, c->classes[ty_object_class(g_ret_type)].c_name);
             else
@@ -7969,12 +8050,12 @@ static int emit_iteration_stmt_body(Compiler *c, int id, Buf *b, int indent) {
           }
           if (ty_gc_rootable(c, g_ret_type)) {
             char rn[24]; snprintf(rn, sizeof rn, "_retv%d", eid);
-            buf_puts(b, " "); emit_gc_root_var(c, g_ret_type, rn, b);
+            buf_puts(b, " "); emit_gc_root_var_h(c, g_ret_type, g_ret_handle, rn, b);
           }
           buf_puts(b, "\n");
         }
         g_ensure_stack[g_ensure_depth++] = (EnsureCtx){ .lid = eid, .has_retval = has_retval, .exc_base = g_exc_frame_depth,
-                                                        .retv_ty = g_ret_type, .rescue_base = g_rescue_save_depth,
+                                                        .retv_ty = g_ret_type, .retv_h = g_ret_handle, .rescue_base = g_rescue_save_depth,
                                                         .retv_o = g_ret_oint };
         emit_indent(b, indent + 1); buf_puts(b, "sp_exc_check_depth();\n");
         emit_indent(b, indent + 1); buf_puts(b, "sp_exc_rootmark[sp_exc_top] = sp_gc_nroots; sp_rescue_mark[sp_exc_top] = sp_rescue_sp;\n");
@@ -8036,7 +8117,7 @@ static int emit_iteration_stmt_body(Compiler *c, int id, Buf *b, int indent) {
         emit_indent(b, li + 1);
         buf_printf(b, "lv_%s = ", rename_local(qs[k]));
         if (ty_is_untyped(lvq->type)) buf_puts(b, vx);
-        else emit_unbox_text(c, lvq->type, vx, b);
+        else { Repr rq = repr_of_slot(c, lvq); emit_unbox_text_h(c, rq.as_ty, rq.handle, vx, b); }
         buf_puts(b, ";\n");
       }
       if (body >= 0) {
@@ -8139,7 +8220,7 @@ static int emit_iteration_stmt_body(Compiler *c, int id, Buf *b, int indent) {
           if (ncc > 0 && g_cls_tag_skip != id) {
             int tv = ++g_tmp, trc = ++g_tmp;
             Buf pb; memset(&pb, 0, sizeof pb);
-            if (emit_poly_cls_value_prearm(c, id, inm, 0, NULL, NULL, NULL, NULL, tv, trc, TY_POLY, tp0, &pb)) {
+            if (emit_poly_cls_value_prearm(c, id, inm, 0, NULL, NULL, NULL, NULL, NULL, tv, trc, TY_POLY, tp0, &pb)) {
               emit_indent(b, indent);
               buf_printf(b, "sp_RbVal _t%d = %s; SP_GC_ROOT_RBVAL(_t%d); sp_RbVal _t%d = sp_box_nil(); (void)_t%d;\n",
                          tv, rb0.p ? rb0.p : "sp_box_nil()", tv, trc, trc);
@@ -8184,7 +8265,7 @@ static int emit_iteration_stmt_body(Compiler *c, int id, Buf *b, int indent) {
        the latter every loop ran with an empty body, silently doing nothing
        (`def each(&) = @items.each(&)`, #4618). A named `&blk` never reached
        this because desugar_value_callable_forwards rewrote it first. */
-    if (rfb != block) block = rfb; }
+    if (rfb != block) { block = rfb; g_fwd_splice_body = nt_ref(nt, rfb, "body"); } }
 
 
   /* loop { ... } -- infinite loop, exited by break */
@@ -8757,7 +8838,7 @@ static int emit_iteration_stmt_body(Compiler *c, int id, Buf *b, int indent) {
 
 /* ---- interpolation ---- */
 
-/* --share-strings: a scan whose subject the run-time check watches
+/* a scan whose subject the run-time check watches
    (scan_rtcheck, set where the share facts cannot vouch that its block
    leaves the subject alone, and the block changes Strings only by growing
    or clearing the subject's own local, which it never rebinds): the

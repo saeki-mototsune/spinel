@@ -692,7 +692,7 @@ static int fill_value_fits(Compiler *c, int call, TyKind rt) {
     if (an < 1) return 1;
     fv = infer_type(c, av[0]);
   }
-  if (fv == TY_STRBUF) fv = TY_STRING;   /* (one-String mode: the String Array holds the handle) */
+    /* (one-String mode: the String Array holds the handle) */
   return fe == TY_POLY || fv == TY_UNKNOWN || fv == TY_POLY || fv == TY_VOID || fv == fe;
 }
 
@@ -1093,6 +1093,15 @@ int infer_array_reduce(Compiler *c, int id, TyKind rt, TyKind *out) {
                  ty_array_elem(rt) != TY_POLY &&
                  !fold_seed_typed(it, ty_array_elem(rt)))
           it = TY_POLY;
+        /* Over boxed elements the `reduce(seed, :sym)` form folds through
+           sp_poly_binop_sym whatever the seed (the fold emitter's
+           poly_sym_fold), so its accumulator is boxed: typed as the seed, a
+           Hash seed's fold was boxed again as a Hash pointer where a
+           dispatch arm (a class of the program defines its own reduce, so
+           the call is not rewritten to a block) answered it. */
+        if (rbn == 0 && it != TY_POLY && argc == 2 && nt_ref(nt, id, "block") < 0 &&
+            ty_array_elem(rt) == TY_POLY && sym_static_value(c, argv[1]))
+          it = TY_POLY;
         /* A seed of any other kind (a hash, an array, an object, a String,
            a Symbol, ...) whose block body reassigns the accumulator to a
            boxed poly value (e.g. a method that returns poly because it is
@@ -1373,9 +1382,6 @@ int infer_array_call(Compiler *c, int id, TyKind rt, TyKind *out) {
       if (rk == NK_ArrayNode) {
         for (int ai = 0; ai < argc; ai++) {
           TyKind at = infer_type(c, argv[ai]);
-          /* (one-String mode: a String Array holds a handle as it holds
-             the bytes) */
-          if (elem_t == TY_STRING && at == TY_STRBUF) continue;
           if (at != TY_UNKNOWN && at != elem_t) { *out = TY_POLY_ARRAY; return 1; }
         }
       }
@@ -1474,7 +1480,7 @@ static int infer_arysub_arg_call(Compiler *c, int id, TyKind rt, TyKind *out) {
     TyKind at = infer_type(c, av[i]);
     if (comp_ty_ary_root(c, at) < 0) continue;
     TyKind k = comp_ary_kind(c, ty_object_class(at));
-    if (k == TY_STRBUF) k = TY_STRING;   /* a String subclass's, read as a copy */
+    /* a String subclass's, read as a copy */
     if (k == TY_UNKNOWN) { *out = TY_UNKNOWN; return 1; }
     an_face_push(av[i], k);
     *out = infer_call(c, id);
@@ -1715,7 +1721,7 @@ int infer_object_call(Compiler *c, int id, TyKind rt, TyKind *out) {
         wdefc = wml.def_class;
         TyKind rhsk = infer_type(c, argv[0]);
         /* (a handle local's value is its String face, as an ivar write's is) */
-        if (rhsk == TY_STRBUF) rhsk = TY_STRING;
+        /* (String handle slot stays TY_STRING) */
         /* codegen boxes a scalar rhs into a poly ivar slot, so the assignment
            expression's C value is that boxed poly -- report poly to match. */
         char wivn[258]; snprintf(wivn, sizeof wivn, "@%s", base);
@@ -1741,7 +1747,7 @@ int infer_object_call(Compiler *c, int id, TyKind rt, TyKind *out) {
                 ? call_target(c, id, cid, name, 0, NULL) : -1;
       if (smi >= 0) {
         TyKind rhsk = infer_type(c, argv[0]);
-        if (rhsk == TY_STRBUF) rhsk = TY_STRING;
+        /* (String handle slot stays TY_STRING) */
         if (rhsk != TY_UNKNOWN) {
           an_user_call_record(c, id, smi, UC_INST, cid);
           *out = rhsk; return 1;
@@ -1844,6 +1850,7 @@ int ostruct_member_read(Compiler *c, int id, TyKind rt) {
 /* The rules for a call on a boxed receiver (rt), which infer_call_inner
    asks in their order: the first that knows the call puts its type in
    *out and answers 1; 0 leaves the call to the rules after them. */
+
 int infer_poly_call(Compiler *c, int id, TyKind rt, TyKind *out) {
   { const char *nm0 = nt_str(c->nt, id, "name");
     if (nm0 && (sp_streq(nm0, "__to_h_subject") || sp_streq(nm0, "__to_h_key_subject"))) { *out = TY_POLY; return 1; } }
@@ -1874,7 +1881,7 @@ int infer_poly_call(Compiler *c, int id, TyKind rt, TyKind *out) {
   }
   if (recv >= 0 && rt == TY_POLY && argc == 0) {
     const BuiltinOp *op = bop_find(BOP_BOXED_FALLBACK, name, argc, nt_ref(nt, id, "block") >= 0);
-    if (op && op->result == TY_STRBUF && !an_user_defines_or_reads(c, name)) {
+    if (op && bop_returns_handle(op) && !an_user_defines_or_reads(c, name)) {
       an_bop_find(c, id, BOP_BOXED_FALLBACK, name, argc, nt_ref(nt, id, "block") >= 0);
       *out = bop_result(op, rt);
       return 1;
@@ -2431,6 +2438,22 @@ int infer_poly_call(Compiler *c, int id, TyKind rt, TyKind *out) {
   if (recv >= 0 && rt == TY_POLY && argc == 0 && nt_ref(nt, id, "block") < 0 &&
       !an_user_recv_defines_method(c, name) && sp_streq(name, "to_a"))
     { *out = TY_POLY_ARRAY; return 1; }
+  /* Enumerable#entries on a poly value: its element array (sp_poly_entries).
+     entries runs no block, so a literal one or a forwarded `&b` (a local
+     read) changes nothing: with `&b` the call was left untyped, and took
+     the Hash face, where an Array raised NoMethodError */
+  if (recv >= 0 && rt == TY_POLY && argc == 0 && sp_streq(name, "entries") &&
+      !an_user_recv_defines_method(c, name) &&
+      /* (a send's arm, in a program with a method_missing, keeps its
+         dispatch: typed, the arm took an object of that class too, whose
+         method_missing the send's other arms reach) */
+      !((nt_str(nt, id, "dyn_name") || nt_int(nt, id, "dyn_arm", 0)) && an_user_defines_or_reads(c, "method_missing"))) {
+    int eb = nt_ref(nt, id, "block");
+    int ee = eb >= 0 && nt_kind(nt, eb) == NK_BlockArgumentNode ? nt_ref(nt, eb, "expression") : -1;
+    if (eb < 0 || nt_kind(nt, eb) == NK_BlockNode ||
+        (nt_kind(nt, eb) == NK_BlockArgumentNode && (ee < 0 || nt_kind(nt, ee) == NK_LocalVariableReadNode)))
+      { *out = TY_POLY_ARRAY; return 1; }
+  }
   /* uniq on a poly value that is an array at runtime: a poly array (#3341). */
   if (recv >= 0 && rt == TY_POLY && argc == 0 && nt_ref(nt, id, "block") < 0 &&
       !an_user_recv_defines_method(c, name) && sp_streq(name, "uniq"))

@@ -5,15 +5,6 @@
 #include "codegen_call_arms.h"
 #include "repr.h"
 
-/* Is node v `+"lit"`, a String literal's mutable copy? */
-static int str_uplus_literal(Compiler *c, int v) {
-  const NodeTable *nt = c->nt;
-  if (nt_kind(nt, v) != NK_CallNode) return 0;
-  const char *nm = nt_str(nt, v, "name");
-  int r = nt_ref(nt, v, "receiver");
-  return nm && is_unary_plus(nm) && nt_ref(nt, v, "arguments") < 0 && r >= 0 && nt_kind(nt, r) == NK_StringNode;
-}
-
 /* Each helper answers 1 with the handle
    rendered, or 0 with nothing emitted: a value that ran ahead of the
    binding (the handle it took there); a route over a handle; a variable's
@@ -22,11 +13,6 @@ static int str_handle_ran_first(Compiler *c, int v, Buf *b) {
   int ran = arg_ran_first(v, 0), late = ran && repr_var_read_kind(nt_kind(c->nt, v));
   if (ran_first_handle(v) < 0 || (!late && !(ran))) return 0;
   buf_printf(b, "_t%d", ran_first_handle(v));
-  return 1;
-}
-static int str_handle_route(Compiler *c, int v, Buf *b) {
-  if (arg_ran_first(v, 0) || repr_var_read_kind(nt_kind(c->nt, v)) || repr_of(c, v).as_ty != TY_STRING || !strbuf_arg_carries(c, v)) return 0;
-  emit_strbuf_handle_of(c, v, b);
   return 1;
 }
 static int str_handle_slot(Compiler *c, int v, Buf *b) {
@@ -41,15 +27,7 @@ static int str_handle_slot(Compiler *c, int v, Buf *b) {
 
 /* A boxed value carries the String object. For a byte producer, take
    the existing payload owner or materialize the new String it answers. */
-static void str_handle_value(Compiler *c, int v, unsigned dest, Buf *b) {
-  NodeKind k = nt_kind(c->nt, v);
-  int own = (dest & SFD_OWN) && !nt_is_lvar_or_ivar_read_kind(k);
-  if (!arg_ran_first(v, 0) && (dest & SFD_OWN) && str_uplus_literal(c, v)) {
-    buf_puts(b, "sp_String_new_unfrozen(");
-    emit_expr(c, nt_ref(c->nt, v, "receiver"), b);
-    buf_puts(b, ")");
-    return;
-  }
+static void str_handle_value(Compiler *c, int v, Buf *b) {
   /* (a nil that is no bare read -- a call answering nil -- runs first) */
   if (comp_ntype(c, v) == TY_NIL) {
     if (subtree_is_pure_read(c, v)) buf_puts(b, "NULL");
@@ -63,17 +41,10 @@ static void str_handle_value(Compiler *c, int v, unsigned dest, Buf *b) {
     buf_printf(b, "sp_poly_nil_p(_t%d) ? NULL : sp_poly_arg_str_handle(_t%d); })", t, t);
     return;
   }
-  if (own) {
-    buf_puts(b, "sp_String_new_fresh(");
-    emit_str_expr(c, v, b);
-    buf_puts(b, ")");
-  }
-  else {
-    Buf e; memset(&e, 0, sizeof e);
-    emit_str_expr(c, v, &e);
-    strbuf_new_of_text(c, v, e.p, b);
-    free(e.p);
-  }
+  Buf e; memset(&e, 0, sizeof e);
+  emit_str_expr(c, v, &e);
+  strbuf_new_of_text(c, v, e.p, b);
+  free(e.p);
 }
 
 /* The box of a String handle (SP_BUILTIN_STRBUF): the one place its text is
@@ -130,34 +101,51 @@ void str_new_handle_close(Buf *b) {
    can go to a runtime call that allocates (an Array push, a Hash lookup).
    Reserve the temp before emitting the operand. */
 void emit_str_box_rooted(Compiler *c, int v, Buf *b) {
-  int temp = operand_may_allocate(c, v) ? ++g_tmp : 0;
+  /* A reader whose read is a field holding the String's handle
+     (call_is_field_read, which says its plain read is the bytes): boxed, it
+     is that handle. Read as the bytes, SP_STR_BOX found their owner again,
+     and the read counted as one that allocates, held in a rooted temp
+     (`env[node.name]`). */
+  int fv = nt_paren_single(c->nt, v), falloc = 0, fd = -1;
+  if (fv >= 0 && nt_kind(c->nt, fv) == NK_CallNode && call_is_field_read(c, fv, &falloc) && falloc)
+    fd = view_push_native_handle(fv);
+  /* (the field's handle off a receiver that is a pure read allocates
+     nothing: no temp) */
+  int temp = (fd >= 0 && subtree_is_pure_read(c, fv)) ? 0 : operand_may_allocate(c, v) ? ++g_tmp : 0;
+  /* Boxing into an sp_RbVal takes the String handle via SP_STR_BOX, not raw
+     bytes held across an enclosing block call (g_one_held). */
+  int sv_oh = g_one_held; g_one_held = 0;
   if (temp) buf_printf(b, "({ sp_RbVal _t%d = ", temp);
   buf_puts(b, "SP_STR_BOX(");
   emit_expr(c, v, b);
   buf_puts(b, ")");
   if (temp) buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); _t%d; })", temp, temp);
+  g_one_held = sv_oh;
+  if (fd >= 0) view_pop(c, fd);
 }
 
-void emit_str_handle_form(Compiler *c, int v, unsigned dest, Buf *b) {
+static void emit_str_form_handle_in(Compiler *c, int v, Buf *b) {
   if (!arg_ran_first(v, 0) && repr_native_call_handle(c, v)) {
     emit_native_string_handle(c, v, b);
     return;
   }
   if (emit_strbuf_local_write_handle(c, v, b) || str_handle_ran_first(c, v, b)) return;
-  if (repr_of(c, v).kind != RK_BOXED &&
-      (str_handle_route(c, v, b) || str_handle_slot(c, v, b))) return;
-  str_handle_value(c, v, dest, b);
+  if (repr_of(c, v).kind != RK_BOXED && str_handle_slot(c, v, b)) return;
+  str_handle_value(c, v, b);
 }
 
 void emit_str_form_handle(Compiler *c, int v, Buf *b) {
-  emit_str_handle_form(c, v, 0, b);
+  /* Taking a String handle (not raw bytes held across an enclosing block call)
+     reads live 0xfd bytes so SP_STR_HDL recovers the existing handle. */
+  int sv_oh = g_one_held; g_one_held = 0;
+  emit_str_form_handle_in(c, v, b);
+  g_one_held = sv_oh;
 }
 
-/* Is v an operand whose identity is a String's: typed a String, or an
-   exception's message asked its identity? */
+/* Is v an operand whose identity is a String's? */
 static int str_identity_operand(Compiler *c, int v) {
   TyKind t = comp_recv_type(c, v);
-  return ty_is_string(t) || exc_message_identity_operand(c, v);
+  return ty_is_string(t);
 }
 
 /* The call plan has selected the builtin identity comparison. */

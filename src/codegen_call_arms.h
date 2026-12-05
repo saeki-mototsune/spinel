@@ -38,6 +38,9 @@ const char *cls_value_raise_name(const NodeTable *nt, int id, const char *name);
 /* A call on a constant naming a class of the program that nothing answers: CRuby's NoMethodError at run time,
    once its receiver and arguments are evaluated; 0 (nothing emitted) for any other call */
 int emit_call_const_cmethod_unanswered(Compiler *c, int id, Buf *b);
+/* A call on a class method's self, or with no receiver there, that raises: CRuby's NoMethodError naming the
+   class self is as the method runs, once the arguments are evaluated; 0 (nothing emitted) for any other call */
+int emit_cmethod_self_nomethod(Compiler *c, int id, Buf *b);
 void emit_class_value_constants(Compiler *c, const char *cv, int inherit, Buf *b);
 void emit_class_value_cvars(Compiler *c, const char *cv, Buf *b);
 int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv);
@@ -253,6 +256,7 @@ int ctor_arity_error(Compiler *c, int ci, int initm, int argc, char *msg, size_t
 void ctor_arm_arg(Compiler *c, Scope *is, int j, const char *val, int pd_uid, Buf *pdpre, Buf *args);
 int ctor_arm_incompat(Compiler *c, Scope *is, const ArgLayout *L, const int *argv);
 int ctor_arm_takes(Compiler *c, Scope *is, int argc);
+void emit_ctor_arm_data_kwrest(Compiler *c, const ClassInfo *d, Scope *is, int argc, const int *atmp, Buf *pdpre, Buf *out);
 const char *ctor_blk_lead(const Buf *b);
 int ctor_block_dispatchable(Compiler *c, int id);
 int ctor_block_splices(Compiler *c, int id);
@@ -442,12 +446,16 @@ void emit_bm_spread_call(Compiler *c, int id, int recv, const int *argv, int arg
 void emit_bound_method_call(Compiler *c, int id, int recv, int target, Buf *b);
 void emit_method_call_block(Compiler *c, int id, Scope *tm, int lead_comma, Buf *b);
 void emit_named_root(Compiler *c, TyKind t, const char *name, int idx, Buf *b);
+void emit_named_root_h(Compiler *c, TyKind t, int handle, const char *name, int idx, Buf *b);
 void emit_wrong_count(Compiler *c, int id, const char *exp, int eval_recv, int given, const char *after, Buf *b);
+void emit_wrong_count_value(Compiler *c, int id, const char *exp, int given, const char *after, Buf *b);
 const char *forwarded_real_proc(int blk0, int blk);
 int is_proc_create(Compiler *c, int id);
 void abi_sig_token(TyKind t, char *out);
 const char *bam_builtin_sym(Compiler *c, int mi, const char *dflt);
-int bind_owner_mismatch(Compiler *c, int target, TyKind ot);
+const char *bind_owner_name(Compiler *c, int target);
+int bind_owner_mismatch(Compiler *c, int target, int arg, TyKind ot);
+const char *bind_runtime_check_owner(Compiler *c, int target, int arg, TyKind ot);
 int builtin_method_arity(const char *cls, const char *m, int *out);
 const char *builtin_method_params(const char *owner, const char *m, int *in_c);
 int builtin_method_known(const char *cls, const char *m);

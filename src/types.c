@@ -30,9 +30,12 @@ static const PolyFace ty_poly_face_tbl[] = {
   {"succ!", PF_STRING | PF_STR_BANG | PF_STR_SELF, 0, -1, -1},
   {"next!", PF_STRING | PF_STR_BANG | PF_STR_SELF, 0, -1, -1},
   /* The rest of the String surface. `partition` qualifies only in its
-     one-argument form: Enumerable#partition takes none. */
+     one-argument form: Enumerable#partition takes none. A block there is
+     String#partition's to ignore, as a `&b` a send or a forwarder hands on
+     (`o.__send__(m, *a, &b)`): without it the call took Enumerable's row,
+     which raised for the argument. */
   {"squeeze", PF_STRING, 0, 0, 0}, {"byteindex", PF_STRING, 1, 2, 0}, {"byterindex", PF_STRING, 1, 2, 0},
-  {"partition", PF_STRING, 1, 1, 0}, {"rpartition", PF_STRING, 1, 1, 0},
+  {"partition", PF_STRING, 1, 1, -1}, {"rpartition", PF_STRING, 1, 1, -1},
   {"hex", PF_STRING, 0, 0, 0}, {"oct", PF_STRING, 0, 0, 0}, {"tr_s", PF_STRING, 2, 2, 0},
   {"crypt", PF_STRING, 1, 1, 0}, {"casecmp", PF_STRING, 1, 1, 0}, {"casecmp?", PF_STRING, 1, 1, 0},
   /* The names Integer alone owns -- and step, which a Float receiver owns
@@ -242,7 +245,6 @@ const char *ty_name(TyKind t) {
     case TY_BIGINT:  return "bigint";
     case TY_FLOAT:   return "float";
     case TY_STRING:  return "string";
-    case TY_STRBUF:  return "strbuf";
     case TY_SYMBOL:  return "symbol";
     case TY_BOOL:    return "bool";
     case TY_RANGE:   return "range";
@@ -314,8 +316,6 @@ TyKind ty_hash_of(TyKind key, TyKind val) {
   /* Under the one-String mode a String handle keys and fills the same Hash
      kinds as the bytes: the typed containers hold the handle
      (string-one-repr-design.md). */
-  if (key == TY_STRBUF) key = TY_STRING;
-  if (val == TY_STRBUF) val = TY_STRING;
   for (unsigned i = 0; i < sizeof hash_tbl / sizeof hash_tbl[0]; i++)
     if (hash_tbl[i].key == key && hash_tbl[i].val == val) return hash_tbl[i].kind;
   return TY_UNKNOWN;
@@ -337,13 +337,13 @@ const char *ty_hash_cname(TyKind h) {
 }
 
 int ty_is_numeric(TyKind t) { return t == TY_INT || t == TY_BIGINT || t == TY_FLOAT; }
-int ty_is_string(TyKind t) { return t == TY_STRING || t == TY_STRBUF; }
+int ty_is_string(TyKind t) { return t == TY_STRING; }
 /* Kinds that can never answer #call: composing one is CRuby's TypeError
    (callable object is expected). A user object stays out -- it may define
    call -- as do poly/unknown, whose value is decided at run time. */
 int ty_never_callable(TyKind t) {
   return t == TY_INT || t == TY_FLOAT || t == TY_BIGINT || t == TY_RATIONAL ||
-         t == TY_COMPLEX || t == TY_STRING || t == TY_STRBUF ||
+         t == TY_COMPLEX || t == TY_STRING ||
          t == TY_SYMBOL || t == TY_BOOL ||
          t == TY_NIL || t == TY_RANGE || t == TY_FLOAT_RANGE ||
          t == TY_STR_RANGE || t == TY_TIME_RANGE || t == TY_OBJ_RANGE || t == TY_REGEX || t == TY_TIME ||
@@ -361,11 +361,9 @@ const char *ty_slot_check_fn(TyKind t) {
   switch (t) {
   case TY_INT: return "sp_slot_oint_ck";
   case TY_FLOAT: return "sp_slot_ofloat_ck";
-  case TY_STRING: return "sp_slot_str_ck";
+  case TY_STRING: return "sp_slot_strbuf_ck";
   case TY_BOOL: return "sp_slot_bool_ck";
   case TY_SYMBOL: return "sp_slot_sym_ck";
-  /* (one-String mode: a String slot holds the handle) */
-  case TY_STRBUF: return "sp_slot_strbuf_ck";
   default: return NULL;
   }
 }
@@ -382,8 +380,6 @@ TyKind ty_array_of(TyKind elem) {
     case TY_INT:    return TY_INT_ARRAY;
     case TY_FLOAT:  return TY_FLOAT_ARRAY;
     case TY_STRING: return TY_STR_ARRAY;
-    /* under the one-String mode the String Array holds the handle */
-    case TY_STRBUF: return TY_STR_ARRAY;
     /* An element type that is not yet known is not the same as an element
        type that is anything: while the fixpoint runs, keep the array at
        bottom so the slots it flows into wait for the real element type
@@ -949,9 +945,6 @@ TyKind ty_unify(TyKind a, TyKind b) {
      sp_bigint_new_int at the boundary), so a bigint-promoted local that
      also sees int writes stays bigint instead of widening to poly. */
   if ((a == TY_BIGINT && b == TY_INT) || (a == TY_INT && b == TY_BIGINT)) return TY_BIGINT;
-  /* a plain string value flows into a mutable-string (shared handle) slot
-     losslessly: the write re-wraps it in the sp_String (#3227 phase 3) */
-  if ((a == TY_STRBUF && b == TY_STRING) || (a == TY_STRING && b == TY_STRBUF)) return TY_STRBUF;
   /* A heap object reference that also sees nil stays the object type: the
      object pointer's NULL encodes nil (legacy's `ClassName?`), so a nullable
      single-class reference need not widen to poly. */
@@ -969,10 +962,6 @@ TyKind ty_unify(TyKind a, TyKind b) {
      stay poly. */
   if (a == TY_NIL && b == TY_STRING) return b;
   if (b == TY_NIL && a == TY_STRING) return a;
-  /* (one-String mode: the handle every String slot holds is nil as NULL,
-     as the bytes are) */
-  if (a == TY_NIL && b == TY_STRBUF) return b;
-  if (b == TY_NIL && a == TY_STRBUF) return a;
   /* An Integer or a Float that also sees nil stays a (nullable) scalar: the
      slot's nil rides beside the value (sp_oint / sp_ofloat), which the
      search misses already leave there, and every consumer that can carry
@@ -1106,7 +1095,7 @@ int ty_object_protocol_kind(TyKind t) {
    unknown kind is decidable: it is simply not equal to anything else. */
 int ty_object_protocol_family(TyKind t) {
   if (ty_is_numeric(t) || t == TY_RATIONAL || t == TY_COMPLEX) return 1;
-  if (t == TY_STRING || t == TY_STRBUF) return 2;
+  if (t == TY_STRING) return 2;
   if (ty_is_array(t) || ty_is_obj_array(t)) return 3;
   if (ty_is_hash(t)) return 4;
   if (t == TY_RANGE || t == TY_FLOAT_RANGE || t == TY_STR_RANGE || t == TY_TIME_RANGE || t == TY_OBJ_RANGE) return 5;
@@ -1179,7 +1168,7 @@ const TyTraits ty_traits_promote_rational = {
    a number, true, false, nil, a Symbol, a Range (of any endpoints), a Random,
    an Array or a Hash. */
 int ty_builtin_ivar_less(TyKind t) {
-  return t == TY_STRING || t == TY_STRBUF || t == TY_INT || t == TY_FLOAT || t == TY_BOOL || t == TY_NIL ||
+  return t == TY_STRING || t == TY_INT || t == TY_FLOAT || t == TY_BOOL || t == TY_NIL ||
          t == TY_SYMBOL || t == TY_BIGINT || t == TY_RANGE || t == TY_FLOAT_RANGE || t == TY_STR_RANGE ||
          t == TY_TIME_RANGE || t == TY_OBJ_RANGE || t == TY_RANDOM || ty_is_array(t) || ty_is_hash(t);
 }
@@ -1191,7 +1180,7 @@ int ty_builtin_ivar_less(TyKind t) {
    it dispatches by the runtime class (emit_exc_ivar_call), and only a copy
    of it reads this predicate. */
 int ty_bivar_keyed(TyKind t) {
-  return t == TY_RANDOM || t == TY_EXCEPTION || t == TY_STRING || t == TY_STRBUF || ty_is_array(t) || ty_is_hash(t);
+  return t == TY_RANDOM || t == TY_EXCEPTION || t == TY_STRING || ty_is_array(t) || ty_is_hash(t);
 }
 
 int is_scalar_ret(TyKind t) {

@@ -1814,9 +1814,11 @@ static void cf_all_block_params_at(CF *f, int blk, int line) {
 #define cf_all_block_params(f, blk) cf_all_block_params_at((f), (blk), __LINE__)
 
 /* `proc { }` and `lambda { }`: the value is a Proc, and the block's
-   parameters take what the Proc's calls pass */
+   parameters take what the Proc's calls pass: anything, but for the one
+   call of a proc called where it is made (cf_lit_proc_call) */
+static int cf_lit_proc_called(CF *f, int v, int blk);
 static void cf_proc_constructor(CF *f, int v, int blk) {
-  if (blk >= 0 && nt_kind(f->nt, blk) == NK_BlockNode) cf_all_block_params(f, blk);
+  if (blk >= 0 && nt_kind(f->nt, blk) == NK_BlockNode && cf_lit_proc_called(f, v, blk) < 0) cf_all_block_params(f, blk);
   if (v >= 0) cf_add_set(f, v, cf_proc_set(f));
 }
 /* (directed) a lambda's or a proc's parameters, where the walk binds no
@@ -2070,6 +2072,17 @@ static void cf_bind_args(CF *f, int mi, const int *argv, int argc) {
   }
   else {
     for (int a = 0; a < npos && a < np; a++) cf_flow(f, pos[a], cf_param_el(f, mi, ppos[a]));
+  }
+  /* a Data's `new` hands its positionals to initialize as keywords named by
+     the members (data_new_kw_class): each reaches the keyword of its name,
+     or the `**` rest */
+  int dk = kwh < 0 && !splat && m->name && is_initialize_name(m->name) ? data_new_kw_class(c, m->class_id, mi, npos) : -1;
+  for (int a = 0; dk >= 0 && a < npos && a < c->classes[dk].nmembers; a++) {
+    const char *mn = c->classes[dk].ivars[a] + 1;
+    int bound = 0;
+    for (int i = 0; i < m->nparams; i++)
+      if (m->pnames[i] && sp_streq(m->pnames[i], mn) && cf_param_is_kw(f, m, i)) { cf_flow(f, pos[a], cf_param_el(f, mi, i)); bound = 1; }
+    if (!bound && m->kwrest_idx >= 0) { cf_flow(f, pos[a], cf_param_el(f, mi, m->kwrest_idx)); cf_store(f, cf_param_el(f, mi, m->kwrest_idx), pos[a]); }
   }
   if (kwh >= 0) {
     int en = 0; const int *els = nt_arr(nt, kwh, "elements", &en);
@@ -4352,6 +4365,7 @@ static void cf_opaque_answer(CF *f, int v, int r, const char *nm, const int *arg
 }
 static int cf_blk_call(CF *f, int v, int r, const char *nm, const int *argv, int argc);
 static int cf_blk_call_name(const char *cn);
+static int cf_lit_proc_call(CF *f, int v, int r, const int *argv, int argc);
 /* the name a send-family call (nm, with arguments argv) spells with a literal Symbol or String, else NULL */
 static const char *cf_send_literal(const NodeTable *nt, const char *nm, const int *argv, int argc) {
   if (argc < 1 || !nm || !is_send_family(nm)) return NULL;
@@ -4386,6 +4400,7 @@ static void cf_call(CF *f, int v) {
   { int site; if (cplan_class_new(f->c, v, &site) != CNEW_NONE) { cf_add_set(f, v, cf_classval(f, site)); return; } }
   cf_modfn_bind(f, v, nm, argv, argc, blk);
   if (cf_blk_call(f, v, r, nm, argv, argc)) return;
+  if (cf_lit_proc_call(f, v, r, argv, argc)) return;
   /* `k.superclass` (#8837): the Class objects of the parents of the
      classes the receiver's Class objects are, and the builtin ones (a
      runtime class, nil) */
@@ -5784,6 +5799,45 @@ static void cf_collect_exec(CF *f) {
 static int cf_blk_call_name(const char *cn) {
   return cn && (sp_streq(cn, "call") || sp_streq(cn, "()") || sp_streq(cn, "yield") || sp_streq(cn, "===") || sp_streq(cn, "[]"));
 }
+/* `proc { |a, b| ... }.call(x, y)` (or `lambda`, and `.()`, `[]`,
+   `yield`): a literal proc of Kernel's called where it is made, with plain
+   positional arguments, as many as its plain parameters. Its one call is
+   known: its parameters take those arguments, and the call answers the
+   block's value (cf_lit_proc_call), so `x = proc { |e| e }.call(a)` holds
+   a's container itself. The call node for the proc made at v with block
+   blk, -1 for any other. */
+static int cf_lit_proc_called(CF *f, int v, int blk) {
+  const NodeTable *nt = f->nt;
+  if (blk < 0 || nt_kind(nt, blk) != NK_BlockNode || !f->par || v < 0 || v >= f->nnodes) return -1;
+  const char *vn = nt_kind(nt, v) == NK_CallNode ? nt_str(nt, v, "name") : NULL;
+  if (!vn || !is_proc_constructor(vn) || nt_ref(nt, v, "receiver") >= 0 || nt_ref(nt, v, "block") != blk ||
+      cf_byname(f, vn)->n)
+    return -1;
+  int p = f->par[v];
+  if (p < 0 || nt_kind(nt, p) != NK_CallNode || nt_ref(nt, p, "receiver") != v || nt_ref(nt, p, "block") >= 0 ||
+      !cf_blk_call_name(nt_str(nt, p, "name")) || sp_streq(nt_str(nt, p, "name"), "==="))
+    return -1;
+  const char *names[CF_YARGS], *rest = NULL;
+  int plain = 1, np = cf_block_params(f, blk, names, CF_YARGS, &plain, &rest);
+  if (!plain || rest) return -1;
+  for (int i = 0; i < np; i++) if (!names[i]) return -1;
+  int an = 0; const int *av = nt_call_args(nt, p, &an);
+  if (an != np) return -1;
+  for (int i = 0; i < an; i++) if (nt_is_nonpos_arg_kind(nt_kind(nt, av[i]))) return -1;
+  return p;
+}
+static int cf_lit_proc_call(CF *f, int v, int r, const int *argv, int argc) {
+  const NodeTable *nt = f->nt;
+  if (r < 0 || nt_kind(nt, r) != NK_CallNode) return 0;
+  int blk = nt_ref(nt, r, "block");
+  if (cf_lit_proc_called(f, r, blk) != v) return 0;
+  const char *names[CF_YARGS], *rest = NULL;
+  int plain = 1, np = cf_block_params(f, blk, names, CF_YARGS, &plain, &rest);
+  int body = nt_ref(nt, blk, "body");
+  for (int i = 0; i < np && i < argc; i++) cf_flow(f, argv[i], cf_lv(f, body >= 0 ? body : blk, names[i]));
+  cf_flow(f, blk, v);
+  return 1;
+}
 static void cf_collect_blk_local(CF *f) {
   Compiler *c = f->c;
   const NodeTable *nt = f->nt;
@@ -6125,12 +6179,16 @@ static void cf_alias_groups(CF *f) {
       }
     }
   free(c->ctr_site_node); free(c->ctr_site_kind); free(c->ctr_site_kind_of);
+  free(c->ctr_site_why_scope); free(c->ctr_site_why_node);
   c->nctr_site = 0;
   for (int o = 0; o < f->nobj; o++) if (nhold[o] > 1) oidx[o] = c->nctr_site++;
   c->ctr_site_node = sp_xmalloc(sizeof(int) * ((size_t)c->nctr_site + 1));
   c->ctr_site_kind = sp_xcalloc((size_t)c->nctr_site + 1, sizeof(TyKind));
   c->ctr_site_cap = f->nnodes;
   c->ctr_site_kind_of = sp_xcalloc((size_t)f->nnodes + 1, sizeof(TyKind));
+  c->ctr_site_why_scope = sp_xmalloc(sizeof(int) * ((size_t)c->nctr_site + 1));
+  c->ctr_site_why_node = sp_xmalloc(sizeof(int) * ((size_t)c->nctr_site + 1));
+  for (int x = 0; x <= c->nctr_site; x++) c->ctr_site_why_scope[x] = c->ctr_site_why_node[x] = -1;
   for (int o = 0; o < f->nobj; o++) if (oidx[o] >= 0) c->ctr_site_node[oidx[o]] = osite[o];
   for (int s = 0; s < ns; s++)
     for (int i = 0; i < c->scopes[s].nlocals; i++) {
@@ -6861,14 +6919,14 @@ int cls_fact_may_hold_builtin(Compiler *c, int node, int core) {
   if (cls_bk_has(s, CLS_BK_OTHER) || s->os) return 1;
   /* a member that is a builtin class the program reopens stands for that class and its builtin subclasses
      (an exception or IO it makes or rescues), and is below any class that class is below */
-  for (int k = cls_set_next(s, -1); k >= 0 && k < c->nclasses; k = cls_set_next(s, k)) {
+  for (int k = cls_set_next(s, -1); k >= 0 && k < c->cls_fact_ncls; k = cls_set_next(s, k)) {
     int rk = c->classes[k].core_slot;
     if (rk >= 0 && (core < 0 || core >= CORE_N || builtin_core_is_a(core, rk) || builtin_core_is_a(rk, core))) return 1;
   }
   if (core < 0 || core >= CORE_N) return 0;
   const unsigned long long *sub = cls_bk_subtree(c, core);
   /* a Class object, of a class of the program's or a module's, is a Class's or a Module's */
-  if (cls_set_next(s, c->nclasses - 1) >= 0 && ((sub[CORE_CLASS >> 6] >> (CORE_CLASS & 63) & 1) || (sub[CORE_MODULE >> 6] >> (CORE_MODULE & 63) & 1))) return 1;
+  if (cls_set_next(s, c->cls_fact_ncls - 1) >= 0 && ((sub[CORE_CLASS >> 6] >> (CORE_CLASS & 63) & 1) || (sub[CORE_MODULE >> 6] >> (CORE_MODULE & 63) & 1))) return 1;
   for (int i = 0; i < CLS_BK_WORDS; i++)
     if (s->bk[i] & sub[i]) return 1;
   return 0;

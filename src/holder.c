@@ -132,7 +132,7 @@ int holder_of_node_slot(const Compiler *c, int node, HolderRef *out) {
 int holder_ivar_side(const Compiler *c, int node, int *cid) {
   Compiler *mc = (Compiler *)c;
   *cid = -1;
-  /* (--share-strings: an ivar in an instance_eval/exec splice is the
+  /* (an ivar in an instance_eval/exec splice is the
      rebound receiver's, whatever scope the block sits in: `K.new(s)
      .instance_exec { @name }` read the surrounding scope's slot facts for
      K's @name) */
@@ -284,7 +284,7 @@ int holder_slot_buf(Compiler *c, const HolderRef *h, Buf *b) {
 
 int holder_static_handle_buf(Compiler *c, int node, Buf *b) {
   HolderRef h;
-  if (!holder_static_node(nt_kind(c->nt, node)) || !holder_of_node(c, node, &h) || (!h.r.share && !(c->n_cext_extensions && h.r.handle)))
+  if (!holder_static_node(nt_kind(c->nt, node)) || !holder_of_node(c, node, &h) || !h.r.handle)
     return 0;
   return holder_slot_buf(c, &h, b);
 }

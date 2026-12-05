@@ -135,13 +135,7 @@ AutoloadRegistration *comp_autoloads(const Compiler *c, int node, int *count) {
 #define COMP_NODE_ZERO_ARRAYS(X) \
   X(ntype,                TyKind) \
   X(nilnarrow,            TyKind) \
-  X(strbuf_box,           unsigned char) \
-  X(strbuf_handle_demand, unsigned char) \
   X(strbuf_read_raw,      unsigned char) \
-  X(nil_tested,           unsigned char) \
-  X(head_held,            unsigned char) \
-  X(value_discarded,      unsigned char) \
-  X(str_shadow,           unsigned char) \
   X(nscope,               int) \
   X(empty_arr_recv,       char) \
   X(empty_hash_recv,      char) \
@@ -157,9 +151,18 @@ AutoloadRegistration *comp_autoloads(const Compiler *c, int node, int *count) {
   X(bop_inf,              const struct BuiltinOp *) \
   X(ucall_inf,            UCallInf)
 
-static void comp_resize_node_arrays(Compiler *c, int n) {
+static void comp_resize_node_arrays(Compiler *c, int min_n) {
   int old = c->node_cap;
-  if (n <= old) return;
+  if (min_n <= old) return;
+  /* Exact size on initial allocation from comp_new (old == 0); geometric 1.5x
+     growth on subsequent desugar appends so repeated comp_grow_node_arrays()
+     calls do not trigger O(N^2) realloc traffic across all per-node arrays. */
+  int n = min_n;
+  if (old > 0) {
+    n = old + (old >> 1);
+    if (n < 64) n = 64;
+    while (n < min_n) n += n >> 1;
+  }
   (void)sizeof(char[TY_UNKNOWN == 0 ? 1 : -1]);
 #define GROW_ZERO(f, T) do { \
     T *_p = sp_xrealloc((T *)c->f, sizeof(T) * (size_t)n); \
@@ -199,7 +202,6 @@ Compiler *comp_new(const NodeTable *nt) {
   if (g_method_table_check) c->mtab = mtab_new();
   c->toplevel_class = -1;
   c->node_class_gen = 1;
-  c->an.nn_builtin_call = -1;
   c->an.yvt_mi_init = -1;
   c->an.yvt_mi_init_mi = -1;
   int n = nt->count > 0 ? nt->count : 1;
@@ -605,7 +607,6 @@ static void free_lv_vec(LocalVar *v, int n) {
    comp_class_free() so growth, swapping, and teardown cannot drift. */
 #define CLASS_IVAR_ARRAYS(X) \
   X(ivar_types,               TyKind) \
-  X(ivar_str_shared,          unsigned char) \
   X(ivar_int_table,           unsigned char) \
   X(ivar_oa_type,             TyKind) \
   X(ivar_oa_seed,             int) \
@@ -638,7 +639,6 @@ static void comp_class_free(ClassInfo *ci) {
   free_str_vec(ci->cvars, ci->ncvars);
   free((TyKind *)ci->cvar_types);
   free(ci->cvar_nullable_int);
-  free(ci->cvar_str_shared);
   free_str_vec(ci->readers, ci->nreaders); free(ci->readers_ix.slot);
   free_str_vec(ci->own_readers, ci->nown_readers); free(ci->own_readers_ix.slot);
   free_str_vec(ci->writers, ci->nwriters); free(ci->writers_ix.slot);
@@ -691,8 +691,6 @@ void comp_free(Compiler *c) {
   ic_free(c);
   cplan_to_ary_entries_free(c);
   yvt_free(c);
-  free(c->bsl.gen);
-  free(c->bsl.val);
   free(c->shadow.tab);
   pivs_facts_free(c);
   free(c->vs.head); free(c->vs.tail); free(c->vs.site); free(c->vs.var); free(c->vs.next); free(c->vs.kind);
@@ -706,6 +704,8 @@ void comp_free(Compiler *c) {
   c->hdr_cp = NULL; c->hdr_cp_n = 0;
   free(c->cbs_memo.ans);
   c->cbs_memo.ans = NULL; c->cbs_memo.ncls = 0;
+  free(c->class_inherited);
+  c->class_inherited = NULL; c->class_inherited_n = 0;
   free(c->lazy_hoist);
   c->lazy_hoist = NULL;
   c->lazy_hoist_n = 0;
@@ -751,6 +751,7 @@ void comp_free(Compiler *c) {
   free(c->ver_vis_after); c->ver_vis_after = NULL; c->nver_vis_after = 0;
   free(c->ver_kern_after); c->ver_kern_after = NULL; c->nver_kern_after = c->ver_kern_made = 0;
   free(c->ver_kern_has); c->ver_kern_has = NULL;
+  for (int i = 0; i < c->nver_guards; i++) free(c->ver_guards[i].name);
   free(c->ver_guards); c->ver_guards = NULL; c->nver_guards = 0;
   for (int i = 0; i < c->nver_vis_reads; i++) free(c->ver_vis_reads[i].name);
   free(c->ver_vis_reads); c->ver_vis_reads = NULL; c->nver_vis_reads = c->ver_vis_read_new = 0;
@@ -829,22 +830,18 @@ void comp_free(Compiler *c) {
     free(c->ffi_sources[i].val);
   }
   free(c->ffi_sources);
-  free(c->scope_ret.has);
-  c->scope_ret.has = NULL;
-  c->scope_ret.nscopes = 0;
-  c->scope_ret.built = 0;
   if (c->stmt_wr.names)
     for (int i = 0; i < c->stmt_wr.cap; i++) free(c->stmt_wr.names[i]);
   free(c->stmt_wr.names); free(c->stmt_wr.state); free(c->stmt_wr.mark);
   comp_free_node_arrays(c);
   free(c->autoloads); free(c->auto_at);
   free(c->ctr_site_node); free(c->ctr_site_kind); free(c->ctr_site_kind_of);
+  free(c->ctr_site_why_scope); free(c->ctr_site_why_node);
   free(c->oa_walked_node);
   free(c->oa_walked_kind);
   free(c->lvw.head); free(c->lvw.next);
   free(c->lvws.head); free(c->lvws.next);
   free(c->kind_ix.head); free(c->kind_ix.tail); free(c->kind_ix.next);
-  free(c->sret.head); free(c->sret.next);
   free(c->scall.head); free(c->scall.next);
   free(c->bcall.head); free(c->bcall.next);
   free(c->ret_ix.head); free(c->ret_ix.next);
@@ -1291,6 +1288,10 @@ void why_reset(SlotWhy *w) {
   w->node = -1; w->other = -1; w->prev = TY_UNKNOWN; w->then = TY_UNKNOWN; w->round = 0; w->reason = NULL;
 }
 
+void why_value(SlotWhy *w, int node, int other, TyKind prev, TyKind then) {
+  w->node = node; w->other = other; w->prev = prev; w->then = then; w->round = g_infer_round; w->reason = NULL;
+}
+
 void slot_rule(Compiler *c, LocalVar *lv, TyKind t, int node, const char *reason) {
   (void)c;
   if (ty_degraded(t) && !ty_degraded(lv->type) && lv->why.node < 0 && !lv->why.reason) {
@@ -1301,21 +1302,14 @@ void slot_rule(Compiler *c, LocalVar *lv, TyKind t, int node, const char *reason
 }
 
 int slot_set(Compiler *c, LocalVar *lv, TyKind merged, TyKind t, int node) {
-  merged = lv_storage_type(lv, merged);
   int held = 0;
   if (!lv->range_held && !c->range_unheld && (t == TY_RANGE || value_may_be_range(c, node))) { lv->range_held = 1; held = 1; }
   if (merged == lv->type) {
     if (!ty_degraded(merged) && merged != TY_UNKNOWN && node >= 0) lv->last_src = node;
     return held;
   }
-  if (ty_degraded(merged) && !ty_degraded(lv->type)) {
-    lv->why.node = node;
-    lv->why.other = lv->last_src;
-    lv->why.prev = lv->type;
-    lv->why.then = t;
-    lv->why.round = g_infer_round;
-    lv->why.reason = NULL;   /* a value did this, whatever rule did before a reset */
-  }
+  if (ty_degraded(merged) && !ty_degraded(lv->type))
+    why_value(&lv->why, node, lv->last_src, lv->type, t);   /* a value did this, whatever rule did before a reset */
   else if (!ty_degraded(merged)) {
     /* re-derived concrete (the round's reset, or the re-narrow): the old
        why is stale */
@@ -2002,14 +1996,12 @@ int comp_cvar_intern(ClassInfo *ci, const char *name) {
     ci->cvars = sp_xrealloc(ci->cvars, sizeof(char *) * (size_t)ci->ccvars);
     ci->cvar_types = sp_xrealloc((TyKind *)ci->cvar_types, sizeof(TyKind) * (size_t)ci->ccvars);
     ci->cvar_nullable_int = sp_xrealloc(ci->cvar_nullable_int, (size_t)ci->ccvars);
-    ci->cvar_str_shared = sp_xrealloc(ci->cvar_str_shared, (size_t)ci->ccvars);
   }
   comp_table_gen++;
   ci->cvars[ci->ncvars] = sp_xstrdup(name);
   ((TyKind *)ci->cvar_types)[ci->ncvars] = TY_UNKNOWN;
   comp_touch_class(ci->idx);    /* a new cvar is a change of the table */
   ci->cvar_nullable_int[ci->ncvars] = 0;
-  ci->cvar_str_shared[ci->ncvars] = 0;
   return ci->ncvars++;
 }
 
@@ -3213,6 +3205,9 @@ const int *comp_strsub_own_classes(Compiler *c, const char *name, StrOwnVis vis,
    has it. */
 int comp_arysub_name_is_array(Compiler *c, int id, int cid, const char *n) {
   if (comp_ary_root(c, cid) < 0 || !n) return 0;
+  /* (an undef of the name in the class or between it and the builtin
+     leaves the class without the builtin's method, from where it runs) */
+  if (cplan_undefined(c, cid, 0, n) && (id < 0 || cplan_undef_at(c, id, cid, n) != 0)) return 0;
   /* a method of the builtin's reopen is the builtin's */
   MethodLookup ml = { .def_class = -1 };
   int ro = comp_arysub_reopen(c, cid);
@@ -5910,8 +5905,7 @@ static void ret_build(Compiler *c) {
   const int *rets = nt_nodes_of_kind(nt, NK_ReturnNode, &nr);
   for (int i = nr - 1; i >= 0; i--) {   /* reverse: chains run in node order */
     int u = rets[i];
-    Scope *sc = comp_scope_of(c, u);
-    int si = sc ? (int)(sc - c->scopes) : -1;
+    int si = scope_index_of_node(c, u);
     if (si < 0 || si >= ns) continue;
     c->ret_ix.next[u] = c->ret_ix.head[si];
     c->ret_ix.head[si] = u;
@@ -6283,44 +6277,6 @@ int comp_kind_first(Compiler *c, int kind) {
 }
 int comp_kind_next(const Compiler *c, int id) {
   return (id >= 0 && id < c->kind_ix.count) ? c->kind_ix.next[id] : -1;
-}
-
-/* Every ReturnNode in a scope, chained in node order. A method's values are
-   its body's and its returns', and finding the returns walked every
-   ReturnNode of the program per question; the walks that follow a call into
-   its callee ask once per call they follow. The same shape as the CallNode
-   chain above, which a scope's own returns could share one day. */
-static void sret_build(Compiler *c) {
-  free(c->sret.head); free(c->sret.next);
-  int n = c->nt->count;
-  int ns = c->nscopes > 0 ? c->nscopes : 1;
-  if (!comp_chain_alloc(&c->sret.head, &c->sret.next, ns, n, &c->sret.built)) return;
-  c->sret.nscopes = ns;
-  c->sret.count = n;
-  memset(c->sret.head, -1, sizeof(int) * (size_t)ns);
-  memset(c->sret.next, -1, sizeof(int) * (size_t)(n > 0 ? n : 1));
-  int nr = 0;
-  const int *rets = nt_nodes_of_kind(c->nt, NK_ReturnNode, &nr);
-  for (int i = nr - 1; i >= 0; i--) {   /* reverse: chains run in node order */
-    int r = rets[i];
-    int si = c->nscope ? c->nscope[r] : 0;
-    if (si < 0 || si >= ns) si = 0;
-    c->sret.next[r] = c->sret.head[si];
-    c->sret.head[si] = r;
-  }
-  c->sret.version = nt_kind_gen(c->nt, NK_ReturnNode);
-  c->sret.rewrites = c->nscope_rewrites;
-  c->sret.built = 1;
-}
-int comp_sret_first(Compiler *c, int scope_idx) {
-  unsigned kg = nt_kind_gen(c->nt, NK_ReturnNode);
-  if (!c->sret.built || c->sret.version != kg || c->sret.rewrites != c->nscope_rewrites ||
-      c->sret.nscopes < c->nscopes) sret_build(c);
-  if (!c->sret.built || scope_idx < 0 || scope_idx >= c->sret.nscopes) return -1;
-  return c->sret.head[scope_idx];
-}
-int comp_sret_next(const Compiler *c, int r) {
-  return (r >= 0 && r < c->sret.count) ? c->sret.next[r] : -1;
 }
 
 /* Whether a bare `gets` may answer ARGF's next line, as `ARGF.gets` does.
@@ -6803,7 +6759,6 @@ LocalVar *scope_local_intern(Scope *s, const char *name) {
   lv->poly_dispatch_widened = 0;
   lv->or_written = 0;
   lv->maybe_unset = 0;
-  { lv->str_shared = 0; comp_touch_scope(lv->owner); }
   lv->poly_hash_pin = 0;
   lv->poly_array_pin = 0;
   lv->nullable_int = 0;
@@ -7676,14 +7631,6 @@ int comp_class_kw_init(Compiler *c, int ci) {
    its name and to_s, a positional Struct or a Data class (#3947) */
 const char *comp_class_inspect_suffix(Compiler *c, int ci, const char *name) {
   return is_inspect_name(name) && comp_class_kw_init(c, ci) ? "(keyword_init: true)" : "";
-}
-
-TyKind comp_ask_without_box_mark(Compiler *c, int id, TyKind (*ask)(Compiler *, int)) {
-  unsigned char was = c->strbuf_box[id];
-  ((unsigned char *)c->strbuf_box)[id] = 0;
-  TyKind t = ask(c, id);
-  ((unsigned char *)c->strbuf_box)[id] = was;
-  return t;
 }
 
 void comp_stamp_new_scope(Compiler *c, int base, int sc) {

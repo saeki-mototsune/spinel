@@ -144,7 +144,7 @@ int emit_op_condvar_wait(Compiler *c, const BopCtx *x, Buf *b) {
       }
       /* an Integer or Float timeout that can be nil: nil waits with no
          timeout, as a boxed nil does */
-      else if (tr.nil_scalar) {
+      else if (tr.kind == RK_OPT) {
         int timeout = ++g_tmp;
         TyKind tk = tr.as_ty;
         buf_printf(b, "; %s _timeout%d = ", oint_ctype(tk), timeout); emit_oint_expr(c, to_arg, tk, b);
@@ -217,7 +217,7 @@ int emit_op_queue_push(Compiler *c, const BopCtx *x, Buf *b) {
     int t = ++g_tmp;
     /* a timed push returns the queue, or nil when the wait times out: boxed
        where inference typed the call TY_POLY (an_queue_timeout_arg) */
-    int boxed = timed && comp_ntype(c, x->id) == TY_POLY;
+    int boxed = timed && repr_of(c, x->id).as_ty == TY_POLY;
     if (boxed) buf_puts(b, "sp_box_nullable_obj((void *)");
     buf_printf(b, "({ sp_queue *_t%d = ", t); emit_expr(c, recv, b);
     int v = ++g_tmp;
@@ -459,7 +459,10 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
     buf_puts(b, "({ ");
     /* result temp is declared before the setjmp so it survives the block scope;
        the body assigns into it. */
-    if (scalar) { emit_ctype(c, res, b); buf_printf(b, " _t%d = %s; ", rv, default_value_from_compiler(c, res)); }
+    /* (the block's tail can be nil: the result is its oint, node_is_oint) */
+    int sync_ro = scalar && oint_kind(res) && node_is_oint(c, id);
+    if (sync_ro) { emit_res_ctype(c, res, 1, b); buf_printf(b, " _t%d = %s; ", rv, oint_nil(res)); }
+    else if (scalar) { emit_ctype(c, res, b); buf_printf(b, " _t%d = %s; ", rv, default_value_from_compiler(c, res)); }
     if (is_mx) {
       mtmp = ++g_tmp; eid = ++g_tmp;
       has_retval = ensure_region_has_retval();
@@ -490,10 +493,10 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
       if (has_retval) {
         /* a number slot holding its nil beside the value is the oint */
         if (oint_kind(g_ret_type) && g_ret_oint) buf_printf(b, "%s _retv%d = %s; ", oint_ctype(g_ret_type), eid, oint_nil(g_ret_type));
-        else { emit_ctype(c, g_ret_type, b); buf_printf(b, " _retv%d = %s; ", eid, default_value_from_compiler(c, g_ret_type)); }
+        else { emit_ctype_h(c, g_ret_type, g_ret_handle, b); buf_printf(b, " _retv%d = %s; ", eid, default_value_from_compiler(c, g_ret_type)); }
       }
       g_ensure_stack[g_ensure_depth++] = (EnsureCtx){ .lid = eid, .has_retval = has_retval, .exc_base = g_exc_frame_depth,
-                                                      .retv_ty = g_ret_type, .rescue_base = g_rescue_save_depth,
+                                                      .retv_ty = g_ret_type, .retv_h = g_ret_handle, .rescue_base = g_rescue_save_depth,
                                                       .retv_o = g_ret_oint, .pr_track = 1, .pr_label = g_method_pr_label };
       buf_puts(b, "sp_exc_check_depth(); sp_exc_rootmark[sp_exc_top] = sp_gc_nroots; ");
       buf_puts(b, "sp_exc_msg[sp_exc_top] = 0; sp_exc_obj[sp_exc_top] = 0; sp_exc_top++; if (setjmp(sp_exc_stack[sp_exc_top-1]) == 0) { ");
@@ -533,6 +536,7 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
         Buf tpre = {0}, tval = {0};
         CgPre sv_pre = cg_pre_enter(&tpre, 0);
         if (rr.kind == RK_BOXED && ltyr.kind != RK_BOXED) emit_boxed(c, bbb[bbn-1], &tval);
+        else if (sync_ro) emit_oint_expr(c, bbb[bbn-1], res, &tval);
         else emit_expr(c, bbb[bbn-1], &tval);
         cg_pre_leave(sv_pre);
         buf_drain_to(&tpre, b);
@@ -611,7 +615,7 @@ int emit_call_handle_op_arms(Compiler *c, int id, Buf *b, const char *name, int 
   /* the concurrency handles: builtin-op rows (builtin_ops.c). nil? and
      itself sat above the Proc arms, which no handle reaches. */
   if (recv >= 0) {
-    TyKind hrt = comp_ntype(c, recv);
+    TyKind hrt = repr_of(c, recv).as_ty;
     if ((hrt == TY_FIBER || hrt == TY_THREAD || hrt == TY_QUEUE || hrt == TY_MUTEX ||
          hrt == TY_CONDVAR) && emit_builtin_op(c, id, recv, hrt, name, b)) return 1;
   }

@@ -3161,9 +3161,6 @@ int recv_hash_new_default_arg(Compiler *c, int recv) {
 TyKind hash_default_value_ty(Compiler *c, int dn) {
   if (dn < 0) return TY_UNKNOWN;
   TyKind t = infer_type(c, dn);
-  /* (one-String mode: a default held as its handle is a String to the
-     Hash's value kind, which holds the handle) */
-  if (t == TY_STRBUF) return TY_STRING;
   if (t != TY_UNKNOWN) return t;
   NodeKind k = nt_kind(c->nt, dn);
   if (k == NK_ArrayNode || k == NK_HashNode || k == NK_KeywordHashNode) return TY_POLY;
@@ -4684,7 +4681,7 @@ int block_leaving_jump(Compiler *c, int blk) {
    row read out of a table), one that no typed Array of numbers or objects
    holds. */
 static int bsv_foreign(TyKind t, TyKind want) {
-  TyKind k = t == TY_STRBUF ? TY_STRING : t;
+  TyKind k = t;
   if (k == TY_UNKNOWN || k == TY_POLY || k == TY_VOID) return 0;
   if (want != TY_UNKNOWN) return k != want;
   return !ty_is_int_or_float(k) && !ty_is_object(k);
@@ -4755,7 +4752,7 @@ TyKind block_store_value_ty(Compiler *c, int body, int tail, TyKind joined, TyKi
   *num = 0;
   if (elem == TY_POLY) elem = TY_UNKNOWN;
   if (elem == TY_UNKNOWN ? joined != TY_POLY : joined != TY_POLY && joined != elem) return joined;
-  BsvArms a = { elem == TY_STRBUF ? TY_STRING : elem, TY_UNKNOWN, 0 };
+  BsvArms a = { elem, TY_UNKNOWN, 0 };
   bsv_arms(c, tail, &a, 0);
   block_next_value_type(c, body, c, &a);
   *num = a.num;
@@ -5395,6 +5392,7 @@ int block_given_tail_then_last(Compiler *c, int last) {
    the program does not name reaches it. */
 enum { BP_WITH = 1, BP_WITHOUT = 2, BP_ANY = 3 };
 static int bp_method(Compiler *c, int mi, int *cut);
+int an_block_param_written(Compiler *c, const Scope *s, const char *xn);
 /* Is local write w a statement of its method's or its file's body, run
    whenever the body runs past it: not under a branch, a loop, a rescue or a
    block? A read after it, which the parser only makes a local read past
@@ -5447,6 +5445,8 @@ static int bp_local(Compiler *c, Scope *s, const char *xn, int self, int *cut) {
   LocalVar *lv = xn ? scope_local(s, xn) : NULL;
   int si = (int)(s - c->scopes);
   if (!lv || lv->is_block_param) return BP_ANY;
+  /* (a block parameter the method writes holds the written value after it, not the caller's block) */
+  if (lv->is_param && s->blk_param && sp_streq(s->blk_param, xn) && an_block_param_written(c, s, xn)) return BP_ANY;
   if (lv->is_param) return s->blk_param && sp_streq(s->blk_param, xn) ? (bp_is_self(c, si, self) ? 0 : bp_method(c, si, cut)) : BP_ANY;
   const NodeKind wk[] = { NK_LocalVariableWriteNode, NK_LocalVariableOrWriteNode, NK_LocalVariableTargetNode,
                           NK_LocalVariableAndWriteNode, NK_LocalVariableOperatorWriteNode };
@@ -5560,10 +5560,237 @@ static int bp_method(Compiler *c, int mi, int *cut) {
   if (!own && memo && infer_memo_edits(c) == ed) { m->bp_edits = ed + 1; m->bp_bits = bits; }
   return bits;
 }
+/* Is pred true exactly when the block of method s is present (want 1:
+   `blk`, `block_given?`) or exactly when it is absent (want 0: `!blk`,
+   `blk.nil?`, `!block_given?`), xn the block parameter's name? */
+static int bp_guard_pred(const NodeTable *nt, int pred, const char *xn, int want) {
+  pred = pred >= 0 && nt_kind(nt, pred) == NK_ParenthesesNode ? nt_paren_single((NodeTable *)nt, pred) : pred;
+  if (pred < 0) return 0;
+  NodeKind k = nt_kind(nt, pred);
+  if (want && k == NK_LocalVariableReadNode) return xn && nt_str(nt, pred, "name") && sp_streq(nt_str(nt, pred, "name"), xn);
+  if (k != NK_CallNode) return 0;
+  const char *nm = nt_str(nt, pred, "name");
+  int r = nt_ref(nt, pred, "receiver");
+  if (!nm || nt_ref(nt, pred, "arguments") >= 0 || nt_ref(nt, pred, "block") >= 0) return 0;
+  if (want) return r < 0 && sp_streq(nm, "block_given?");
+  if (sp_streq(nm, "!")) return bp_guard_pred(nt, r, xn, 1);
+  /* (`blk&.nil?` is nil for a nil blk, which is false: no test of absence) */
+  return sp_streq(nm, "nil?") && !nt_safe_nav(nt, pred) && r >= 0 && nt_kind(nt, r) == NK_LocalVariableReadNode && xn &&
+         nt_str(nt, r, "name") && sp_streq(nt_str(nt, r, "name"), xn);
+}
+/* Does statement st of a method body leave the method when its block
+   (parameter xn) is nil: `return e unless blk`, `return e unless
+   block_given?`, `return e if blk.nil?` / `if !blk`, with no else? */
+static int bp_nil_guard_stmt(const NodeTable *nt, int st, const char *xn) {
+  NodeKind k = nt_kind(nt, st);
+  if ((k != NK_UnlessNode && k != NK_IfNode) || nt_ref(nt, st, k == NK_IfNode ? "subsequent" : "else_clause") >= 0) return 0;
+  if (!bp_guard_pred(nt, nt_ref(nt, st, "predicate"), xn, k == NK_UnlessNode)) return 0;
+  int body = nt_ref(nt, st, "statements"), n = 0;
+  const int *b = body >= 0 ? nt_arr(nt, body, "body", &n) : NULL;
+  return n > 0 && nt_kind(nt, b[n - 1]) == NK_ReturnNode;
+}
+/* Is node id in the branch of an enclosing if, unless or ternary (below
+   the method's body) taken only when the block (parameter xn) is present:
+   `blk ? recv.map(&blk) : x`, `if block_given?`, `unless blk.nil?`, or the
+   else of their negations? */
+static int bp_in_present_branch(Compiler *c, int id, int body, const char *xn) {
+  const NodeTable *nt = c->nt;
+  const int *par = comp_parent_map(c);
+  for (int n = id, p = par[id]; p >= 0 && n != body; n = p, p = par[p]) {
+    NodeKind k = nt_kind(nt, p);
+    if (k == NK_ElseNode && par[p] >= 0) {
+      int q = par[p]; NodeKind qk = nt_kind(nt, q);
+      if ((qk == NK_IfNode && nt_ref(nt, q, "subsequent") == p) || (qk == NK_UnlessNode && nt_ref(nt, q, "else_clause") == p))
+        if (bp_guard_pred(nt, nt_ref(nt, q, "predicate"), xn, qk == NK_UnlessNode)) return 1;
+      continue;
+    }
+    if ((k == NK_IfNode || k == NK_UnlessNode) && nt_ref(nt, p, "statements") == n &&
+        bp_guard_pred(nt, nt_ref(nt, p, "predicate"), xn, k == NK_IfNode))
+      return 1;
+    if (nt_is_class_mod_def_kind(k) || k == NK_LambdaNode) return 0;
+  }
+  return 0;
+}
+/* Is the forward `&xn` of call id, in a method whose block parameter is xn,
+   after a body statement that returns when that block is nil
+   (bp_nil_guard_stmt), or in a branch taken only when it is present
+   (bp_in_present_branch)? The block it forwards is never nil, whatever the
+   calls of the method pass. */
+static int fwd_block_guarded(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  int blk = nt_ref(nt, id, "block");
+  int ex = blk >= 0 ? nt_ref(nt, blk, "expression") : -1;
+  if (ex < 0 || nt_kind(nt, ex) != NK_LocalVariableReadNode) return 0;
+  Scope *s = comp_scope_of(c, id);
+  const char *xn = nt_str(nt, ex, "name");
+  if (!s || s->def_node < 0 || !s->blk_param || !xn || !sp_streq(s->blk_param, xn)) return 0;
+  int body = nt_ref(nt, s->def_node, "body"), n = 0;
+  const int *st = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &n) : NULL;
+  if (!st) return 0;
+  if (bp_in_present_branch(c, id, body, xn)) return 1;
+  /* the body statement the call is in */
+  const int *par = comp_parent_map(c);
+  int top = id;
+  while (top >= 0 && par[top] != body) top = par[top];
+  if (top < 0) return 0;
+  for (int i = 0; i < n && st[i] != top; i++)
+    if (bp_nil_guard_stmt(nt, st[i], xn)) return 1;
+  return 0;
+}
+static int bp_callers_callable(Compiler *c, int mi, int depth);
+/* Is the block call id hands (blk its block node) none, a literal block, or
+   a `&x` whose x is a Proc or nil (a Symbol, a lambda, a local of those
+   types, or a block parameter of a method whose own callers pass those)? */
+static int bp_block_callable(Compiler *c, int id, int blk, int depth) {
+  const NodeTable *nt = c->nt;
+  if (blk < 0) return !yvt_call_forwards_block(nt, id);
+  NodeKind bk = nt_kind(nt, blk);
+  if (bk == NK_BlockNode) return 1;
+  if (bk != NK_BlockArgumentNode) return 0;
+  int ex = nt_ref(nt, blk, "expression");
+  if (ex < 0) return 0;
+  NodeKind ek = nt_kind(nt, ex);
+  if (ek == NK_SymbolNode || ek == NK_NilNode || ek == NK_LambdaNode) return 1;
+  if (ek == NK_LocalVariableReadNode) {
+    const Scope *xs = comp_scope_of(c, ex);
+    const char *xn = nt_str(nt, ex, "name");
+    if (xs && xs->blk_param && xn && sp_streq(xs->blk_param, xn) && !an_block_param_written(c, xs, xn))
+      return bp_callers_callable(c, (int)(xs - c->scopes), depth + 1);
+  }
+  TyKind t = infer_type(c, ex);
+  if (t == TY_PROC || t == TY_NIL) return 1;
+  /* (asked before the local's type is known: its writes, each a plain
+     write in its method's or its file's body of a Proc or lambda literal,
+     a Symbol or nil, bp_value; a parameter of the name is read before) */
+  const Scope *ls = ek == NK_LocalVariableReadNode ? comp_scope_of(c, ex) : NULL;
+  const char *ln = nt_str(nt, ex, "name");
+  if (!ls || !ln) return 0;
+  for (int i = 0; i < ls->nparams; i++) if (ls->pnames[i] && sp_streq(ls->pnames[i], ln)) return 0;
+  const NodeKind wk[] = { NK_LocalVariableWriteNode, NK_LocalVariableOrWriteNode, NK_LocalVariableTargetNode,
+                          NK_LocalVariableAndWriteNode, NK_LocalVariableOperatorWriteNode };
+  int saw = 0;
+  for (int i = 0; i < 5; i++)
+    for (int w = comp_kind_first(c, wk[i]); w >= 0; w = comp_kind_next(c, w)) {
+      const char *wn = nt_str(nt, w, "name");
+      if (!wn || !sp_streq(wn, ln) || comp_scope_of(c, w) != ls) continue;
+      int bv = i == 0 && write_is_body_stmt(c, w) ? bp_value(c, nt_ref(nt, w, "value")) : BP_ANY;
+      if (bv != BP_WITH && bv != BP_WITHOUT) return 0;
+      saw = 1;
+    }
+  return saw;
+}
+/* Does every call that enters method mi hand it no block, a literal block
+   or a Proc or nil (bp_block_callable)? 0 where a call the program does not
+   name may enter it: a callback, a `super`, a Method or a send of a name
+   other than a literal, a call the plan cannot enumerate. */
+static int bp_callers_callable_walk(Compiler *c, int mi, int depth);
+/* (a method already on the walk's stack hands on what its other callers
+   hand it, which the walk below it reads) */
+static int bp_cc_stack[6], bp_cc_depth;
+static int bp_callers_callable(Compiler *c, int mi, int depth) {
+  for (int i = 0; i < bp_cc_depth; i++) if (bp_cc_stack[i] == mi) return 1;
+  if (bp_cc_depth >= 6) return 0;
+  bp_cc_stack[bp_cc_depth++] = mi;
+  int ok = bp_callers_callable_walk(c, mi, depth);
+  bp_cc_depth--;
+  return ok;
+}
+static int bp_callers_callable_walk(Compiler *c, int mi, int depth) {
+  const NodeTable *nt = c->nt;
+  const Scope *m = &c->scopes[mi];
+  if (depth > 4 || !m->name || m->is_proc_form) return 0;
+  /* a method_missing is entered by the call of a name nothing defines, so
+     its block is any call's: each `&x` given anywhere is a Proc or nil */
+  if (sp_streq(m->name, "method_missing") && !m->is_cmethod) {
+    for (int id = comp_kind_first(c, NK_CallNode); id >= 0; id = comp_kind_next(c, id)) {
+      int b = nt_ref(nt, id, "block");
+      if (b >= 0 && nt_kind(nt, b) == NK_BlockArgumentNode && !bp_block_callable(c, id, b, depth)) return 0;
+    }
+    return 1;
+  }
+  if (ic_core_callback(m->name, m->is_cmethod)) return 0;
+  int n = 0, ok = 1, *ids = an_scope_call_candidates(c, (Scope *)m, &n);
+  for (int i = 0; i < n && ok; i++) {
+    if (nt_kind(nt, ids[i]) != NK_CallNode) continue;
+    int tg[CPT_MAX], nt_ = cplan_entries(c, ids[i], tg, CPT_MAX), hit = nt_ == CPT_UNKNOWN;
+    for (int j = 0; j < nt_ && !hit; j++) hit = tg[j] == mi;
+    if (hit) ok = bp_block_callable(c, ids[i], nt_ref(nt, ids[i], "block"), depth);
+  }
+  free(ids);
+  for (int k = 0; k < 2 && ok; k++)
+    for (int id = comp_kind_first(c, k ? NK_ForwardingSuperNode : NK_SuperNode); id >= 0 && ok; id = comp_kind_next(c, id)) {
+      const Scope *s = comp_scope_of(c, id);
+      if (s && s->name && sp_streq(s->name, m->name)) ok = 0;
+    }
+  ids = NULL;
+  n = ok ? an_calls_named_if(c, is_method_handoff_name, nt->count, &ids) : 0;
+  for (int i = 0; i < n && ok; i++) {
+    int a = nt_ref(nt, ids[i], "arguments"), an = 0, arms = 0, send = is_send_family(nt_str(nt, ids[i], "name"));
+    const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &an) : NULL;
+    nt_arr(nt, ids[i], "dyn_send_arms", &arms);
+    if (arms > 0) continue;
+    for (int j = 0; j < (send && an ? 1 : an) && ok; j++) {
+      NodeKind ak = nt_kind(nt, av[j]);
+      const char *lit = ak == NK_SymbolNode ? nt_str(nt, av[j], "value") : ak == NK_StringNode ? nt_str(nt, av[j], "content") : NULL;
+      const char *bn[2];
+      int nb = lit ? cplan_name_bound_names(lit, bn) : 0, hit = !lit;
+      for (int q = 0; q < nb && !hit; q++) hit = sp_streq(bn[q], m->name);
+      if (hit) ok = send && bp_block_callable(c, ids[i], nt_ref(nt, ids[i], "block"), depth);
+    }
+  }
+  free(ids);
+  return ok;
+}
+/* (analyze.h) */
+int an_block_param_callers_callable(Compiler *c, const Scope *s) {
+  return s && bp_callers_callable(c, (int)(s - c->scopes), 0);
+}
+/* (analyze.h) */
+int an_block_param_written(Compiler *c, const Scope *s, const char *xn) {
+  const NodeTable *nt = c->nt;
+  const NodeKind wk[] = { NK_LocalVariableWriteNode, NK_LocalVariableOrWriteNode, NK_LocalVariableTargetNode,
+                          NK_LocalVariableAndWriteNode, NK_LocalVariableOperatorWriteNode };
+  if (!s || !xn) return 0;
+  for (int i = 0; i < 5; i++)
+    for (int w = comp_kind_first(c, wk[i]); w >= 0; w = comp_kind_next(c, w)) {
+      const char *wn = nt_str(nt, w, "name");
+      if (wn && sp_streq(wn, xn) && comp_scope_of(c, w) == s) return 1;
+    }
+  return 0;
+}
+/* (analyze.h) A `&b` of the method's own block parameter is the caller's
+   block only while the method writes no other value into it */
+int an_fwd_block_always_nil(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  int blk = nt_ref(nt, id, "block");
+  if (blk < 0 || nt_kind(nt, blk) != NK_BlockArgumentNode) return 0;
+  int bx = nt_ref(nt, blk, "expression");
+  if (bx >= 0 && nt_kind(nt, bx) == NK_LocalVariableReadNode && an_block_param_written(c, comp_scope_of(c, bx), nt_str(nt, bx, "name")))
+    return 0;
+  return bp_site(c, id, blk, 0, -1, NULL) == BP_WITHOUT;
+}
 /* (analyze.h) */
 int an_fwd_block_may_be_nil(Compiler *c, int id) {
   int blk = nt_ref(c->nt, id, "block");
+  /* a `&` its maker proved non-nil (a bam wrapper's `&__bam_b` under the
+     `if (__bam_b)` arm, fwd_non_nil) never answers without one */
+  if (blk >= 0 && nt_kind(c->nt, blk) == NK_BlockArgumentNode && nt_int(c->nt, blk, "fwd_non_nil", 0))
+    return 0;
   return blk >= 0 && nt_kind(c->nt, blk) == NK_BlockArgumentNode && (bp_site(c, id, blk, 0, -1, NULL) & BP_WITHOUT);
+}
+/* See analyze.h. */
+int an_fwd_block_is_named_param(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  int blk = nt_ref(nt, id, "block");
+  int ex = blk >= 0 && nt_kind(nt, blk) == NK_BlockArgumentNode ? nt_ref(nt, blk, "expression") : -1;
+  if (ex < 0 || nt_kind(nt, ex) != NK_LocalVariableReadNode) return 0;
+  const Scope *s = comp_scope_of(c, id);
+  const char *xn = nt_str(nt, ex, "name");
+  return s && s->blk_param && xn && sp_streq(s->blk_param, xn);
+}
+/* See analyze.h. */
+int an_fwd_block_never_nil(Compiler *c, int id) {
+  return !an_fwd_block_may_be_nil(c, id) || fwd_block_guarded(c, id);
 }
 
 TyKind dispatch_ret_over(Compiler *c, int cid, const char *name, int cmeth, int base_mi, TyKind r,
@@ -6431,6 +6658,15 @@ static int method_obj_lookup(Compiler *c, int node, int *cls, int *sg) {
   {
     const char *nm0 = nt_str(nt, node, "name");
     if (nm0 && sp_streq(nm0, "instance_method")) {
+      /* a name desugar_builtin_method_obj retargeted at a top-level __bam_
+         wrapper (a builtin instance method of the class the receiver names)
+         is no method of the class: resolve it top-level as `method` does.
+         A literal `:__bam_` name the program wrote is an ordinary method of
+         the class, not a wrapper (bam_name_is_no_wrapper). */
+      int ian = 0;
+      const int *iav = call_args(nt, node, &ian);
+      if (ian >= 1 && bam_wrapper_symbol(nt, iav[0]))
+        return call_target(c, node, -1, sym, CT_CAPTURE | CT_TOP, NULL);
       const char *rn = (recv >= 0 && (nt_is_const_ref_kind(nt_kind(nt, recv))))
                        ? nt_str(nt, recv, "name") : NULL;
       /* (the class the receiver names: an alias's, a class body's self) */
@@ -6519,7 +6755,8 @@ found:
   if (cls) *cls = k;
   if (sg) *sg = side;
   int mi = call_target(c, node, k, sym, CT_CAPTURE | (side ? CT_CMETHOD : 0), NULL);
-  return mi >= 0 || side ? mi : cplan_capture_missing(c, node);
+  /* (a class's own method_missing entry, on its class side too: missing_cmethod_obj) */
+  return mi >= 0 ? mi : cplan_capture_missing(c, node);
 }
 
 /* The class or module the alias a `method(:sym)` node names was made in, as
@@ -7083,36 +7320,10 @@ int method_call_param_shift(Compiler *c, int mn, int mi) {
   return (m->class_id < 0 && !m->is_cmethod && m->nparams > 0 && m->pnames) ? 1 : 0;
 }
 
-static int scope_has_return_scan(Compiler *c, int scope_idx) {
-  NT_FOREACH_KIND(c->nt, NK_ReturnNode, id)
-    if (c->nscope[id] == scope_idx) return 1;
-  return 0;
-}
-
 /* True when scope `scope_idx` contains an explicit `return`, which needs
    a return funnel when the method is inlined at its call sites. */
 int scope_has_return(Compiler *c, int scope_idx) {
-  if (scope_idx < 0 || scope_idx >= c->nscopes || !comp_scope_index_is_frozen())
-    return scope_has_return_scan(c, scope_idx);
-  unsigned kgen = nt_kind_gen(c->nt, NK_ReturnNode);
-  unsigned sgen = comp_scope_index_gen();
-  if (!c->scope_ret.built || c->scope_ret.kgen != kgen ||
-      c->scope_ret.nscopes != c->nscopes || c->scope_ret.sgen != sgen) {
-    int ns = c->nscopes;
-    unsigned char *has = (unsigned char *)calloc((size_t)(ns > 0 ? ns : 1), 1);
-    if (!has) return scope_has_return_scan(c, scope_idx);
-    NT_FOREACH_KIND(c->nt, NK_ReturnNode, id) {
-      int si = c->nscope[id];
-      if (si >= 0 && si < ns) has[si] = 1;
-    }
-    free(c->scope_ret.has);
-    c->scope_ret.has = has;
-    c->scope_ret.nscopes = ns;
-    c->scope_ret.kgen = kgen;
-    c->scope_ret.sgen = sgen;
-    c->scope_ret.built = 1;
-  }
-  return c->scope_ret.has[scope_idx] ? 1 : 0;
+  return comp_ret_first(c, scope_idx) >= 0;
 }
 
 /* Resolve a block-bearing CallNode to an INLINE-ABLE yielding user method:
@@ -7288,11 +7499,28 @@ static int container_read_holds_computed(Compiler *c, int arg) {
   }
   return 0;
 }
-/* Is value n a name no literal spells: computed itself, or an element of a
-   container holding such names? */
-static int value_is_computed_name(Compiler *c, int n) {
-  if (node_is_container_read(c->nt, n)) return container_read_holds_computed(c, n);
-  return node_is_computed_name(c->nt, n);
+/* Is value n a name no literal spells: computed itself, an element of a
+   container holding such names, or a variable holding one. A conditional,
+   a sequence, a begin or a write (`c ? "x" : "on_#{ev}"`, `(f; n)`,
+   `(n || "z")`, `(x = n)`) is the names of its value positions: each
+   position is asked, and one that may be computed makes the whole so. */
+typedef struct { Compiler *c; int depth; int hit; } NameVpWalk;
+static int name_vp_leaf(const VpLeaf *leaf, void *ud) {
+  NameVpWalk *w = ud;
+  const NodeTable *nt = w->c->nt;
+  if (leaf->kind == VPK_GAVE_UP) { w->hit = 1; return 1; }
+  if (leaf->kind != VPK_EXPR) return 0;
+  int n = leaf->node;
+  if (node_is_container_read(nt, n)) w->hit = container_read_holds_computed(w->c, n);
+  else if (node_is_computed_name(nt, n)) w->hit = 1;
+  else if (nt_is_lvar_or_ivar_read_kind(nt_kind(nt, n)) && w->depth < 4)
+    w->hit = send_name_is_computed(w->c, n, w->depth + 1);
+  return w->hit;
+}
+static int value_is_computed_name(Compiler *c, int n, int depth) {
+  NameVpWalk w = { c, depth, 0 };
+  for_each_value_position(c->nt, n, VPS_ALL | VP_WRITES | VP_BEGIN_BOTH, name_vp_leaf, &w);
+  return w.hit;
 }
 
 /* Is the parameter `vn` of the method owning `arg` handed a computed name by
@@ -7356,12 +7584,16 @@ static int param_handed_computed_name(Compiler *c, int arg, const char *vn, int 
         int k = atoi(p);
         if (k >= 0 && k < c->nclasses && call_target(c, id, k, cnames[ci], CT_METHODS, NULL) == si) reaches = 1;
       }
+      /* (a class's own method_missing, on its class side) */
+      { const char *p = nt_str(nt, ts, "dsend_mm_cclasses");
+        int k = p && *p ? atoi(p) : -1;
+        if (k >= 0 && k < c->nclasses && call_target(c, id, k, cnames[ci], CT_CMETHOD, NULL) == si) reaches = 1; }
       if (!reaches) continue;
       if (x == ts) { x = nt_ref(nt, ts, "receiver"); mm_hop = 1; }
     }
     NodeKind xk = nt_kind(nt, x);
     if (nt_is_nonpos_arg_kind(xk)) continue;
-    if (value_is_computed_name(c, x) || ((nt_is_lvar_or_ivar_read_kind(xk)) && send_name_is_computed(c, x, mm_hop ? depth : depth + 1))) res = 1;
+    if (send_name_is_computed(c, x, mm_hop ? depth : depth + 1)) res = 1;
   }
   /* the memo may have been rebuilt by a deeper call: write only into the live one */
   if (key >= 0 && c->send_param_memo && c->send_param_memo_nodes == nt->count && key < c->send_param_memo_n)
@@ -7371,9 +7603,8 @@ static int param_handed_computed_name(Compiler *c, int arg, const char *vn, int 
 
 static int send_name_is_computed(Compiler *c, int arg, int depth) {
   const NodeTable *nt = c->nt;
-  if (node_is_container_read(nt, arg)) return container_read_holds_computed(c, arg);
-  if (node_is_computed_name(nt, arg)) return 1;
   NodeKind ak = nt_kind(nt, arg);
+  if (!nt_is_lvar_or_ivar_read_kind(ak)) return value_is_computed_name(c, arg, depth);
   /* an instance variable holds what its writes store (`@name = name` in
      initialize, then `send(@name)`, #12025): one that stores a computed
      name, or a variable handed one, holds a name no literal spells */
@@ -7384,11 +7615,7 @@ static int send_name_is_computed(Compiler *c, int arg, int depth) {
     for (int i = 0; i < nw; i++) {
       const char *wn = nt_str(nt, ws[i], "name");
       if (!wn || !sp_streq(wn, iv)) continue;
-      int wv = nt_ref(nt, ws[i], "value");
-      NodeKind wk = nt_kind(nt, wv);
-      if (value_is_computed_name(c, wv) ||
-          ((nt_is_lvar_or_ivar_read_kind(wk)) && send_name_is_computed(c, wv, depth + 1)))
-        return 1;
+      if (value_is_computed_name(c, nt_ref(nt, ws[i], "value"), depth)) return 1;
     }
     return 0;
   }
@@ -7404,12 +7631,9 @@ static int send_name_is_computed(Compiler *c, int arg, int depth) {
     written = 1;
     /* a local bound to such an element (`step = PLAN[i]; send(step)`) is
        that element */
-    int wv = nt_ref(nt, id, "value");
-    if (value_is_computed_name(c, wv)) return 1;
     /* and one bound to another local (`t = s`, as `&s` binds the Symbol it
        is passed) is that local */
-    if (nt_kind(nt, wv) == NK_LocalVariableReadNode && depth < 4 &&
-        send_name_is_computed(c, wv, depth + 1)) return 1;
+    if (value_is_computed_name(c, nt_ref(nt, id, "value"), depth)) return 1;
   }
   /* a parameter no statement of the method rebinds: the names its callers hand it */
   if (!written) return param_handed_computed_name(c, arg, vn, depth);
@@ -8030,7 +8254,7 @@ static int si_walk(Compiler *c, SiFacts *f, int from, int id, int depth) {
     int r = nt_ref(nt, id, "receiver");
     TyKind rt = r >= 0 ? comp_ntype(c, r) : TY_UNKNOWN;
     if (!nm || str_in(nm, si_dyn_names)) return 1;
-    if (str_in(nm, si_iter_names) && !(rt == TY_INT || rt == TY_FLOAT || rt == TY_STRING || rt == TY_STRBUF)) return 1;
+    if (str_in(nm, si_iter_names) && !(rt == TY_INT || rt == TY_FLOAT || rt == TY_STRING)) return 1;
     if (str_in(nm, si_queue_names) && (rt == TY_QUEUE || (f->queues && (ty_is_untyped(rt))))) return 1;
     if (r < 0 && is_raise_alias(nm) && si_raise_may_stop(c, id)) return 1;
     si_call_targets(c, f, from, id, nm, r, rt, &hit);
@@ -8315,7 +8539,7 @@ static int ext_ty_crosses(TyKind t) {
    a method with such a parameter stays out of the table. */
 static int ext_param_ty_checked(TyKind t) {
   switch (t) {
-  case TY_INT: case TY_FLOAT: case TY_BOOL: case TY_STRING: case TY_STRBUF: case TY_POLY:
+  case TY_INT: case TY_FLOAT: case TY_BOOL: case TY_STRING: case TY_POLY:
   case TY_INT_ARRAY: case TY_FLOAT_ARRAY: case TY_STR_ARRAY: case TY_POLY_ARRAY:
   case TY_INT_ARRAY_ARRAY: case TY_FLOAT_ARRAY_ARRAY:
   case TY_SYM_POLY_HASH: case TY_STR_POLY_HASH: case TY_POLY_POLY_HASH:

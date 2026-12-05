@@ -88,7 +88,6 @@ void du_memo_free(void);
 enum { AN_DROP_CLIMB = VPS_ALL };
 int an_value_dropped(Compiler *c, const int *parent, int node);
 /* The String rule for a local or parameter slot: it holds the handle (analyze_pass.c) */
-int slot_take_string_handle(Compiler *c, LocalVar *lv);
 /* A runtime protocol name: the emitted program can call the method with
    no CallNode of its own (`puts obj` calls to_s). analyze.c */
 int method_name_implicitly_invoked(const char *nm);
@@ -179,11 +178,24 @@ int mm_builtin_above_answers(Compiler *c, int k, const char *nm, int own);
 /* the program's method_missing class k falls to that the split can call, or -1 */
 int mm_user(Compiler *c, int id, int k);
 int builtin_read_ignores_block(const char *nm);
+int builtin_ignores_block_at(Compiler *c, int id, const char *nm);
+int call_block_arg_callable(Compiler *c, int id);
 int call_ignored_block_drops(Compiler *c, int id);
 int class_inherits_builtin_exception(Compiler *c, int ci);
 /* 1 if super node n, in instance method mi `inspect` / `to_s` of a plain
    class, reaches Kernel's, which builds a new String each call. */
 int an_user_defines_or_reads(Compiler *c, const char *name);
+/* ...counting only the classes that can have an object (analyze_infer.c) */
+int an_live_user_defines_or_reads(Compiler *c, const char *name);
+/* Does a definition of the program give a class's class_eval family a
+   method of its own (a reopening of Module, a singleton def, a module that
+   may extend it)? A plain class's instance method of the name is no such
+   one (analyze_desugar.c) */
+int an_program_owns_class_eval(Compiler *c);
+/* Can class k have an object: the census before the fixpoint (ctor_reachable) or
+   a builtin, a reopened primitive or a module, whose objects it does not count
+   (analyze_infer.c) */
+int an_class_live(Compiler *c, int k);
 /* Defined in codegen_util.c: does a value of builtin type t answer `is_a?(cn)` (1), not (0), or
    only at run time (-1); exact is the instance_of? form. Reached by name, as codegen_internal.h is
    not included here. */
@@ -283,8 +295,6 @@ int struct_aset_members(Compiler *c, int id, int k, int *lo, int *hi);
    as such a Struct, or a box that can hold one (every box whose classes the
    analysis cannot bound, when the program has one)? */
 int struct_aset_may_reach(Compiler *c, int id);
-/* A read of a String slot the share rule holds as the handle (analyze.c) */
-int an_arg_is_shared_handle(Compiler *c, int node);
 /* Whether an index argument is a Range: a slice, not one element. */
 int an_range_index(Compiler *c, int n);
 /* Last statement of a scope's body, or -1. */
@@ -555,6 +565,8 @@ void register_rt_sites(Compiler *c);   /* ClassInfo.rt_site of the run-time clas
    statements body only declare, so nothing it runs sees its class? */
 int program_def_names(const NodeTable *nt, ANameHash *defnames);
 int body_only_declares(const NodeTable *nt, int body, const ANameHash *defnames);
+/* `@x op= v` / `@x ||= v` / `@x &&= v` as the plain read and write, in place */
+void cbi_lower_op_writes(NodeTable *nt, int node);
 void resolve_inherited_aliases(Compiler *c);
 void settle_object_builtin_aliases(Compiler *c);
 void settle_mixin_aliases(Compiler *c);       /* an alias names the method in effect where it appears */
@@ -650,7 +662,6 @@ int arg_slot_for_param(Compiler *c, Scope *m, int idx, int argc); /* codegen_fol
 int arg_layout_plain_arg(Compiler *c, Scope *m, int pos_argc, int i); /* codegen_fold.c */
 int arm_arg_param(Compiler *c, Scope *m);                        /* codegen_fold.c */
 int arg_layout_param_node(Compiler *c, Scope *m, int call, int i, int *spread); /* codegen_fold.c */
-void arg_layout_param_map(Compiler *c, Scope *m, const int *argv, int argc, int *out); /* codegen_fold.c */
 int zsuper_param_source(Compiler *c, Scope *s, Scope *pm, int j);         /* codegen_fold.c */
 int ty_runs_no_code(TyKind t);  /* codegen_call.c: a builtin reading such a value runs no program code */
 int refl_member_of_struct_superclass(Compiler *c, int ci, const char *m);  /* codegen_call.c */
@@ -712,7 +723,6 @@ int lazy_endpoint_is_infinite(Compiler *c, int right);           /* codegen_call
 int proc_form_source(Compiler *c, int s);                        /* codegen_util.c */
 int scope_is_shadowed(Compiler *c, int s);                       /* codegen_util.c */
 int str_append_chain(Compiler *c, int recv, int *chain, int *base);  /* codegen_util.c */
-int strbuf_route_clamp(Compiler *c, int v, int *ops);           /* codegen_stmt.c */
 int subtree_may_reassign_state(Compiler *c, int id);             /* codegen_call.c */
 int subtree_may_run_proc(Compiler *c, int id);                   /* codegen_call.c */
 /* The type a READ of ivar slot `iv` yields (a shared-mutable string slot
@@ -841,9 +851,20 @@ int desugar_to_hash_splat(Compiler *c);
 int desugar_kernel_array_conv(Compiler *c);
 int desugar_splat_to_a(Compiler *c);
 int desugar_builtin_splat_forward(Compiler *c);
+int desugar_scrub_bang_block(Compiler *c);
+int desugar_match_block(Compiler *c);
+void an_blockless_arm_name(NodeTable *nt, int arm, int id);   /* a renamed call's blockless arm takes the written name */
+int an_call_blk_is_own_param(Compiler *c, int id);   /* recv.m(.., &block), block the method's own `&block` */
+int lower_transform_keys_mapping(Compiler *c, int id, int late);   /* transform_keys(mapping) -> a block */
 int an_time_kwsplat_split(Compiler *c, int call);   /* Time.new(*a, **h) -> h.key?(:in) ? Time.new(*a, in: ..) : Time.new(*a) */
 int builtin_class_arity_spec(const char *cls, const char *m, int *min, int *max,
                              const char **lo_exp, const char **hi_exp);
+int builtin_class_arity_spec_blk(const char *cls, const char *m, int *min, int *max,
+                                 const char **lo_exp, const char **hi_exp);
+#define SPL_MAX_ARITY 7   /* the most arguments desugar_builtin_splat_forward spreads a splat into */
+int builtin_splat_forward_bounded(const char *m, int cap);
+int builtin_class_arity_unproved(const char *cls, const char *m);
+int builtin_counts_when_walked(const char *cls, const char *m);
 /* The row an Integer or a Float (k) answers `name` with argc arguments
    from (and a literal block, has_block, where the row's block form takes
    one), for a boxed value that may be either, or NULL: only where CRuby's
@@ -1206,6 +1227,7 @@ void an_rewrite_array_subclass_new(Compiler *c, int id);
 int type_block_rest_params(Compiler *c);
 void check_block_rest_support(Compiler *c);
 int desugar_dynamic_send(Compiler *c);
+int desugar_class_value_eval_blocks(Compiler *c);
 void expand_static_splat_args(Compiler *c, int from, int count);
 void rest_param_copy_name(char *out, size_t cap, const char *rp);   /* the local the reads of an assigned *rest move to */
 int fwd_fixed_call_arity(const NodeTable *nt, const char *name);   /* the one positional count every call of a `...` forwarder passes, -1 when they differ or pass a splat or keywords, -2 for no call */
@@ -1300,7 +1322,6 @@ int desugar_defined_method_call(Compiler *c);
 int desugar_respond_to_flag(Compiler *c);
 int desugar_respond_to_missing(Compiler *c);
 int desugar_respond_to_probe(Compiler *c);
-int desugar_symbol_to_proc_call(Compiler *c);
 int desugar_call_op_write(Compiler *c);
 int desugar_program_name_op_write(Compiler *c);
 int desugar_gets_sets_lastline(Compiler *c);
@@ -1320,6 +1341,7 @@ int desugar_enum_pair_lone_param(Compiler *c);
 int prune_unnamed_methods(Compiler *c);   /* blank the methods nothing names and reading tells nothing (#11708) */
 int sym_block_values(Compiler *c, int id);
 void enum_hop_yield_view(Compiler *c, int id, int hop);
+int enum_hop_view_undo(Compiler *c, int id, int hop);   /* the block back as it was before the shaping, once the hop is unwrapped */
 int sym_proc_poly_pair_view(Compiler *c, int id);
 int desugar_to_h_block(Compiler *c);
 int desugar_ffi_library_functions(Compiler *c);
@@ -1421,10 +1443,6 @@ void ani_free(ANameIndex *x);
    last segment of it, in class order. The header names are the index's own
    copies; the class names are the classes'. */
 struct ElabNames { ANameIndex hdr; int hdr_unknown, hdr_built; ANameIndex byname, byleaf; int cls_built; };
-/* the callers memo of the share-strings walks under a pass (analyze.c,
-   strbuf_scope_callers): the pass's `changed` and `any` */
-void sb_targets_share_begin(int *changed, int *any);
-void sb_targets_share_end(void);
 void cr_class_only_names(Compiler *c, ANameHash *out);   /* the names only plain classes' methods hold */
 /* The block-passing call sites, and the supers, of the node table, indexed
    for yield_value_type and its kin (yvt_build, analyze_util.c): built once

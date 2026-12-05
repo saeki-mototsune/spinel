@@ -303,6 +303,13 @@ CallPlan cplan_user(Compiler *c, int id);
    the builtin where its Method is made (a reopen's def of the name), -1
    where it stands for the builtin, -2 where the record cannot tell */
 int cplan_bam_reopen_target(Compiler *c, int mi);
+/* Pin call node `node` to method scope `scope` (ver_pin, visibility 0): a
+   bound builtin's wrapper body call runs the def its maker's site met, not
+   the version a later reopen gives the name (the pin an entry's arm has) */
+void cplan_ver_pin(Compiler *c, int node, int scope);
+/* Drop node's pin (cplan_ver_unpin): a rewrite that turned the call into a
+   dispatch placeholder must not keep resolving it to the pinned def. */
+void cplan_ver_unpin(Compiler *c, int node);
 /* A guarded String chain a builtin Method wrapper selects at capture. */
 int cplan_bam_string_guard(Compiler *c, int cap, int scope);
 /* The program's def of sym that the Method maker node site meets on the
@@ -1641,6 +1648,7 @@ typedef struct CplanTreeFacts {
    holds every name the program defines and every class it subclasses */
 int cplan_block_self_untold(Compiler *c, const int *par, int n, int node, const CplanTreeFacts *tf);
 TyKind cplan_poly_arg_storage(Compiler *c, int id);
+int cplan_poly_arg_is_handle(Compiler *c, int id);
 /* The re-entry of a call on an object whose static class cannot answer the
    name while one of its subclasses can (#4023). Computed afresh. */
 PolyPlan cplan_poly_sub(Compiler *c, int id);
@@ -2179,6 +2187,10 @@ int cplan_bare_raises_at(Compiler *c, int id, int iec);
    def runs late (BA_HELD); a self another arm answers is a disagreement,
    which --plan-check reports as a cplan-conflict. */
 int cplan_bare_all_raise(Compiler *c, int id);
+/* Bare call id: does a builtin's row answer it on some self the tree lists
+   (BA_ROW, BA_BUILTIN), as Module's or Object's method does on a class value?
+   Such a call is no miss, whatever name the program defines nowhere. */
+int cplan_bare_row_answers(Compiler *c, int id);
 /* Which arm raises bare call id where every self it runs on misses it
    (cplan_bare_misses): none, where some self answers it; the gate on the
    call's receiver (BMISS_GATE), in a method of the roots every object has
