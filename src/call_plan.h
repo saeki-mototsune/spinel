@@ -43,8 +43,18 @@ typedef enum {
 
 /* The call path a super into a builtin is lowered to (CallPlan.bpath): an Array, Hash, String or Time subclass's
    own, a Kernel module function's bare call, a module prepended into a builtin, a plain class's Object method,
-   or none (the plan's arm, bsuper) */
-typedef enum { BSP_NONE, BSP_ARRAY, BSP_KERNEL, BSP_PREPENDED, BSP_OBJECT } BsuperPath;
+   a reopened Hash's or Range's search among its elements (Enumerable's include?: the Array's over to_a), or none
+   (the plan's arm, bsuper) */
+typedef enum { BSP_NONE, BSP_ARRAY, BSP_KERNEL, BSP_PREPENDED, BSP_OBJECT, BSP_ELEMENTS } BsuperPath;
+/* A Range of Strings or Floats reaches a method the program defines in Range: every method of the reopening then
+   takes self boxed (repr_self_boxed), where an Integer Range alone is handed by value. The inference fixpoint
+   latches it at the head of the first round that types such a call (an_latch_range_self_boxed, analyze.c): a
+   literal Range's call is seen before any type is bound, one that flows through a slot on the round its slot is
+   typed. It never swings back. */
+extern int g_range_self_boxed;
+/* Is a value of kind t a Range the program's reopening of Range runs its methods on: an Integer Range, and a Range
+   of Strings or Floats where the methods take self boxed? */
+int ty_range_reopened(TyKind t);
 
 /* which decision refuses it, in the order codegen meets them: the prepasses
    before any emission, then the emitters' own */
@@ -465,7 +475,8 @@ const char *vis_word_call(const NodeTable *nt, int id, int *skip);
    CT_REACH, CT_CAPTURE or CT_IMPLIED ask, or a name the call does not call
    itself. */
 typedef enum { ML_METHOD, ML_ENTRY, ML_NONE, ML_OBJECT, ML_TABLE, ML_SINGLETON, ML_ATTR, ML_BUILTIN } MlKind;
-/* why the table answers: no window, or an unplaced capture (UNPLACED); the
+/* why the table answers: no window, an unplaced capture, or a hook none
+   beside a def the record does not place (UNPLACED); the
    chain moves inside the window (MOVES); two or more versions, or a window
    with no version, and no entry (MANY); a version the plan cannot map
    (UNMAPPED); the record says no version while the table answers one,
@@ -483,8 +494,11 @@ typedef enum { ML_METHOD, ML_ENTRY, ML_NONE, ML_OBJECT, ML_TABLE, ML_SINGLETON, 
    hold no method scope of (an accessor's), asked only under CT_REACH, the
    record proves the call runs before every version of it
    (ct_before_versions). Any other why on an ML_NONE (0, or UNASKED from
-   cplan_hook_target) is a none the tables give */
-typedef enum { MLW_UNPLACED = 1, MLW_MOVES, MLW_MANY, MLW_UNMAPPED, MLW_DISAGREE, MLW_NEVER, MLW_UNASKED, MLW_ACCESSOR, MLW_RECORD, MLW_VIS, MLW_UNDEF } MlWhy;
+   cplan_hook_target) is a none the tables give. HELD, on cplan_hook_target's
+   ML_TABLE with no method: the tables hold none for the class, but its
+   constant is also written with a value (const_writes_hold_value), the
+   class at run time, whose method they need not hold */
+typedef enum { MLW_UNPLACED = 1, MLW_MOVES, MLW_MANY, MLW_UNMAPPED, MLW_DISAGREE, MLW_NEVER, MLW_UNASKED, MLW_ACCESSOR, MLW_RECORD, MLW_VIS, MLW_UNDEF, MLW_HELD } MlWhy;
 /* unsure: the answer is one for a body the fixpoint has not reached yet,
    which asked no entry; the plan keeps no memo of it (ct_version) */
 typedef struct { MlKind kind; unsigned char why, copies, survey, unsure; short n; int def_class, from; const char *bowner; } MethodLookup;
@@ -960,7 +974,11 @@ int cplan_to_ary_method(Compiler *c, int id, int op, int cid);
    static construction site asks it, so the site's arity, arguments, block
    and call name one method; the arms of a `new` on a Class value, and its
    block decisions, ask cplan_new_arm_initialize, which may answer the
-   table's for a class no run of the site can build. A reader whose
+   table's for a class no run of the site can build. A none is ML_NONE
+   only where the class's constant holds nothing else, else ML_TABLE
+   (MLW_HELD), and where no class of its chain defines the name in a body
+   the record does not place, else ML_TABLE (MLW_UNPLACED): -1 still, as
+   no answer of the tables proves BasicObject's runs. A reader whose
    receiver is a self in a class method asks with id -1, the table's
    answer: self may be a class under ci. ml may be NULL; its def_class is
    the class that holds the method, as comp_method_in_chain gives it. */
@@ -971,13 +989,20 @@ int cplan_hook_target(Compiler *c, int id, int ci, const char *name, MethodLooku
    which version has run, as a call's do; -1 where no call asked one, and
    the hook keeps the table's method */
 int cplan_hook_entry(const Compiler *c, int ci, const char *name, int ar);
-/* Does class ci's initialize, defined more than once in the class that
-   holds it, have versions the record leaves to the run, with an entry the
-   calls of `new` asked over them, which the constructor
-   cannot call: the initialize takes optional parameters, whose defaults are
-   each version's own and which the constructor's fixed parameters cannot
-   leave out (cplan_hook_target keeps the table's there)? */
-int cplan_init_entry_unfit(Compiler *c, int ci);
+/* How construction id of class ci runs initm, the initialize the plan
+   binds it (cplan_hook_target, or cplan_new_arm_initialize for an arm of
+   a `new` on a Class value): CTOR_NEW, by the class's constructor
+   sp_<ci>_new (emit_class_new), which runs the one the plan answers with
+   no site (the table's, or the version entry of the constructor's
+   count); CTOR_ALLOC, on an object the construction allocates itself,
+   where it binds another version or entry; CTOR_BASIC, on that object
+   with no initialize of the program's run (initm -1), where the
+   constructor runs one; CTOR_REFUSE, where the plan has no answer: the
+   table's, unproved, of an initialize whose versions the constructor
+   cannot stand for (optional parameters, defined more than once), which a
+   construction no entry was made for binds. */
+typedef enum { CTOR_NEW, CTOR_ALLOC, CTOR_BASIC, CTOR_REFUSE } CtorRun;
+CtorRun cplan_ctor_run(Compiler *c, int id, int ci, int initm);
 /* The initialize the arm for class ci of a `new` on a Class value (call
    id) runs: the site's (cplan_hook_target), else the table's where ci
    is opened at no statement the call may run at (its window): no run
@@ -1013,6 +1038,13 @@ int cplan_raise_initialize(Compiler *c, int id);
    an exception class at run time (not a constant naming one)? Its arm for
    each exception class runs cplan_new_arm_initialize's initialize. */
 int cplan_raise_class_value(Compiler *c, int id);
+/* Is call id an explicit call of initialize (`o.initialize`, the
+   `o.send(:initialize)` desugared to it, a bare `initialize` in an
+   instance method) that binds — or on a boxed receiver, may reach — an
+   initialize of the program's compiled as a constructor body, with no
+   value to answer (repr_method_ret_ty TY_VOID), and that neither its
+   visibility nor its parameter arity refuses? */
+int cplan_init_call_void(Compiler *c, int id);
 /* The to_ary of the program's through which a value of type t converts
    where node `at` takes it apart (the implied to_ary call a row makes on
    operand op: a multiple assignment's value, the element a nested target
@@ -1255,6 +1287,10 @@ CallPlan cplan_refuse(Compiler *c, int id);
 /* the documented-limit family: the node's message or NULL; *stop 0 when
    a limit down the receiver chain is the one to report */
 const char *cplan_feature_why(Compiler *c, int id, int *stop, char *buf, size_t cap);
+/* Module#undef_method's and Module#remove_method's limits in feature_limit's words (codegen's refusal of a
+   run-time undef or remove says the same) */
+const char *cplan_undef_method_why(void);
+const char *cplan_remove_method_why(void);
 int cplan_record_sclass_early(Compiler *c, int id);
 
 /* The plan of the same call read in a context the node does not carry
@@ -1686,6 +1722,9 @@ int cplan_reopen_own_block(Compiler *c, int id, int mi);
    of the program with an `each` of its own among the values the receiver
    may hold, and is the callable never nil (an_fwd_block_may_be_nil)? */
 int cplan_driver_walks_recv(Compiler *c, int id);
+/* The same, the callable allowed to be nil: the driver then answers an
+   Enumerator, so the call's value is the receiver or that, boxed. */
+int cplan_driver_answers_boxed(Compiler *c, int id);
 /* The re-entry of a call on a poly receiver as an Array call (#2935).
    Computed afresh. */
 PolyPlan cplan_poly_redispatch(Compiler *c, int id);
@@ -2443,6 +2482,20 @@ int cplan_presence_class(Compiler *c, int id);
    in a program that defines respond_to_missing?
    (respond_to_missing_defined). */
 typedef struct CplanCells { int n; char cell[VER_MAX_ARMS][32]; char vis[VER_MAX_ARMS][32]; int val[VER_MAX_ARMS]; unsigned char ans[VER_MAX_ARMS]; int els, mask; } CplanCells;
+/* One name removed or undefined by a versioned method-body remove_method,
+   undef_method or `undef`: its cell presence test (before the action;
+   ans==1 means the method is currently defined, else raise NameError),
+   the target history's cell global to write (NULL if none), the value to
+   write (0 for remove_method, the undef version number for undef), and
+   whether this is remove_method (1) or undef / undef_method (0). */
+typedef struct {
+  const char *name;
+  int cls, sg, is_remove;
+  CplanCells present;
+  const LocalVar *write_gvar;
+  int write_val;
+} CplanBodyRemove;
+int cplan_body_remove_step(Compiler *c, int id, int k, CplanBodyRemove *out);
 /* Physical presence for a conditional prepend, for a later prepend
    whose module's version takes a visibility only the run tells (a word in
    a body: its visibility cell), or for a later include or prepend with no
@@ -2451,6 +2504,19 @@ typedef struct CplanCells { int n; char cell[VER_MAX_ARMS][32]; char vis[VER_MAX
    protected 2, private 4), or 0 for an absent method. A null output asks
    only whether the selector decides the answer. */
 int cplan_guarded_presence(Compiler *c, int cls, const char *name, int own, CplanCells *out);
+/* Guard cell numbers gating class `ci`'s singleton-ancestry membership in
+   module `mod` via method-body `extend`: returns 0 if `ci` (or a superclass)
+   extends `mod` unconditionally or has no guarded extend for `mod`, else
+   fills `out[0..min(n, cap))` (when `out != NULL`) with the distinct
+   `mixin_anc_cell` numbers whose OR decides whether `ci.is_a?(mod)` /
+   `mod === ci` holds at run time, and returns the exact total count `n`
+   (which may exceed `cap`). */
+int cplan_extend_guard_cells(Compiler *c, int ci, int mod, int *out, int cap);
+/* Does class `ci` (or a superclass) statically or conditionally extend module
+   `mod` (including via a guarded conditional non-body `extend` / singleton
+   `prepend` whose runtime cell `cplan_extend_guard_cells` returns)? */
+int cplan_class_singleton_has_module(Compiler *c, int ci, int mod);
+int cplan_class_extends_any(Compiler *c, int ci);
 /* Whether an implied callback has a live definition in its version entry.
    The caller supplies its own fallback when there is no definition. */
 int cplan_implied_entry_cells(Compiler *c, int mi, int undefined, CplanCells *out);
@@ -2762,6 +2828,16 @@ int cplan_class_value_allocate(Compiler *c, int id);
    class's own method, for a `new` too: one a superclass or an alias
    defines is not its own) added to its side. */
 int cplan_cmethod_target(Compiler *c, int id, int ci, const char *name, unsigned flags);
+/* The method scope call `id` reaches for `name` on class `cls` under the
+   lookup `flags` (0 for the instance chain, CT_OWN for cls's own table,
+   CT_CMETHOD for the class side, CT_TOP for top-level defs, CT_INCLUDED
+   for top-level included modules, CT_IMPLIED for an implied call,
+   CT_NOFACE to omit visibility faces); `ml`, when non-NULL, receives the
+   lookup metadata. Returns the scope index, or -1 for none. */
+int cplan_method_target(Compiler *c, int id, int cls, const char *name, unsigned flags, MethodLookup *ml);
+/* Does call `id` reach a method of `name` on class `cls` under the lookup
+   `flags` (cplan_method_target >= 0)? */
+int cplan_has_method(Compiler *c, int id, int cls, const char *name, unsigned flags);
 /* How a NameError or NoMethodError of call id names self, into buf:
    "class U" or "module M" in a class or module body and "main" at the top
    level (the record's self where the call runs, elab_self_at), else "an

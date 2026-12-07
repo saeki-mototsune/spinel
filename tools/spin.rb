@@ -784,14 +784,16 @@ def ensure_native_allowed(name, command)
   exit 1
 end
 
-# Content hasher: prefer sha256, fall back for platforms without coreutils
-# naming (macOS ships shasum). cksum is the POSIX floor -- weak, but this is
-# a cache key, not a security boundary.
+# Content hasher: the first SHA-256 command of this host that prints the
+# hash of "abc" before any name: coreutils' sha256sum, Perl's shasum, then the
+# BSDs' own (sha256 -r on OpenBSD and FreeBSD, cksum -a sha256 on OpenBSD and
+# NetBSD). cksum is the POSIX floor -- weak, but
+# this is a cache key, not a security boundary.
+SPIN_SHA256_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 def native_hasher
   return $spin_hasher if $spin_hasher != ""
-  ["sha256sum", "shasum -a 256", "cksum"].each do |h|
-    probe = sh_read("command -v " + h.split(" ")[0])
-    if probe != ""
+  ["sha256sum", "shasum -a 256", "sha256 -r", "cksum -a sha256"].each do |h|
+    if sh_read("printf abc | " + h + " 2>/dev/null").split(" ")[0].to_s == SPIN_SHA256_ABC
       $spin_hasher = h
       return h
     end
@@ -1961,8 +1963,9 @@ def cmd_pack(prj, targets, outdir)
 "        "CFLAGS ?= -O2#{cflags} -Ilib -Ilib/regexp -Ilib/regexp/shim
 "        "LIBS ?=#{libs}
 "        "#{threaded ? pack_pthread_probe(name) : ""}"        "# String#crypt is libc crypt(3): a separate library on glibc, inside
-"        "# libSystem on Darwin. The recipient's platform decides, not the packer's.
-"        "ifneq ($(shell uname -s),Darwin)
+"        "# libSystem on Darwin and libc on OpenBSD. The recipient's platform
+"        "# decides, not the packer's.
+"        "ifeq ($(filter Darwin OpenBSD,$(shell uname -s)),)
 "        "LIBS += -lcrypt
 "        "endif
 "        "
@@ -2051,6 +2054,18 @@ end
 
 # --- test --------------------------------------------------------------------
 
+# The exit status of a test that skips itself (automake's and Meson's).
+SKIP_STATUS = 77
+
+# The line `spin test` prints for a skipped test. One line of output is
+# printed after the test name; more lines are printed below the skip line.
+def skip_line(t, out)
+  reason = out.chomp
+  return "skip #{t}" if reason == ""
+  return "skip #{t}\n#{reason}" if reason.include?("\n")
+  "skip #{t}: #{reason}"
+end
+
 def cmd_test(prj, files, regen, extra)
   tests = prj.tests
   spin_die("no test/*.rb files") if tests.empty?
@@ -2075,7 +2090,16 @@ def cmd_test(prj, files, regen, extra)
   if regen
     tests.each do |t|
       src = File.join(prj.root, "test", t)
-      system("ruby#{inc} #{src} > #{src}.expected 2>&1")
+      tmp = File.join(tdir, "#{t}.#{Process.pid}.regen")
+      ran = system("ruby#{inc} #{src} > #{tmp} 2>&1")
+      spin_die("cannot capture the output of test/#{t}: #{tmp} was not written") unless File.exist?(tmp)
+      out = File.read(tmp)
+      File.delete(tmp)
+      if !ran && $?.exitstatus == SKIP_STATUS
+        puts skip_line(t, out)
+        next
+      end
+      File.write(src + ".expected", out)
       puts "regen #{t}"
     end
     return
@@ -2112,22 +2136,32 @@ def cmd_test(prj, files, regen, extra)
     # `nproc` is GNU coreutils; BSD/macOS answers via sysctl.
     nproc = `nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null`.to_i
     nproc = 1 if nproc < 1
+    # One script per compile command, and xargs hands each script's path
+    # to sh: xargs -I caps the substituted command at 255 bytes, and only
+    # FreeBSD's and macOS's take -S to raise it (OpenBSD's does not).
+    # (the scripts carry this process's id: a second spin test in the
+    # project writes and deletes its own)
     cf = File.join(tdir, ".compile-cmds")
-    File.write(cf, cmds.join("\0") + "\0")
-    # One compile command per NUL-terminated item: under -0 both GNU and
-    # BSD xargs take quotes and backslashes as plain characters, so a
-    # quoted word (`-- -I 'inc dir'`) reaches `sh -c` as written. BSD
-    # xargs read a newline-separated line with its quotes removed. BSD -I
-    # caps the substituted command at 255 bytes unless -S raises the
-    # limit (65522 is the documented max), and GNU rejects -S. Pick the
-    # flag set by flavor.
-    flavor = `xargs --version 2>/dev/null`.include?("GNU") ? "-0" : "-0 -S 65522"
-    system("xargs -P #{nproc} #{flavor} -I CMD sh -c CMD < #{cf}")
+    # (NUL-terminated paths: under -0 both GNU and BSD xargs take a path's
+    # characters as written)
+    scripts = []
+    cmds.each_index do |k|
+      sf = File.join(tdir, ".compile-#{Process.pid}-#{k}.sh")
+      File.write(sf, cmds[k] + "\n")
+      scripts.push(sf)
+    end
+    File.write(cf, scripts.join("\0") + "\0")
+    system("xargs -0 -P #{nproc} -n 1 sh < '#{cf}'")
+    cmds.each_index do |k|
+      sf = File.join(tdir, ".compile-#{Process.pid}-#{k}.sh")
+      File.delete(sf) if File.exist?(sf)
+    end
     File.delete(cf) if File.exist?(cf)
   end
   # Phase 2: run each binary and compare, serial and in order (execution is
   # milliseconds; only the compile above was worth parallelizing).
   fails = 0
+  skips = 0
   tests.each_index do |i|
     t = tests[i]
     bin = bins[i]
@@ -2138,8 +2172,18 @@ def cmd_test(prj, files, regen, extra)
     end
     exp = File.join(prj.root, "test", t) + ".expected"
     outf = bin + ".out"
-    system("#{bin} > #{outf} 2>&1")
+    ran = system("#{bin} > #{outf} 2>&1")
+    how = ""
+    unless ran
+      st = $?.exitstatus
+      how = st ? " (exit status #{st})" : " (signal #{$?.termsig})"
+    end
     actual = File.exist?(outf) ? File.read(outf) : ""
+    if !ran && $?.exitstatus == SKIP_STATUS
+      puts skip_line(t, actual)
+      skips += 1
+      next
+    end
     if File.exist?(exp)
       expected = File.read(exp)
     else
@@ -2148,19 +2192,23 @@ def cmd_test(prj, files, regen, extra)
       system("ruby#{inc} #{File.join(prj.root, "test", t)} > #{cexp} 2>&1")
       expected = File.exist?(cexp) ? File.read(cexp) : ""
     end
-    if actual == expected
+    if actual == expected && ran
       puts "ok   #{t}" + (cached[i] ? " (cached)" : "")
     else
-      puts "FAIL #{t}"
-      puts "--- expected"
-      print expected
-      puts "--- actual"
-      print actual
+      puts "FAIL #{t}#{how}"
+      if actual != expected
+        puts "--- expected"
+        print expected
+        puts "--- actual"
+        print actual
+      end
       fails += 1
     end
   end
-  puts "#{tests.length - fails}/#{tests.length} passed"
+  counted = tests.length - skips
+  puts "#{counted - fails}/#{counted} passed" + (skips > 0 ? ", #{skips} skipped" : "")
   exit 1 if fails > 0
+  counted - fails
 end
 
 
@@ -2426,7 +2474,9 @@ def cmd_publish(root, repo_override, ref_override, direct)
   # hard test gate (R8): a package publishes with passing tests or not at all
   prj = Project.new(root)
   spin_die("publish requires tests: add test/*.rb (spin test)") if prj.tests.empty?
-  cmd_test(prj, [], false, "")   # exits non-zero on any failure
+  passed = cmd_test(prj, [], false, "")   # exits non-zero on any failure
+  # A run in which every test skips returns normally; a gate needs a pass.
+  spin_die("every test skipped: spin publish needs at least one passing test") if passed == 0
 
   # write the index entry
   index_refresh(false)

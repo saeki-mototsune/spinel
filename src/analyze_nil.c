@@ -52,6 +52,7 @@
 #include "analyze_internal.h"
 #include "call_plan.h"
 #include "value_pos.h"
+#include "value_origin.h"
 
 /* a memo entry whose value is being computed */
 #define NF_BUSY 0xff
@@ -840,6 +841,12 @@ static int nf_call(NF *f, int v) {
   Compiler *c = f->c;
   const NodeTable *nt = f->nt;
   const char *nm = nt_str(nt, v, "name");
+  /* a call typed nil answers nil, as a `nil` literal does: a method whose
+     value is only nil (`def none = nil`, one ending in a loop), `puts`,
+     `loop { break }`. Beside an object (`c ? Pt.new : none`) that nil
+     reaches the tracked slot the join makes. Not a void call (`raise`, a
+     method that only raises): it answers nothing. */
+  if (comp_ntype(c, v) == TY_NIL) return NFW_NIL;
   /* only a tracked value's nil: the slots it can reach are tracked */
   if (!nf_tracked(f->c, comp_ntype(c, v))) return NFW_NONE;
   if (nt_safe_nav(nt, v)) return NFW_SAFE_NAV;
@@ -1032,18 +1039,6 @@ static void nf_elem_mark(NF *f, int slot_node, int why) {
   if (why) (void)nf_elem_slot_op(f, slot_node, NF_EL_HOLDS);
 }
 
-static void nf_elem_mark_back(NF *f, int v, int depth);
-
-/* One value position of a conditional or a sequence: the slots the Array there
-   is read out of, at the next level. A walk that gave up marks only the node it
-   stopped at. */
-typedef struct { NF *f; int depth; } NfBackArms;
-static int nf_back_arm(const VpLeaf *leaf, void *ud) {
-  NfBackArms *a = ud;
-  if (leaf->kind != VPK_NIL) nf_elem_mark_back(a->f, leaf->node, a->depth + 1);
-  return 0;
-}
-
 /* An Array is a reference: a nil stored through one name of it (`b = a;
    b << nil`, a parameter, a reader's value) lands where every other name
    reads it. Mark the slots the Array value v is read out of as stored
@@ -1052,34 +1047,43 @@ static int nf_back_arm(const VpLeaf *leaf, void *ud) {
    branch of a choice. A copy (dup, a filter, `+`) is another Array and
    stays unmarked. Only a store goes back: an Array that merely received
    one that holds nil (a parameter bound from it) marks no other caller's. */
-static void nf_elem_mark_back(NF *f, int v, int depth) {
+static VoAction nf_back_node(VoWalk *w, int v, int depth, void *ud) {
+  NF *f = ud;
   const NodeTable *nt = f->nt;
-  if (v < 0 || v >= nt->count || depth > 8) return;
   switch (nt_kind(nt, v)) {
   case NK_ParenthesesNode: case NK_StatementsNode: case NK_ElseNode: case NK_IfNode: case NK_UnlessNode:
   case NK_CaseNode: case NK_CaseMatchNode: case NK_BeginNode: case NK_RescueModifierNode:
-  case NK_AndNode: case NK_OrNode: {
-    NfBackArms a = { f, depth };
-    for_each_value_position(nt, v, VP_AND_LEFT | VPS_ALL, nf_back_arm, &a);
-    return;
-  }
+  case NK_AndNode: case NK_OrNode:
+    return VO_CONT;
   case NK_LocalVariableWriteNode: case NK_InstanceVariableWriteNode: case NK_GlobalVariableWriteNode:
   case NK_ClassVariableWriteNode: case NK_ConstantWriteNode:
     (void)nf_elem_slot_op(f, v, NF_EL_HOLDS | NF_EL_STORED);
-    nf_elem_mark_back(f, nt_ref(nt, v, "value"), depth + 1);
-    return;
+    return VO_CONT;
   case NK_CallNode: {
-    if (nf_elem_slot_op(f, v, NF_EL_HOLDS | NF_EL_STORED) >= 0) return;
+    if (nf_elem_slot_op(f, v, NF_EL_HOLDS | NF_EL_STORED) >= 0) return VO_STOP_0;
     int pmi = nf_plan(f, v, NULL, NULL);
     /* the depth is passed unchanged: a method body is a structure node (a
        StatementsNode, a BeginNode, parentheses), which costs the level */
-    if (pmi >= 0) { nf_elem_mark_back(f, f->c->scopes[pmi].body, depth); return; }
-    if (mutated_array(f->c, v) != v) nf_elem_mark_back(f, nt_ref(nt, v, "receiver"), depth + 1);
-    return;
+    if (pmi >= 0) { (void)vo_walk_node(w, f->c->scopes[pmi].body, depth); return VO_STOP_0; }
+    if (mutated_array(f->c, v) != v) (void)vo_walk_node(w, nt_ref(nt, v, "receiver"), depth + 1);
+    return VO_STOP_0;
   }
   default:
     (void)nf_elem_slot_op(f, v, NF_EL_HOLDS | NF_EL_STORED);
+    return VO_STOP_0;
   }
+}
+
+static void nf_elem_mark_back(NF *f, int v, int depth) {
+  if (depth > 8) return;
+  static const VoConfig cfg = {
+    .flags = VO_FOLLOW_VP | VO_VP_AND_LEFT | VO_FOLLOW_WRITES,
+    .max_depth = 8,
+    .on_node = nf_back_node,
+  };
+  VoConfig c2 = cfg;
+  c2.max_depth = 8 - depth;
+  (void)vo_walk_run(f->c, &c2, v, f);
 }
 
 /* Mark back Array sources returned via `next expr` in block body n (not inside
@@ -1350,6 +1354,23 @@ static void nf_bind_yield_elems(NF *f, int id, int blk, int mi, int from_recv, i
 
 static int nf_owner_method(NF *f, int n);
 
+typedef struct { NF *f; int root, r; } NfExprWalk;
+static int nf_expr_leaf(const VpLeaf *lf, void *ud) {
+  NfExprWalk *w = ud;
+  if (lf->reach & VPR_TRUTHY) return 0;   /* left of `||`: never nil */
+  if (lf->kind == VPK_JUMP) return 0;     /* no value reaches the slot from a jump */
+  if (lf->kind == VPK_GAVE_UP) { w->r = nf_or(w->r, NFW_OPAQUE); return 1; }
+  if (lf->kind == VPK_NIL) {
+    NodeKind pk = lf->parent >= 0 ? nt_kind(w->f->nt, lf->parent) : NK_NONE;
+    int why = (pk == NK_IfNode || pk == NK_UnlessNode || pk == NK_CaseNode) ? NFW_NO_ELSE : NFW_NIL;
+    w->r = nf_or(w->r, why);
+    return 0;
+  }
+  if (lf->node == w->root) { w->r = nf_or(w->r, NFW_OPAQUE); return 1; }
+  w->r = nf_or(w->r, nf_expr(w->f, lf->node));
+  return 0;
+}
+
 static int nf_expr_uncached(NF *f, int v) {
   Compiler *c = f->c;
   const NodeTable *nt = f->nt;
@@ -1366,43 +1387,13 @@ static int nf_expr_uncached(NF *f, int v) {
   /* no value reaches the slot from a jump */
   case NK_ReturnNode: case NK_NextNode: case NK_BreakNode: case NK_RedoNode: case NK_RetryNode:
     return NFW_NONE;
-  case NK_ParenthesesNode: return nf_list(f, nt_ref(nt, v, "body"));
-  case NK_StatementsNode: return nf_list(f, v);
-  case NK_ElseNode: return nf_list(f, nt_ref(nt, v, "statements"));
-  case NK_BeginNode: {
-    int r = nf_list(f, nt_ref(nt, v, "statements"));
-    int els = nt_ref(nt, v, "else_clause");
-    if (els >= 0) r = nf_expr(f, els);
-    for (int rc = nt_ref(nt, v, "rescue_clause"), d = 0; rc >= 0 && d < 64;
-         rc = nt_ref(nt, rc, "subsequent"), d++)
-      r = nf_or(r, nf_list(f, nt_ref(nt, rc, "statements")));
-    return r;
+  case NK_ParenthesesNode: case NK_StatementsNode: case NK_ElseNode: case NK_BeginNode:
+  case NK_IfNode: case NK_UnlessNode: case NK_CaseNode: case NK_CaseMatchNode:
+  case NK_AndNode: case NK_OrNode: case NK_RescueModifierNode: {
+    NfExprWalk w = { f, v, NFW_NONE };
+    for_each_value_position(nt, v, VPS_ALL | VP_AND_LEFT, nf_expr_leaf, &w);
+    return w.r;
   }
-  case NK_IfNode: case NK_UnlessNode: {
-    int st = nt_ref(nt, v, "statements");
-    int els = nt_ref(nt, v, nt_kind(nt, v) == NK_IfNode ? "subsequent" : "else_clause");
-    if (st < 0 || els < 0) return NFW_NO_ELSE;   /* no branch: nil when it is not taken */
-    return nf_or(nf_list(f, st), nf_expr(f, els));
-  }
-  case NK_CaseNode: {
-    int els = nt_ref(nt, v, "else_clause");
-    int r = els < 0 ? NFW_NO_ELSE : nf_expr(f, els);   /* no else: nil when no arm matches */
-    int wn = 0; const int *w = nt_arr(nt, v, "conditions", &wn);
-    for (int i = 0; i < wn; i++) r = nf_or(r, nf_list(f, nt_ref(nt, w[i], "statements")));
-    return r;
-  }
-  case NK_CaseMatchNode: {
-    /* no else: CRuby raises NoMatchingPatternError */
-    int els = nt_ref(nt, v, "else_clause");
-    int r = els < 0 ? NFW_NONE : nf_expr(f, els);
-    int wn = 0; const int *w = nt_arr(nt, v, "conditions", &wn);
-    for (int i = 0; i < wn; i++) r = nf_or(r, nf_list(f, nt_ref(nt, w[i], "statements")));
-    return r;
-  }
-  case NK_AndNode: return nf_or(nf_expr(f, nt_ref(nt, v, "left")), nf_expr(f, nt_ref(nt, v, "right")));
-  case NK_OrNode: return nf_expr(f, nt_ref(nt, v, "right"));
-  case NK_RescueModifierNode:
-    return nf_or(nf_expr(f, nt_ref(nt, v, "expression")), nf_expr(f, nt_ref(nt, v, "rescue_expression")));
   case NK_LocalVariableWriteNode: case NK_InstanceVariableWriteNode: case NK_GlobalVariableWriteNode:
   case NK_ConstantWriteNode: case NK_ConstantPathWriteNode: case NK_ClassVariableWriteNode:
   case NK_LocalVariableOrWriteNode: case NK_InstanceVariableOrWriteNode:
@@ -1461,8 +1452,10 @@ static int nf_expr_uncached(NF *f, int v) {
     return s && s->is_cmethod && s->name && sp_streq(s->name, "new") ? NFW_NONE : NFW_OPAQUE;
   }
   default:
-    /* a pattern's binding, a loop's value, an operator write's: may be nil
-       where it is tracked */
+    /* a while or until with no `break v` answers nil */
+    if (loop_answers_nil(c, v)) return NFW_NIL;
+    /* a pattern's binding, a valued loop's value, an operator write's: may be
+       nil where it is tracked */
     return nf_tracked(f->c, comp_ntype(c, v)) ? NFW_OPAQUE : NFW_NONE;
   }
 }

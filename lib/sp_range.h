@@ -99,6 +99,16 @@ static inline sp_int sp_range_count(sp_Range r){
   uintptr_t q=sp_range_span(r,s)/sp_range_ustep(s);
   return q>=(uintptr_t)INTPTR_MAX?INTPTR_MAX:(sp_int)q+1;
 }
+/* ...and as an Integer answer (Range#size, #count): a count past 2**63-1
+   is the overflow of an Integer result, a RangeError, where the saturated
+   count was a wrong answer. A Bignum answer is sp_range_count_v's. */
+static inline sp_int sp_range_count_ck(sp_Range r, const char *m){
+  sp_int s=sp_range_step(r);
+  if(sp_range_none(r,s))return 0;
+  uintptr_t q=sp_range_span(r,s)/sp_range_ustep(s);
+  if(q>=(uintptr_t)INTPTR_MAX)sp_raise_cls("RangeError",strcmp(m,"size")==0?"integer overflow in Range#size":"integer overflow in Range#count");
+  return (sp_int)q+1;
+}
 /* The width of Integer#[lo..last]'s bit field, as sp_int_bit_range reads it:
    last - lo + 1 bits (one fewer for an exclusive end); every bit from lo up
    (-1) for an endless range or one whose end is below lo, as CRuby reads
@@ -128,6 +138,26 @@ static inline sp_IntArray *sp_range_to_ia(sp_Range r){
     return sp_IntArray_from_range(r.first,r.last-r.excl);
   }
   return sp_IntArray_from_range_step(r.first,r.last,s,r.excl);
+}
+/* Range#first(n) of an Integer Range, n checked: the first n elements, or
+   all of them when it has fewer. An endless range walked past 2**63 - 1
+   reaches an Integer the word does not hold, a RangeError (as an
+   overflowing Integer result is in the default mode), where the walk
+   stopped at its sentinel end and answered fewer. */
+/* first(n) allocates its n first, as CRuby's rb_ary_new_capa does: a count
+   past what an Array can hold is an ArgumentError however few the range
+   has (a negative one each caller raises itself, before its other checks) */
+static inline void sp_range_first_n_capa(sp_int n){
+  if(n>SP_ARY_MAX_SIZE)sp_ary_size_too_big();
+}
+static inline sp_IntArray *sp_range_first_n(sp_Range r, sp_int n){
+  sp_range_first_n_capa(n);
+  sp_int s=sp_range_step(r), cnt=sp_range_count(r);
+  if(r.noend&&s>0&&n>cnt)sp_raise_cls("RangeError","integer overflow in Range#first");
+  if(cnt>n)cnt=n;
+  sp_IntArray *a=sp_IntArray_new(); SP_GC_ROOT(a);
+  for(sp_int i=0;i<cnt;i++)sp_IntArray_push(a,r.first+i*s);
+  return a;
 }
 /* The first n elements of the range, or all of them when it has fewer:
    what zip reads of a Range argument, which stops at its receiver's size

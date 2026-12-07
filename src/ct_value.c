@@ -72,6 +72,15 @@ int mv_holds_container(Mv v) {
     if (v.a[i].k == MV_ARR || v.a[i].k == MV_HASH) return 1;
   return 0;
 }
+int mv_holds_mutable(Mv v) {
+  if (v.k != MV_ARR && v.k != MV_HASH) return 0;
+  int n = v.k == MV_HASH ? 2 * v.n : v.n;
+  for (int i = 0; i < n; i++) {
+    Mv x = v.a[i];
+    if (x.k == MV_ARR || x.k == MV_HASH || (x.k == MV_STR && !x.frozen)) return 1;
+  }
+  return 0;
+}
 
 int mv_shares(Mv a, Mv b) {
   if ((a.k != MV_ARR && a.k != MV_HASH) || (b.k != MV_ARR && b.k != MV_HASH)) return 0;
@@ -291,7 +300,7 @@ int mv_sub(Mv r, const MvPat *pt, const char *rep, int all, Mv *out) {
 typedef enum {
   MVOP_NIL_P, MVOP_NOT, MVOP_TO_S, MVOP_TO_SYM, MVOP_INSPECT, MVOP_CASE, MVOP_COMPACT, MVOP_REVERSE,
   MVOP_SIZE, MVOP_FIRST, MVOP_LAST, MVOP_JOIN, MVOP_CMP, MVOP_EQ, MVOP_ADD, MVOP_MUL, MVOP_POW, MVOP_SUB, MVOP_AREF,
-  MVOP_INCLUDE, MVOP_FETCH, MVOP_EMPTY, MVOP_KEYS, MVOP_VALUES, MVOP_TO_H, MVOP_ANY
+  MVOP_INCLUDE, MVOP_FETCH, MVOP_EMPTY, MVOP_KEYS, MVOP_VALUES, MVOP_TO_H, MVOP_ANY, MVOP_FREEZE
 } MvOp;
 static const struct { const char *name; int argc; MvOp op; } mv_ops[] = {
   { "nil?", 0, MVOP_NIL_P }, { "!", 0, MVOP_NOT }, { "to_s", 0, MVOP_TO_S }, { "to_sym", 0, MVOP_TO_SYM },
@@ -304,7 +313,7 @@ static const struct { const char *name; int argc; MvOp op; } mv_ops[] = {
   { "-", 1, MVOP_SUB }, { "[]", 1, MVOP_AREF },
   { "include?", 1, MVOP_INCLUDE }, { "member?", 1, MVOP_INCLUDE }, { "key?", 1, MVOP_INCLUDE }, { "has_key?", 1, MVOP_INCLUDE },
   { "fetch", 1, MVOP_FETCH }, { "empty?", 0, MVOP_EMPTY }, { "keys", 0, MVOP_KEYS }, { "values", 0, MVOP_VALUES },
-  { "to_h", 0, MVOP_TO_H }, { "any?", 0, MVOP_ANY },
+  { "to_h", 0, MVOP_TO_H }, { "any?", 0, MVOP_ANY }, { "freeze", 0, MVOP_FREEZE },
 };
 
 /* r's elements joined, with sep between them (NULL: none); 0 for a nested
@@ -356,14 +365,14 @@ int mv_call(const char *name, Mv r, int argc, Mv a0, Mv *out) {
     return 1;
   case MVOP_COMPACT: {
     if (r.k != MV_ARR) return 0;
-    Mv v = r; v.a = mv_calloc((size_t)r.n + 1, sizeof(Mv)); v.n = 0;
+    Mv v = r; v.a = mv_calloc((size_t)r.n + 1, sizeof(Mv)); v.n = 0; v.frozen = 0;   /* (a new Array) */
     for (int i = 0; i < r.n; i++) if (r.a[i].k != MV_NIL) v.a[v.n++] = r.a[i];
     *out = v;
     return 1;
   }
   case MVOP_REVERSE: {
     if (r.k != MV_ARR) return 0;
-    Mv v = r; v.a = mv_calloc((size_t)r.n + 1, sizeof(Mv));
+    Mv v = r; v.a = mv_calloc((size_t)r.n + 1, sizeof(Mv)); v.frozen = 0;
     for (int i = 0; i < r.n; i++) v.a[i] = r.a[r.n - i - 1];
     *out = v;
     return 1;
@@ -400,7 +409,7 @@ int mv_call(const char *name, Mv r, int argc, Mv a0, Mv *out) {
       return 1;
     }
     if (r.k == MV_ARR && a0.k == MV_ARR) {
-      Mv v = r; v.a = mv_calloc((size_t)r.n + (size_t)a0.n + 1, sizeof(Mv)); v.n = 0;
+      Mv v = r; v.a = mv_calloc((size_t)r.n + (size_t)a0.n + 1, sizeof(Mv)); v.n = 0; v.frozen = 0;
       for (int i = 0; i < r.n; i++) v.a[v.n++] = r.a[i];
       for (int i = 0; i < a0.n; i++) v.a[v.n++] = a0.a[i];
       *out = v;
@@ -467,6 +476,10 @@ int mv_call(const char *name, Mv r, int argc, Mv a0, Mv *out) {
     *out = mv_nil(); out->k = MV_FALSE;
     if (r.k == MV_HASH) out->k = r.n ? MV_TRUE : MV_FALSE;
     else for (int i = 0; i < r.n; i++) if (mv_truthy(r.a[i])) out->k = MV_TRUE;
+    return 1;
+  case MVOP_FREEZE:   /* Array#freeze, Hash#freeze: the receiver itself, frozen (a String's is ct_exec_call's) */
+    if (r.k != MV_ARR && r.k != MV_HASH) return 0;
+    *out = r; out->frozen = 1;
     return 1;
   default: return 0;
   }

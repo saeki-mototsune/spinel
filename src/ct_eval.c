@@ -77,6 +77,14 @@ static CtVal *ct_lookup(CtEnv *e, const char *name) {
   return l ? &l->v : NULL;
 }
 
+/* `x.freeze` of an Array or Hash a local holds: the local's value is frozen
+   from here on, which a write of it anew spells (ct_value_node) */
+static void ct_mark_frozen(const NodeTable *nt, CtEnv *e, int rv) {
+  if (nt_kind(nt, rv) != NK_LocalVariableReadNode || !nt_str(nt, rv, "name")) return;
+  CtVal *lv = ct_lookup(e, nt_str(nt, rv, "name"));
+  if (lv && lv->k == CT_VALUE) lv->mv.frozen = 1;
+}
+
 const CtLocal *ct_frame_local(const CtEnv *e, int frame, const char *name) {
   if (!name || frame < 0 || frame >= e->nframes) return NULL;
   const CtFrame *f = &e->frames[frame];
@@ -325,6 +333,7 @@ static int ct_eval_call(const NodeTable *nt, CtEnv *e, int call, CtVal *out) {
   if (!mv_call(name, r, argc, a0, &out->mv)) return 0;
   if ((r.k == MV_ARR || r.k == MV_HASH) && (!strcmp(name, "inspect") || !strcmp(name, "to_s") || !strcmp(name, "join")))
     ct_ran_inspect(e, r);   /* (what it holds is inspected too) */
+  if ((r.k == MV_ARR || r.k == MV_HASH) && is_freeze_name(name)) ct_mark_frozen(nt, e, rv);
   if (ct_class_of(r)) ct_env_ran(e, ct_class_of(r), name);
   return 1;
 }
@@ -389,9 +398,15 @@ int ct_eval(const NodeTable *nt, CtEnv *e, int node, CtVal *out) {
     }
     return 1;
   }
-  case NK_ConstantReadNode: case NK_ConstantPathNode:
+  case NK_ConstantReadNode: case NK_ConstantPathNode: {
+    Mv cv;
+    if (e->self_const && e->self_const(e->host, node, &cv)) {   /* (a value the constant holds: one object) */
+      out->mv = cv; out->shared = 1;
+      return 1;
+    }
     out->k = CT_CONST; out->node = node;
     return 1;
+  }
   case NK_LocalVariableReadNode: {
     const char *nm = nt_str(nt, node, "name");
     CtVal *v = nm && nt_int(nt, node, "depth", 0) <= e->blk ? ct_lookup(e, nm) : NULL;
@@ -654,8 +669,8 @@ static int ct_run_macro_as(const NodeTable *nt, CtEnv *e, int call, int def, CtV
      the one object, which a literal in the callee's statements would not
      be (ct_param_holder leaves it unpromoted; a kept read of it then
      declines the form) */
-  for (int i = 0; i < np; i++) pv[i].shared = ct_held(e, pv[i].mv, NULL);
-  for (int i = 0; i < nk; i++) kv[i].shared = ct_held(e, kv[i].mv, NULL);
+  for (int i = 0; i < np; i++) pv[i].shared |= ct_held(e, pv[i].mv, NULL);
+  for (int i = 0; i < nk; i++) kv[i].shared |= ct_held(e, kv[i].mv, NULL);
   CtLocal *saved = sp_xmalloc(sizeof *saved * (size_t)(e->nloc + 1));
   int nsaved = e->nloc, caller = e->frame;
   memcpy(saved, e->loc, sizeof *saved * (size_t)nsaved);
@@ -1027,7 +1042,19 @@ static int ct_exec_one(const NodeTable *nt, CtEnv *e, int n) {
        read by its caller): followed when the evaluator knows it */
     int rv = nt_ref(nt, n, "receiver");
     CtVal v;
-    return e->self_macro && rv >= 0 && nt_kind(nt, rv) != NK_SelfNode && ct_eval(nt, e, n, &v) && v.k == CT_VALUE;
+    if (!e->self_macro || rv < 0 || nt_kind(nt, rv) == NK_SelfNode) return 0;
+    if (is_freeze_name(nt_str(nt, n, "name")) && nt_ref(nt, n, "block") < 0) {
+      /* `x.freeze` of an Array or Hash as a statement: the object's frozen
+         state is the run time's, so the statement runs as written where the
+         call stands (a residual); the value is frozen from here on */
+      Mv r;
+      if (ct_value(nt, e, rv, &r) && (r.k == MV_ARR || r.k == MV_HASH)) {
+        if (ct_class_of(r)) ct_env_ran(e, ct_class_of(r), "freeze");   /* (a program's own Array#freeze would do more) */
+        ct_mark_frozen(nt, e, rv);
+        return 0;
+      }
+    }
+    return ct_eval(nt, e, n, &v) && v.k == CT_VALUE;
   }
   /* an expression that does nothing but answer (a body's value, read by
      the caller), followed when the evaluator knows it */
@@ -1049,13 +1076,13 @@ static void ct_ivar_forget(CtEnv *e, const char *name) {
   if (name) ct_env_ivar_set(e, name, v);
 }
 /* a method that reads its receiver and changes nothing of it */
-static int ct_readonly_call(const char *nm) {
+int ct_readonly_call(const char *nm) {
   static const char *const R[] = {
     "[]", "fetch", "key?", "has_key?", "include?", "member?", "dig", "empty?", "size", "length", "count", "keys", "values",
     "any?", "none?", "all?", "to_h", "to_a", "merge", "slice", "except", "first", "last", "each", "each_pair", "each_with_index",
     "map", "select", "filter", "reject", "filter_map", "inspect", "to_s", "dup", "nil?", "==", "!=", "frozen?", "join", "compact",
     "flatten", "uniq", "sort", "sort_by", "min", "max", "sum", "find", "detect", "index", "find_index", "values_at",
-    "fetch_values", "transform_values", "transform_keys", "invert", "key", "group_by", "partition", "reduce", "inject",
+    "fetch_values", "transform_values", "transform_keys", "invert", "key", "group_by", "partition", "reduce", "inject", "freeze",
     "each_with_object", "zip", "take", "drop", "reverse", "class", "is_a?", "kind_of?", "respond_to?", "hash", "eql?", "equal?",
     NULL };
   for (int i = 0; nm && R[i]; i++) if (strcmp(R[i], nm) == 0) return 1;

@@ -19,6 +19,7 @@
  */
 #include "node_table.h"
 #include "value_pos.h"
+#include "value_origin.h"
 #include "implied_calls.h"
 #include "implicit_calls.h"
 #include "spinel_rev.h"
@@ -193,6 +194,27 @@ static void make_temp_path(char *out, size_t sz, const char *tag, int n, const c
   snprintf(out, sz, "%s%cspinel_%s_%d_%d%s", temp_dir(), PATH_SEP, tag, proc_id(), n, ext);
 }
 
+/* The file a bare command name runs, found on PATH as the shell finds it:
+   where the system names no executable path of the process (OpenBSD has no
+   /proc), a compiler run from PATH has only that name in argv[0]. */
+static int sp_path_lookup(const char *name, char *out, size_t outsz) {
+  const char *path = getenv("PATH");
+  if (!name || strchr(name, '/') || !path) return 0;
+  for (;;) {
+    const char *end = strchr(path, ':');
+    size_t len = end ? (size_t)(end - path) : strlen(path);
+    struct stat st;
+    /* (an empty entry is the current directory; a candidate must be a
+       regular executable file) */
+    int n = len ? snprintf(out, outsz, "%.*s/%s", (int)len, path, name) : snprintf(out, outsz, "./%s", name);
+    if (n > 0 && n < (int)outsz && stat(out, &st) == 0 && S_ISREG(st.st_mode) && access(out, X_OK) == 0)
+      return 1;
+    if (!end) break;
+    path = end + 1;
+  }
+  return 0;
+}
+
 /* Directory containing this executable (no trailing separator). */
 static void exe_dir(const char *argv0, char *out, size_t outsz) {
   char buf[4096];
@@ -205,7 +227,9 @@ static void exe_dir(const char *argv0, char *out, size_t outsz) {
   if (n > 0) buf[n] = '\0'; else buf[0] = '\0';
 #endif
   if (!buf[0]) {
-    /* Fall back to argv0 (resolve when it carries a path). */
+    /* Fall back to argv0 (resolve when it carries a path, or found on PATH). */
+    char found[4096];
+    if (sp_path_lookup(argv0, found, sizeof found)) argv0 = found;
     if (!realpath(argv0, buf)) { strncpy(buf, argv0, sizeof buf - 1); buf[sizeof buf - 1] = '\0'; }
   }
   else {
@@ -601,6 +625,7 @@ static void usage(void) {
     "  --dump-value-positions  Print the value positions of each method body and of\n"
     "              the program, and exit (debug)\n"
     "  --check-value-pos  Check the value-position iterator's limits and exit (debug)\n"
+    "  --check-value-origin  Check the value-origin memoization and DAG invariants and exit (debug)\n"
     "  --dump-implied-calls  Print the methods CRuby calls for each node of the program\n"
     "              that its text does not name, and exit (debug)\n"
     "  --method-table-check  Print the reads of the static method tables made outside\n"
@@ -618,6 +643,7 @@ static int table_mode_of(const char *a) {
   if (sp_streq(a, "--dump-value-positions")) return 2;
   if (sp_streq(a, "--dump-implied-calls")) return 5;
   if (sp_streq(a, "--dump-load-graph")) return g_dump_load_graph = 4;
+  if (sp_streq(a, "--check-value-origin")) return 6;
   return sp_streq(a, "--check-value-pos") ? 3 : 0;
 }
 
@@ -658,6 +684,7 @@ static int run_table_mode(const NodeTable *nt, int mode) {
   else if (mode == 2) value_pos_dump(nt, stdout);
   else if (mode == 3) return value_pos_check();
   else if (mode == 5) implied_calls_dump(nt, stdout);
+  else if (mode == 6) return value_origin_check();
   return 0;
 }
 

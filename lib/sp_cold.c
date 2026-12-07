@@ -36,6 +36,9 @@
 #if defined(__linux__)
 #include <sys/sysmacros.h> /* major/minor for File::Stat's device components */
 #endif
+#if defined(__FreeBSD__)
+#include <sys/sysctl.h>   /* kern.ps_arg_cache_limit for Process.setproctitle */
+#endif
 #include <sys/resource.h>   /* getpriority for Process.getpriority */
 #include <fcntl.h>      /* AT_FDCWD for statx */
 #include <errno.h>
@@ -47,6 +50,9 @@
 #include "sp_format.h" /* sp_float_to_rational for sp_float_denominator/numerator */
 #include <sys/select.h>  /* IO.select and the IO#wait_* readiness family */
 #include <poll.h>        /* POLLIN/POLLOUT for the scheduler park behind them */
+#if defined(__NetBSD__)
+#include <sys/ioctl.h>   /* FIONREAD for the FIFO open */
+#endif
 #include <sys/socket.h> /* SOCK_STREAM / SOCK_DGRAM for Addrinfo */
 
 /* lib/sp_gc.c. Declared here rather than in sp_gc.h: that header is included
@@ -1292,7 +1298,9 @@ const char *sp_file_join(const char **parts, int n) {
   return r;
 }
 
+sp_StrArray *sp_file_readlines_sep(const char *path, const char *sep, sp_bool chomp);
 sp_StrArray *sp_file_readlines(const char *path) {SP_GC_ROOT_STR(path); sp_file_path_nil(path);
+  if (sp_rs_set) return sp_file_readlines_sep(path, sp_rs, 0);   /* an assigned `$/` */
   sp_StrArray *a = sp_StrArray_new();
   SP_GC_ROOT(a);
   FILE *_fp = fopen(path ? path : "", "r");
@@ -1316,6 +1324,7 @@ sp_StrArray *sp_file_readlines(const char *path) {SP_GC_ROOT_STR(path); sp_file_
 }
 
 sp_StrArray *sp_file_readlines_chomp(const char *path) {SP_GC_ROOT_STR(path); sp_file_path_nil(path);
+  if (sp_rs_set) return sp_file_readlines_sep(path, sp_rs, 1);
   sp_StrArray *a = sp_StrArray_new();
   SP_GC_ROOT(a);
   FILE *_fp = fopen(path ? path : "", "r");
@@ -1905,6 +1914,17 @@ sp_RbVal sp_process_setproctitle(sp_String *h) {
     size_t pad = len > sp_title_argv_len ? sp_title_len : sp_title_argv_len;
     for (size_t i = n + 1; i < pad; i++) sp_title_mem[i] = 0;
   }
+#ifdef __FreeBSD__
+  /* ps there reads the kernel's copy, not this memory. The kernel takes a
+     title that fits in kern.ps_arg_cache_limit with its 12-byte struct
+     pargs header and the NUL, and drops a longer one */
+  if (sp_title_len) {   /* (0 in an --ext-init library: the host's title is the host's) */
+    unsigned long lim = 256; size_t ll = sizeof lim;   /* the sysctl is a u_long */
+    if (sysctlbyname("kern.ps_arg_cache_limit", &lim, &ll, NULL, 0) != 0 || lim < 14) lim = 256;
+    if (lim > 4096) lim = 4096;
+    setproctitle("-%.*s", (int)(lim - 13), t);
+  }
+#endif
   return sp_box_obj(h, SP_BUILTIN_STRBUF);
 }
 const char *sp_process_argv0(void) { return sp_env_str(sp_title_argv0); }
@@ -3626,6 +3646,17 @@ static int sp_fifo_open_read(const char *path, int fl, int perm) {
     }
     struct pollfd pf = { fd, POLLIN, 0 };
     int pr = poll(&pf, 1, 0);
+#if defined(__NetBSD__)
+    /* NetBSD reports a FIFO no writer has opened hung up, as it does one
+       whose writer has gone: with no byte to read, the thread sleeps and
+       asks again, and the open waits past a writer that sends nothing, as
+       on macOS */
+    int avail = 0;
+    if (pr > 0 && (pf.revents & POLLHUP) && ioctl(fd, FIONREAD, &avail) == 0 && avail == 0) {
+      sp_sleep(0.01);
+      continue;
+    }
+#endif
     if (pr > 0 && (pf.revents & (POLLIN | POLLHUP | POLLERR))) { sp_sched_wait_span(0); sp_fiber_undefer_inject(); return sp_fifo_opened(fd); }
     if (pr < 0 && errno != EINTR) { int e = errno; close(fd); sp_sched_wait_span(0); sp_fiber_undefer_inject(); errno = e; return -1; }
     /* (the IO layer's park, in both runtimes: the one without threads has
@@ -4450,6 +4481,8 @@ sp_Enumerator *sp_Enumerator_dup(sp_Enumerator *e) {SP_GC_ROOT(e);
 }
 /* Public dup clears frozen state; clone and internal walkers keep raw copies. */
 sp_Enumerator *sp_Enumerator_dup_unfrozen(sp_Enumerator *e) {SP_GC_ROOT(e);
+  /* an arithmetic sequence has no allocator in CRuby: its dup raises */
+  if (e && e->is_aseq) sp_raise_cls("TypeError", "allocator undefined for Enumerator::ArithmeticSequence");
   sp_Enumerator *d = sp_Enumerator_dup(e);
   if (d) d->frozen = FALSE;
   return d;
@@ -4864,7 +4897,14 @@ sp_Enumerator *sp_Enumerator_with_object_gen(sp_Enumerator *e, sp_RbVal memo) {
 
 sp_Enumerator *sp_Enumerator_regroup_gen(sp_Enumerator *e, sp_int n, sp_bool cons) {
   SP_GC_ROOT(e);
-  sp_Enumerator *r = sp_enum_derived(e, sp_enum_regroup_pull, n, cons, sp_box_nil());
+  /* an arithmetic sequence knows its size without a walk, and so do its groups */
+  sp_RbVal size = sp_box_nil();
+  if (e && e->is_aseq && e->size.tag == SP_TAG_INT && n > 0) {
+    sp_int z = e->size.v.i;
+    size = sp_box_int(cons ? (z >= n ? z - n + 1 : 0) : z / n + (z % n != 0));
+  }
+  else if (e && e->is_aseq && e->size.tag == SP_TAG_FLT) size = e->size;
+  sp_Enumerator *r = sp_enum_derived(e, sp_enum_regroup_pull, n, cons, size);
   SP_GC_ROOT(r);
   const char *m = sp_sprintf(cons ? "each_cons(%lld)" : "each_slice(%lld)", (long long)n);
   sp_gc_wb(r);
@@ -5023,7 +5063,7 @@ sp_Enumerator *sp_io_each_enumerator(sp_File *io, const char *meth) {SP_GC_ROOT(
   cap->kind = strcmp(meth, "each_byte") == 0 ? SP_IO_EACH_BYTE : strcmp(meth, "each_char") == 0 ? SP_IO_EACH_CHAR
             : strcmp(meth, "each_line") == 0 ? SP_IO_EACH_LINE
             : strcmp(meth, "reverse_each") == 0 ? SP_IO_REVERSE_LINE : SP_IO_EACH_CODEPOINT;
-  cap->sep = SPL("\n");
+  cap->sep = sp_rs_default();
   sp_Enumerator *e = sp_Enumerator_new_gen(sp_io_codepoint_gen, cap, sp_box_nil());
   return sp_enum_with_src(e, sp_box_obj(io, SP_BUILTIN_IO), meth);
 }
@@ -5506,7 +5546,7 @@ void sp_sig_run_pending(void) {
     sigset_t m; sigemptyset(&m); sigaddset(&m, no);
 #ifdef SP_THREADS
     pthread_sigmask(SIG_BLOCK, &m, NULL);
-#else
+#elif !defined(SP_NO_SIGNALS)
     sigprocmask(SIG_BLOCK, &m, NULL);
 #endif
     sp_trap_call(p, no);
@@ -5525,14 +5565,14 @@ void sp_sig_blocking_raise(void) {
   sigset_t m, old; sigemptyset(&m); sigaddset(&m, SIGINT); sigaddset(&m, SIGTERM);
 #ifdef SP_THREADS
   pthread_sigmask(SIG_BLOCK, &m, &old);
-#else
+#elif !defined(SP_NO_SIGNALS)
   sigprocmask(SIG_BLOCK, &m, &old);
 #endif
   int no = 0;
   if (sp_sig_take_begin()) { no = sp_sig_default_take(); sp_sig_take_end(); }
 #ifdef SP_THREADS
   pthread_sigmask(SIG_SETMASK, &old, NULL);
-#else
+#elif !defined(SP_NO_SIGNALS)
   sigprocmask(SIG_SETMASK, &old, NULL);
 #endif
   if (no) sp_sig_default_raiser(no);
@@ -6191,6 +6231,8 @@ sp_int sp_int_pow(sp_int base, sp_int exp) {
 #include "sp_argf.h"
 
 sp_StrArray *sp_argv_array_cache = NULL;
+void *sp_argv_poly_cache = NULL;
+int (*sp_argv_poly_shift)(sp_strelem *out) = NULL;
 
 void *sp_main_obj = NULL;
 
@@ -6299,15 +6341,42 @@ sp_StrArray *sp_get_load_path(void) {
    The files are the program's ARGV as it stands when ARGF needs the next
    one, taken off its front as each is opened, as CRuby's ARGF does; a file
    that does not open raises. With ARGV empty before any file, stdin. */
+const char *sp_argf_inplace = NULL;
+/* the in-place file ARGF writes to: stdout, from here until the next file
+   (and past the last one, as CRuby's $stdout stays the last file) */
+static void sp_argf_inplace_open(const char *fn, FILE *in) {
+  struct stat st;
+  if (fstat(fileno(in), &st) != 0) sp_file_raise_errno("rb_sysopen", fn);
+  if (*sp_argf_inplace) {
+    size_t n = strlen(fn), m = strlen(sp_argf_inplace);
+    char *bak = malloc(n + m + 1);
+    memcpy(bak, fn, n); memcpy(bak + n, sp_argf_inplace, m + 1);
+    int r = rename(fn, bak);
+    free(bak);
+    if (r != 0) sp_file_raise_errno("rename", fn);
+  }
+  else if (unlink(fn) != 0) sp_file_raise_errno("unlink", fn);   /* (the open handle still reads it) */
+  int fd = open(fn, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 07777);
+  if (fd < 0) sp_file_raise_errno("rb_sysopen", fn);
+  fflush(stdout);
+  dup2(fd, 1);
+  close(fd);
+}
 int sp_argf_ensure(void) {
   if (sp_argf_obj.cur) return 1;
-  sp_StrArray *av = sp_get_ARGV();
-  if (av->len == 0) {
+  sp_strelem fne = NULL;
+  int more;
+  if (sp_argv_poly_shift) more = sp_argv_poly_shift(&fne);
+  else {
+    sp_StrArray *av = sp_get_ARGV();
+    more = av->len > 0;
+    if (more) fne = sp_StrArray_shift_e(av);
+  }
+  if (!more) {
     if (sp_argf_obj.started) return 0;
     sp_argf_obj.started = 1; sp_argf_obj.cur = stdin; sp_argf_obj.fname = &("\xff" "-")[1];
     return 1;
   }
-  sp_strelem fne = sp_StrArray_shift_e(av);
   SP_GC_ROOT(fne);   /* off the Array now: its bytes live as long as the handle */
   const char *fn = SP_SEB(fne);
   sp_argf_obj.started = 1;
@@ -6316,10 +6385,54 @@ int sp_argf_ensure(void) {
   if (fn[0] == '-' && fn[1] == 0) { sp_argf_obj.cur = stdin; return 1; }
   FILE *f = fopen(fn, "r");
   if (!f) sp_file_raise_errno("rb_sysopen", fn);
+  if (sp_argf_inplace) sp_argf_inplace_open(fn, f);
   sp_argf_obj.cur = f;
   return 1;
 }
+/* ARGF's line under another separator than "\n": a String, "" (paragraph
+   mode: a run of blank lines ends a line and is skipped before the next) or
+   NULL (nil: the rest of the file). A line does not run on into the next
+   file, as CRuby's does not. */
+static const char *sp_argf_gets_sep(const char *sep) {
+  int para = sep && sp_str_byte_len(sep) == 0;
+  const char *term = para ? "\n\n" : sep;
+  size_t tl = para ? 2 : sep ? sp_str_byte_len(sep) : 0;
+  for (;;) {
+    if (!sp_argf_ensure()) return NULL;
+    FILE *in = sp_argf_obj.cur;
+    int ch;
+    if (para) {
+      while ((ch = SP_SIG_BLOCKING(getc(in))) == '\n') { }
+      if (ch != EOF) ungetc(ch, in);
+    }
+    size_t cap = 256, len = 0;
+    char *buf = malloc(cap);
+    int ended = 0;
+    while ((ch = SP_SIG_BLOCKING(getc(in))) != EOF) {
+      if (len + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+      buf[len++] = (char)ch;
+      if (tl && len >= tl && (unsigned char)ch == (unsigned char)term[tl - 1] &&
+          memcmp(buf + len - tl, term, tl) == 0) { ended = 1; break; }
+    }
+    if (para && ended) {
+      while ((ch = SP_SIG_BLOCKING(getc(in))) == '\n') { }
+      if (ch != EOF) ungetc(ch, in);
+    }
+    if (len) {
+      char *r = sp_str_alloc_raw(len + 1);
+      memcpy(r, buf, len); r[len] = '\0';
+      free(buf);
+      sp_str_set_len(r, len);
+      if (sp_enc_default_ext_bin) sp_str_mark_binary(r);
+      return r;
+    }
+    free(buf);
+    if (sp_argf_obj.cur && sp_argf_obj.cur != stdin) fclose(sp_argf_obj.cur);
+    sp_argf_obj.cur = NULL;  /* EOF on this stream; advance on next ensure */
+  }
+}
 const char *sp_argf_gets(void) {
+  if (sp_rs_set) return sp_argf_gets_sep(sp_rs);   /* an assigned `$/` */
   /* getline answers the line whole, however long, with its byte count: a
      NUL inside the line neither ends it nor drops what follows (#4927) */
   static char *line = NULL;
@@ -6447,6 +6560,8 @@ sp_StrArray *sp_srange_first_n(sp_RbVal box, sp_int n, int take) {
   const char *cur = sp_srange_first(r), *last = sp_srange_last(r);
   SP_GC_ROOT_STR(cur); SP_GC_ROOT_STR(last);
   if (n < 0) sp_raise_cls("ArgumentError", take ? "attempt to take negative size" : "negative array size (or size too big)");
+  /* first(n) makes its Array of n before it walks (range_first) */
+  if (!take && n > SP_ARY_MAX_SIZE) sp_ary_size_too_big();
   if (!cur) {
     if (take) sp_raise_cls("TypeError", "can't iterate from NilClass");
     sp_raise_cls("RangeError", "cannot get the first element of beginless range");
@@ -6593,6 +6708,16 @@ static void sp_endless_srange_cap_scan(void *p) {
   sp_endless_srange_cap *cap = (sp_endless_srange_cap *)p;
   sp_gc_mark(cap->first);
 }
+/* the walk of a String (or Symbol) Range by an Integer past the Fixnums:
+   CRuby adds it to the begin, which raises when the walk starts */
+static void sp_srange_plus_int_gen(sp_Fiber *f) {
+  (void)f;
+  sp_raise_cls("TypeError", "no implicit conversion of Integer into String");
+}
+static void sp_ssym_range_plus_int_gen(sp_Fiber *f) {
+  (void)f;
+  sp_raise_cls("NoMethodError", "undefined method '+' for an instance of Symbol");
+}
 static void sp_endless_srange_gen(sp_Fiber *f) {
   sp_endless_srange_cap *cap = (sp_endless_srange_cap *)f->user_data;
   const char *cur = sp_str_dup(cap->first->data);
@@ -6632,17 +6757,25 @@ sp_Enumerator *sp_srange_stepped_enum(sp_RbVal src, sp_int n, const char *label,
   SP_GC_ROOT_RBVAL(src);
   sp_StrRange r = *(sp_StrRange *)src.v.p;
   SP_GC_ROOT_SRANGE(r);
-  if (n <= 0 && r.last) {
-    sp_srange_to_a(r);   /* a beginless range raises its TypeError first */
-    sp_raise_cls("ArgumentError", "step can't be 0");
-  }
+#if INTPTR_MAX > 0x7fffffff
+  /* CRuby walks a String Range by succ only for a Fixnum step; any other
+     Integer is added to the String (or Symbol), which has no such + */
+  int past_fixnum = n > (sp_int)0x3fffffffffffffffLL || n < -(sp_int)0x4000000000000000LL;
+#else
+  int past_fixnum = 0;
+#endif
   sp_Enumerator *e;
-  if (r.last) {
+  if (past_fixnum) e = sp_Enumerator_new_gen(r.sym ? sp_ssym_range_plus_int_gen : sp_srange_plus_int_gen, NULL, sp_box_nil());
+  else if (r.last) {
+    /* (a beginless range raises its TypeError here) */
     sp_StrArray *all = sp_srange_to_a(r);
     SP_GC_ROOT(all);
     sp_StrArray *v = sp_StrArray_new();
     SP_GC_ROOT(v);
-    for (sp_int i = 0; i < sp_StrArray_length(all); i += n) sp_StrArray_push_e(v, sp_StrArray_get_e(all, i));
+    /* a step of 0 or less yields the first member and counts on past every
+       other one, as CRuby's walk does */
+    sp_int by = n > 0 ? n : sp_StrArray_length(all) + 1;
+    for (sp_int i = 0; i < sp_StrArray_length(all); i += by) sp_StrArray_push_e(v, sp_StrArray_get_e(all, i));
     sp_PolyArray *items;
     if (r.sym) {   /* the members of a Range of Symbols are Symbols (the program's interner) */
       items = sp_PolyArray_new();
@@ -8300,7 +8433,9 @@ int sp_exc_signal_of(const char *cls, const char *msg, void *ending) {
 void sp_exc_resignal(int no) {
   if (!no) return;
   fflush(NULL);   /* the buffered output exit() would have written */
+#ifndef SP_NO_SIGNALS
   signal(no, SIG_DFL);
+#endif
   raise(no);
 }
 sp_Exception *sp_interrupt_new(const char *msg) {SP_GC_ROOT_STR(msg);
@@ -8820,6 +8955,7 @@ void sp_mark_rt_roots(void) {
   SP_RT_PHASE("globals:argv");
   for (sp_int i = 0; i < sp_argv.len; i++) sp_mark_string(sp_argv.data[i]);
   if (sp_argv_array_cache) sp_gc_mark(sp_argv_array_cache);
+  if (sp_argv_poly_cache) sp_gc_mark(sp_argv_poly_cache);
   if (sp_loaded_features_cache) sp_gc_mark(sp_loaded_features_cache);
   if (sp_load_path_cache) sp_gc_mark(sp_load_path_cache);
   if (sp_main_obj) sp_gc_mark(sp_main_obj);   /* top-level self */

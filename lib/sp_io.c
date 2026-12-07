@@ -40,6 +40,9 @@
 #  define TCPS_LISTEN 1
 #endif
 #endif
+#if defined(__FreeBSD__) || defined(__NetBSD__)
+#include <netinet/tcp_fsm.h>   /* TCPS_CLOSED / TCPS_LISTEN for the socket read probe */
+#endif
 #include <sys/un.h>
 #include <netdb.h>  /* gai_strerror for Socket::ResolutionError */
 #include <sys/time.h> /* utimes() for File.utime */
@@ -54,6 +57,11 @@
 #endif
 #include <poll.h>    /* POLLIN for the socket read park */
 #include <time.h>
+#if defined(__NetBSD__)
+/* NetBSD's fileno macro reads its argument twice: fileno(sp_io_use(f))
+   would take two uses */
+#undef fileno
+#endif
 
 /* Per-call "do not block" for send(2). Linux honours it; Darwin and the BSDs
    accept the flag and sleep anyway once the send buffer is full, which is why
@@ -77,6 +85,16 @@ static long sp_sock_room(int fd) {
 #if defined(SO_NWRITE)          /* Darwin: bytes not yet handed to the peer */
   len = sizeof queued;
   if (getsockopt(fd, SOL_SOCKET, SO_NWRITE, &queued, &len) != 0) return -1;
+#elif (defined(__NetBSD__) || defined(__FreeBSD__)) && defined(FIONSPACE)   /* the free space itself */
+  int space = 0;
+  if (ioctl(fd, FIONSPACE, &space) != 0) return -1;
+  if (space <= 0) {
+    /* writable with no room: shut down for writing, or in error. The park
+       returns at once for such a socket, and send is what raises. */
+    struct pollfd wp; wp.fd = fd; wp.events = POLLOUT; wp.revents = 0;
+    if (poll(&wp, 1, 0) > 0) return -1;
+  }
+  queued = capacity - space;
 #elif defined(TIOCOUTQ)         /* Linux (SIOCOUTQ): same question, via ioctl */
   if (ioctl(fd, TIOCOUTQ, &queued) != 0) return -1;
 #else
@@ -1020,23 +1038,37 @@ void sp_io_wait_fd_readable(int fd) { sp_io_park_fd_readable(fd, NULL); }
 
 /* Does a read of this socket answer without waiting: bytes or the end of
    the stream, or ENOTCONN from a stream socket that was never connected or
-   is listening? Darwin's poll never reports such a socket readable, so the
-   park waited forever where the read raises at once (Linux's reports it
-   hung up). A TCP socket whose connect is in progress has no peer either
-   and waits. The probe asks the socket's state, which takes nothing from
-   it: a peek takes a pending error on Linux. */
+   is listening? Darwin's and the BSDs' poll never report such a socket
+   readable, so the park waited forever where the read raises at once
+   (Linux's reports it hung up). A TCP socket whose connect is in progress
+   has no peer either and waits. The probe asks the socket's state, which
+   takes nothing from it: a peek takes a pending error on Linux. */
 static int sp_sock_read_answers_now(int fd) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__)
   struct pollfd rp; rp.fd = fd; rp.events = POLLIN; rp.revents = 0;
   if (SP_SIG_BLOCKING(poll(&rp, 1, 0)) > 0) return 1;
+#if defined(__APPLE__)
   struct tcp_connection_info ti; socklen_t til = sizeof ti;
   if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &ti, &til) == 0)
+#else
+  struct tcp_info ti; socklen_t til = sizeof ti;
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &til) == 0)
+#endif
     return ti.tcpi_state == TCPS_CLOSED || ti.tcpi_state == TCPS_LISTEN;
   /* a Unix stream socket connects at once: no peer is no connection */
   int type = 0; socklen_t tl = sizeof type;
   if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) != 0 || type != SOCK_STREAM) return 0;
   struct sockaddr_storage ss; socklen_t sl = sizeof ss;
   return getpeername(fd, (struct sockaddr *)&ss, &sl) != 0 && errno == ENOTCONN;
+#elif defined(__OpenBSD__)
+  /* OpenBSD has no TCP_INFO. Its peek answers ENOTCONN for a socket neither
+     connected nor connecting, and leaves a pending error where it is
+     (Linux's takes it) */
+  char c;
+  ssize_t pk = SP_SIG_BLOCKING(recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT));
+  if (pk == 0) return 1;   /* end of stream: the read returns at once */
+  if (pk > 0) return 0;    /* queued bytes: poll applies SO_RCVLOWAT */
+  return errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
 #else
   (void)fd;
   return 0;
@@ -3982,8 +4014,14 @@ sp_bool sp_File_set_sync(sp_File *f, sp_bool on) {
      descriptor is O_NONBLOCK (wnonblock), where a flush of a full pipe
      fails with EAGAIN. */
   fflush(f->fp);
-  if (f->fp != sp_io_closed_sentinel())
+  if (f->fp != sp_io_closed_sentinel()) {
+    /* FreeBSD's setvbuf drops what a read had buffered without seeking
+       back, so a seekable stream holding such bytes is put back at its
+       logical offset */
+    off_t pos = !f->own_buf && sp_io_pending(f) > 0 ? ftello(f->fp) : -1;
     setvbuf(f->fp, NULL, (on || f->wown || f->wnonblock == 1 || isatty(fileno(f->fp))) ? _IONBF : _IOFBF, 0);
+    if (pos >= 0) fseeko(f->fp, pos, SEEK_SET);
+  }
   sp_io_stdout_raw_note(f);
   return on;
 }
@@ -4085,12 +4123,14 @@ const char *sp_io_fd_mode(int fd) {
 sp_File *sp_File_dup(sp_File *f, int keep_frozen) {SP_GC_ROOT(f);
   if (f && f->mode && (strcmp(f->mode, "stat") == 0 || strcmp(f->mode, "lstat") == 0)) return f;
   SP_IO_OPEN(f);
-  off_t pos = ftello(f->fp);
   /* Buffered output that cannot be written is an error here, as in CRuby.
      Only a writable stream is checked: BSD stdio's fflush on a read-only
-     stream fails with EBADF, whatever the descriptor's own mode. */
+     stream fails with EBADF, whatever the descriptor's own mode. The flush
+     comes first: NetBSD's ftello flushes too, and the failed write it made
+     left the fflush after it nothing to fail on. */
   if (fflush(f->fp) != 0 && f->mode && strpbrk(f->mode, "wa+"))
     sp_file_raise_errno("rb_sys_fail_on_write", f->path ? f->path : "");
+  off_t pos = ftello(f->fp);
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
   /* BSD stdio's fflush leaves a read stream's read-ahead in place: give it
      back to the descriptor by hand */

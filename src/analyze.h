@@ -224,6 +224,7 @@ int elab_in_method_body(Compiler *c, int node);
 int elab_cmp(LoadPoint a, LoadPoint b);
 int elab_order(Compiler *c, int a, int b);
 void elab_top_place(Compiler *c, int node, int *file, int *rank);
+int elab_map_builds(const Compiler *c);
 long long elab_sort_key(Compiler *c, int node);
 int elab_check_on(Compiler *c);
 void elab_check_order(Compiler *c, const char *reader, int a, int b, int now);
@@ -449,6 +450,13 @@ int elab_history_open(Compiler *c, int cls, int sg, const char *name);
 /* ...does cls's own history of `name` hold a visibility word (`private :name`, a section), whose cell
    the run writes? */
 int elab_history_vis_word(Compiler *c, int cls, int sg, const char *name);
+/* Visibility of BasicObject#method_missing on cls's chain (side sg) before any
+   open/body definition of method_missing runs: the nearest applied non-body
+   visibility declaration on method_missing along the chain, defaulting to
+   SP_VIS_PRIVATE. If own_decl is non-NULL, sets *own_decl to 1 when cls itself
+   declares a visibility word that installs a wrapper entry (differs from
+   inherited visibility). */
+int elab_basic_mm_vis(Compiler *c, int cls, int sg, int *own_decl);
 /* ...and open with no version applied for sure (all may not have run, or
    are partial): the method may be absent wherever it is asked */
 int elab_history_absent(Compiler *c, int cls, int sg, const char *name);
@@ -510,6 +518,15 @@ int elab_self_value_at(Compiler *c, int node);
    that is not sure: a name the walk reads by itself (elab_block_when), one
    the program takes away somewhere, a statement that may run again. */
 int elab_block_never_runs(Compiler *c, int call, int cls);
+/* Fold a class-body `unless method_defined?(:m)` / `unless public_method_defined?(:m)`
+   statement deferred by desugar_def_unless_method_defined, at its execution point
+   during the scope walk (after class-body macros, mixins, undefs and visibility
+   changes ahead of it have been recorded). Returns the replacement statement node
+   (first spliced statement of the `unless` body when absent, first spliced
+   statement of a nonempty `else` branch when present, or a `NilNode` when the
+   selected branch is absent/empty), or -1 to leave the guard dynamic for version
+   cells. */
+int elab_fold_md_guard(Compiler *c, int id, int list, int j, int cls);
 /* Has module cls's singleton class been made where node at runs, which
    CRuby makes on the first of its makers (is_singleton_class_maker, a def
    on the singleton, `class << m`, an instance or class variable write), or
@@ -529,6 +546,10 @@ int elab_singleton_made(Compiler *c, int cls, int at, const char *own);
    into a core class (Object, Kernel, Module, ...), or one into a receiver
    the record does not hold as a class */
 int elab_module_on_singleton_chain(Compiler *c, int cls);
+/* May module mod be on class host's singleton ancestor chain (core host
+   modules like Kernel/Object/Module/Class, an unresolved/dynamic singleton
+   mixin anywhere, or an extend/singleton prepend on host or a superclass)? */
+int elab_module_on_class_singleton_chain(Compiler *c, int host, int mod);
 /* What a reflection on class cls at call id (from the first statement of
    its window, elab_call_window) cannot answer as the load's end does: of
    `kinds`, each whose every contributor the record cannot prove ran for
@@ -707,6 +728,11 @@ int elab_body_call_version(Compiler *c, int call, int *cls, int *sg);
 /* Did a method-body include/prepend call get compiled with link-cell guards
    (lr_body_mixins + register_includes/register_prepends)? */
 int elab_body_mixin_guarded(Compiler *c, int call);
+/* Did a method-body `extend` call get compiled with class-side link-cell
+   guards (lr_body_extends + register_extends)? */
+int elab_body_extend_guarded(Compiler *c, int call);
+/* The scope filed for body alias `call` (NK_AliasMethodNode or alias_method), 0 for none. */
+int elab_body_alias_scope(Compiler *c, int call);
 int elab_body_call_owner(Compiler *c, int call);   /* does every run of the body's definer call define on one class and side */
 /* The define_method call whose block makes self an object where node
    stands, with no class body, eval block (or the spliced value of one),
@@ -993,6 +1019,12 @@ int elab_history_versions(Compiler *c, int cls, int sg, const char *name, ElabVe
 /* ...and whether one of them is the method scope `scope` made of (its def
    or alias: LrDef.scope): 1, 0, or -1 with no record */
 int elab_history_holds_scope(Compiler *c, int cls, int sg, const char *name, int scope);
+/* ...and whether it holds a def or define_method in a body the walk does
+   not place (LrDef.unplaced: a class body in a lambda or a proc), of which
+   no version is made, or one the compiler made no method scope of
+   (LrDef.scope 0: `K.define_method(:m) { }` in a block): 1, else 0 (also
+   with no record) */
+int elab_history_unplaced_def(Compiler *c, int cls, int sg, const char *name);
 /* ...and whether main's history of `name` and Object's are one entry of
    Object's method table, each holding a version (a top-level def and a
    reopening of Object's): their versions write one cell, and a call on main
@@ -1060,7 +1092,8 @@ int elab_version_captured(Compiler *c, const char *name);
 int an_written_call(const Compiler *c, int id);
 /* does a Symbol or a String literal of the program spell `name`, but node except? With runs, only one that may
    run the method, in the program's own code (an_written_call): an argument of a presence query (respond_to?,
-   method_defined? and its kin, is_method_presence_name_query), which answers without running it, is none */
+   method_defined? and its kin, is_method_presence_name_query), which answers without running it, is none; at runs 2
+   neither is an attribute declaration's or a visibility call's argument, which defines or restricts the method */
 int elab_name_spelled(Compiler *c, const char *name, int except, int runs);
 /* is module mod in the ancestors of cls (of its singleton when sg) at p? */
 int elab_mixed_at(Compiler *c, int cls, int sg, int mod, LoadPoint p);
@@ -1124,6 +1157,21 @@ int elab_module_named(Compiler *c, const char *nm);
    supplies a binding (such as an unknown builtin module's constants).
    A lowered read name is searched under its original lexical name. */
 int elab_const_at(Compiler *c, int node, const char *name, LoadPoint p, const LrDef **out);
+/* Is every write of a constant named `name` the program may make d's
+   (elab_const_at's answer): d itself, or a header of d's class (a
+   reopening)? No other write of the name in the source or the tree as it
+   stands, no literal const_set of it, and nothing that may write a constant
+   by a name the source does not spell (elab_consts_by_value). Then a read
+   of `name` that finds d from one scope finds it from any scope that found
+   it once, whenever it runs -- among the program's constants: a builtin's
+   own (Math::PI) is no write, and is the caller's to rule out
+   (elab_scopes_hold_builtin_consts). */
+int elab_const_written_only_by(Compiler *c, const char *name, const LrDef *d);
+/* May a class or module whose body holds node (lexically), or an ancestor
+   of one, hold a builtin's own constants (Math's PI, Process's Status),
+   which neither the record nor elab_const_written_only_by sees? Also 1
+   for a singleton class's body or a header the record does not place. */
+int elab_scopes_hold_builtin_consts(Compiler *c, int node);
 /* Whether a definite write of flat name completes before p: ELAB_YES;
    no possible earlier write: ELAB_NO; an uncertain one: ELAB_UNKNOWN. */
 int elab_const_slot_present_at(Compiler *c, const char *name, LoadPoint p);
@@ -1322,6 +1370,9 @@ void elab_absent_aliases(Compiler *c);
    caller frees the array. Any other accessor of a history no def is in
    stays its class's slot or field alone. */
 ElabEntry *elab_replaced_attrs(Compiler *c, int *n);
+/* Method-body alias / alias_method versions (LrDef.body > 0) whose target resolved to a fixed
+   program method and whose scope is not yet linked; *n of them, caller frees the array. */
+ElabEntry *elab_body_aliases(Compiler *c, int *n);
 /* ...is entry e of them one of a history that mixes accessors and defs (a
    def replaces it: Scope.attr_version), not a body's accessor alone, whose
    method is the name's own? */
@@ -1578,12 +1629,20 @@ int hash_enum_redispatch(Compiler *c, int id);
 int an_reopen_owner(Compiler *c, int id, int cn);   /* a builtin class reopen's method of the call's name, or -1 */
 int range_lit_float_end(Compiler *c, int recv);   /* (1..5.5): the Float end node, else -1 */
 int range_lit_endless(Compiler *c, int recv);     /* (1..): an endless literal with a begin */
+int range_lit_endless_each(Compiler *c, int recv); /* ... or an Integer begin up to Float::INFINITY, for Range#each */
+int range_lit_int_end(Compiler *c, int recv);      /* a literal with an Integer end: a walk of it stops inside the word */
 int reduce_tail_from_acc(Compiler *c, int tail, const char *accp, TyKind seed);
 
 /* True if `node` (a block body / statements subtree) contains a top-level
    `break` that binds to the enclosing block -- i.e. not captured by a nested
    loop or block-bearing call. */
 int block_has_top_break(Compiler *c, int node);
+/* A `break v` that leaves the loop whose body (or predicate) is `root`. */
+int loop_has_valued_break(Compiler *c, int root);
+int loop_answers_nil(Compiler *c, int v);
+/* A rescue modifier's nil-typed try that answers its nil on some path
+   (analyze_infer.c): one of its value positions does. */
+int rescue_try_answers_nil(Compiler *c, int e);
 /* A `while true` / `until false` with no break of its own: it never
    completes normally, so it answers no value. */
 int loop_never_completes(Compiler *c, int node);

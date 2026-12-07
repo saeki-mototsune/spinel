@@ -212,6 +212,10 @@ int emit_vis_cell_write(Compiler *c, int id, Buf *b);
    of a class's body (a bare statement), which tests only the names the call
    plan's cells decide */
 int emit_vis_word_absent(Compiler *c, int id, int decl, Buf *b);
+/* Emit runtime presence check (raising NameError when absent) and version-cell
+   write for a versioned method-body remove_method, undef_method, or `undef`.
+   Returns 1 if handled, 0 otherwise. */
+int emit_body_remove_undef(Compiler *c, int id, Buf *b, int indent, int expr);
 int respond_to_user_defined(Compiler *c, int id, int recv);
 extern const char *const respond_universal[];
 extern const char *const respond_universal_all[]; /* public and private */
@@ -224,6 +228,48 @@ int reopened_owns(Compiler *c, int id, const char *cls, const char *name);
 int bool_side_responds(Compiler *c, int id, const char *qm, int include_all, int foldable, int *ta, int *fa);
 int private_answer_overridden(Compiler *c, const char *qm, TyKind rt);
 int refl_md_dynamic_used(Compiler *c);
+/* An undef_method or remove_method a class method runs on self with a name the run gives (codegen_call_class.c):
+   the call (1 an undef, 2 a remove), whether the program has one, the run's side (the edit log and the
+   method_defined? table's reader of it, written after sp_class_ancestors), and the call's code (0 where it is none
+   of them) */
+enum { DEDIT_UNDEF = 1, DEDIT_REMOVE, DEDIT_VIS, DEDIT_ALIAS, DEDIT_SDEF };
+int dedit_edit_call(Compiler *c, int id);
+int dedit_edit_used(Compiler *c);
+/* is call id the `singleton_class` a define_method by a run-time name is called on (DEDIT_SDEF)? */
+int dedit_sdef_receiver(Compiler *c, int id);
+/* the call cplan_feature_why asks as master did, ignoring the log's edit (dedit_refuse_unsupported) */
+extern int g_dedit_send_refusal;
+void emit_dedit_runtime(Compiler *c, Buf *b);
+int emit_dedit_undef(Compiler *c, int id, Buf *b);
+/* ...the sites it reaches: whether the program has one (read where the code
+   is written), a guarded method's entry check (spliced: into a call, which
+   cannot hand a removed method's call on), an observer call that reads the
+   log (0 where call id is none), and sp_dedit_supported, written after the
+   program's code */
+int dedit_on(Compiler *c);
+void emit_dedit_entry(Compiler *c, const Scope *s, const char *self, int spliced, Buf *b);
+int emit_dedit_observer(Compiler *c, int id, Buf *b);
+/* ...a call from outside a visibility edit may close, which checks the log ahead of the call (0 where call id is
+   none), and whether a call is one CRuby lets reach a private or protected method (self's, a send's) */
+int emit_dedit_site(Compiler *c, int id, Buf *b);
+/* the call emit_dedit_site emits as a public one's, where the log opened its method (-1 outside that arm): its
+   target is the method itself, which the lookup answers without its visibility, not the plan's entry that tests
+   the declared one */
+extern int g_dedit_open;
+int dedit_call_vis_exempt(const NodeTable *nt, int id);
+/* may a call of name nm be refused for its visibility on some class (a private or protected declaration, an undef,
+   an alias of it)? */
+int dedit_vis_name_closed(Compiler *c, const char *nm);
+/* ...the check of a call from outside whose body is spliced with its block, on the receiver self (a program
+   object's pointer), after its arguments are bound */
+void emit_dedit_inline_site(Compiler *c, int id, const char *self, Buf *b);
+/* an alias by literal names in a class body, where the log may have given the old name a visibility (0 where the
+   program has no visibility edit) */
+int emit_dedit_alias_copy(Compiler *c, int id, Buf *b, int indent);
+/* a def in a class body, where the log may hold an entry of its name on the class (0 where the program has no
+   run-time edit) */
+int emit_dedit_redef(Compiler *c, int id, Buf *b, int indent);
+void emit_dedit_late(Compiler *c, Buf *b);
 /* The version cells the method_defined? table's guarded rows read, each
    passed to keep: none where the table is not written (ver_cells_settle) */
 void refl_md_table_cells(Compiler *c, void (*keep)(Compiler *, const char *));
@@ -249,7 +295,8 @@ void ffi_check_buffer_bounds(Compiler *c, int id, int arg, const char *kind, int
 int emit_cmethod_setter_assign(Compiler *c, int id, Buf *b);
 int ctor_alloc_decl(Compiler *c, int cid, const char *rtid, Buf *b);
 char *ctor_self_text(Compiler *c, int cid, int initm, int t);
-int ctor_new_runs(Compiler *c, int cid, int initm);
+int ctor_site_allocates(Compiler *c, int id, int ci, int initm);
+int emit_ctor_site_alloc(Compiler *c, int id, int ci, int argsn, const char *rtid, Buf *b);
 void ctor_arity_add(CtorArityArms *g, int ci, const char *msg);
 void ctor_arity_emit(CtorArityArms *g, Buf *b);
 int ctor_arity_error(Compiler *c, int ci, int initm, int argc, char *msg, size_t n);
@@ -298,7 +345,7 @@ void emit_class_value_key(Compiler *c, int recv, const char *val, Buf *b);
    printf (`KEY == k`); every read of a class value's id against the
    program's classes goes through one of the two */
 const char *class_value_key(Compiler *c, int recv, const char *val, char *out, size_t n);
-void emit_ctor_arm_case(Compiler *c, int ci, int initm, int rt2, int self_t, const char *pre, const char *args, int given,
+void emit_ctor_arm_case(Compiler *c, int id, int ci, int initm, int rt2, int self_t, const char *pre, const char *args, int given,
                         const char *rtid, Buf *b);
 void struct_nil_fill_stmts(Compiler *c, int ci, int given, const char *obj, Buf *out);
 void emit_ctor_arm_param(Compiler *c, Scope *is, int j, const ArgLayout *L, const int *atmp, Buf *pdpre, Buf *out);
@@ -307,6 +354,8 @@ int emit_ctor_splice_arm(Compiler *c, int id, int ci, int rt2, const char *rtid,
 void emit_exc_msg_arg(Compiler *c, int arg, Buf *b);
 void emit_exc_new_msg(Compiler *c, const char *cn, int arg, Buf *b);
 int emit_exc_sub_new_arm(Compiler *c, int id, int ci, int argc, const int *atmp, int rt2, Buf *b);
+/* ...and a String subclass with no initialize of its own: String's new, then a blank instance takes it */
+int emit_strsub_new_arm(Compiler *c, int id, int ci, int argc, const char *pre, const char *argv_txt, int kw, int rt2, Buf *b);
 /* A program's reopening of a builtin exception above SystemCallError (StandardError#initialize
    and up): CRuby's syserr_initialize builds the errno message and then calls super with it, so
    the reopening runs on the BUILT message whatever arguments the call gave. syserr_reinit_initialize

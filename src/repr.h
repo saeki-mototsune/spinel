@@ -24,7 +24,7 @@ typedef enum {
   RK_BOXED      /* an sp_RbVal */
 } ReprKind;
 
-typedef struct {
+typedef struct Repr {
   TyKind ty;              /* the node's or slot's type as inferred */
   TyKind as_ty;           /* the type it is stored as (comp_ntype for a node:
                              the handle under a strbuf mark or demand) */
@@ -47,8 +47,7 @@ typedef struct {
                              String, Array, Hash or IO the nil fact
                              (analyze_nil.c, #7444) says may be; any other
                              pointer whose NULL is its nil */
-  unsigned handle:1;      /* a read or slot that yields the shared String handle */
-  unsigned read_raw:1;    /* a handle read whose consumer only reads bytes */
+  unsigned handle:1;      /* a slot that holds the shared String handle */
   unsigned dyn_cls:1;     /* an object of a class with subclasses: its box
                              reads the class id from the object */
   unsigned exc:1;         /* held as an sp_Exception, or as a user exception
@@ -175,6 +174,8 @@ void repr_seal(Compiler *c);
 /* The scalar kind of an sp_oint / sp_ofloat value, or TY_UNKNOWN when
    its representation has no nil beside a scalar. */
 TyKind repr_opt_kind(const Compiler *c, int node);
+/* Whether node has an sp_oint / sp_ofloat form of its own (including a nil literal). */
+int repr_has_opt(const Compiler *c, int node);
 /* Whether an Integer or Float node's box has to read its nil (emit_boxed's
    sp_box_oint / sp_box_ofloat): the node has an sp_oint form of its own. */
 int repr_nil_scalar(const Compiler *c, int node, TyKind t);
@@ -206,7 +207,6 @@ typedef enum {
   RF_NULLABLE_DYN,  /* a pointer whose class id is read from the object */
   RF_VOBJ,          /* a value-type object, boxed by copy */
   RF_STRBUF_HANDLE, /* the shared String's existing handle */
-  RF_STRBUF_FRESH,  /* a fresh handle around a String value */
   RF_PTR_ARRAY,     /* a nested table or object array, stamped */
   RF_YIELD,         /* a yield lowered to a proc call answering boxed */
   RF_SPECIAL,       /* a shape-specific box: a splat, an empty literal,

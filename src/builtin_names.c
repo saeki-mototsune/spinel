@@ -215,6 +215,12 @@ int is_at_exit_name(const char *n) {
   return n && sp_streq(n, "at_exit");
 }
 
+/* Enumerator.new: its block is the Enumerator's generator, which hands its
+   values out through the yielder and whose own value is thrown away */
+int is_enumerator_generator(const char *recv, const char *n) {
+  return recv && n && sp_streq(recv, "Enumerator") && sp_streq(n, "new");
+}
+
 /* A call whose block the program keeps to run later, not before the call
    answers: a Proc or lambda made of it (`proc`, `lambda`, `Proc.new`), a
    method body (`define_method`, `define_singleton_method`), code run on its
@@ -226,7 +232,7 @@ int is_deferred_block_call(const char *recv, const char *n) {
   if (is_proc_constructor(n) || is_define_method_name(n) || is_define_singleton_method_name(n) ||
       is_at_exit_name(n) || is_async_code_entry(recv, n)) return 1;
   if (!recv) return 0;
-  return ((sp_streq(recv, "Proc") || sp_streq(recv, "Enumerator")) && sp_streq(n, "new")) ||
+  return (sp_streq(recv, "Proc") && sp_streq(n, "new")) || is_enumerator_generator(recv, n) ||
          (sp_streq(recv, "ObjectSpace") && sp_streq(n, "define_finalizer"));
 }
 
@@ -1017,8 +1023,12 @@ int is_const_set_name(const char *n) {
   return sp_streq(n, "const_set");
 }
 
+int is_const_defined_name(const char *n) {
+  return n && sp_streq(n, "const_defined?");
+}
+
 int is_const_query_name(const char *n) {
-  return sp_streq(n, "const_get") || sp_streq(n, "const_defined?") || sp_streq(n, "const_source_location");
+  return sp_streq(n, "const_get") || is_const_defined_name(n) || sp_streq(n, "const_source_location");
 }
 
 int is_constants_list_name(const char *n) {
@@ -1039,6 +1049,12 @@ int is_const_added_name(const char *n) {
    method_undefined and their singleton kin, const_added */
 int is_definition_hook_name(const char *n) {
   return is_module_hook_name(n) || is_basic_object_hook_name(n);
+}
+
+/* deconstruct deconstruct_keys: what a case/in pattern calls on the value it
+   matches, with no call of the program's */
+int is_pattern_protocol_name(const char *n) {
+  return sp_streq(n, "deconstruct") || sp_streq(n, "deconstruct_keys");
 }
 
 /* ...the ones Class and Module define: their methods stand before Object's,
@@ -1978,8 +1994,8 @@ int builtin_comparable_owns(const char *cls, const char *m) {
    serve yet, whose capture stays the NameError it was: the wrapper's body
    call found no method (chunk, grep, grep_v, tally, and a Hash's
    collect_concat, drop_while, minmax_by and take_while), did not compile
-   (each_with_object) or was refused (lazy), and chunk_while, slice_when,
-   cycle and sum were not tried. */
+   (each_with_object) or was refused (lazy), and cycle's raises
+   NoMethodError. */
 static const struct { const char *m; int a; } sp_enumerable_arity_tbl[] = {
   { "all?", -1 }, { "any?", -1 }, { "chain", -1 }, { "collect", 0 }, { "compact", 0 }, { "count", -1 },
   { "detect", -1 }, { "drop", 1 }, { "each_cons", 1 }, { "each_entry", -1 }, { "each_slice", 1 },
@@ -1988,7 +2004,8 @@ static const struct { const char *m; int a; } sp_enumerable_arity_tbl[] = {
   { "inject", -1 }, { "map", 0 }, { "max", -1 }, { "max_by", -1 }, { "member?", 1 }, { "min", -1 }, { "min_by", -1 },
   { "minmax", 0 }, { "none?", -1 }, { "one?", -1 }, { "partition", 0 }, { "reduce", -1 }, { "reject", 0 },
   { "reverse_each", -1 }, { "select", 0 }, { "slice_after", -1 }, { "slice_before", -1 }, { "sort", 0 },
-  { "sort_by", 0 }, { "take", 1 }, { "to_a", -1 }, { "to_h", -1 }, { "to_set", -1 }, { "uniq", 0 }, { "zip", -1 },
+  { "sort_by", 0 }, { "sum", -1 }, { "take", 1 }, { "to_a", -1 }, { "to_h", -1 }, { "to_set", -1 }, { "uniq", 0 }, { "zip", -1 },
+  { "chunk_while", 0 }, { "slice_when", 0 },
   { NULL, 0 } };
 
 /* Method#arity of one of Enumerable's own methods */
@@ -2056,6 +2073,9 @@ int is_symbol_exception_accessor(const char *n) {
 }
 
 int is_boxed_self_class_name(const char *name) {
+  /* (a Range's too, where a Range of another kind reaches the reopening's methods) */
+  extern int g_range_self_boxed;
+  if (g_range_self_boxed && name && sp_streq(name, "Range")) return 1;
   return name && (sp_streq(name, "Object") || sp_streq(name, "Numeric") ||
                   sp_streq(name, "Array") || sp_streq(name, "Hash"));
 }
@@ -3073,6 +3093,7 @@ const char *builtin_enumerator_flag_field(const char *cls) {
   if (!cls) return NULL;
   if (strcmp(cls, "Enumerator::Chain") == 0) return "is_chain";
   if (strcmp(cls, "Enumerator::Product") == 0) return "is_product";
+  if (strcmp(cls, "Enumerator::ArithmeticSequence") == 0) return "is_aseq";
   return NULL;
 }
 
@@ -3908,7 +3929,8 @@ int is_enum_item_helper(const char *n) { return n && sp_streq(n, "__enum_item");
 /* The receiverless calls the compiler writes for itself and codegen emits by name (no Kernel row holds them) */
 int is_codegen_intrinsic_name(const char *n) {
   return is_enum_helper_name(n) || (n && (sp_streq(n, "__exc_class") || sp_streq(n, "__rself_bound") ||
-                                       sp_streq(n, "__enum_chain") || sp_streq(n, "__enum_chain_of")));
+                                       sp_streq(n, "__enum_chain") || sp_streq(n, "__enum_chain_of") ||
+                                       sp_streq(n, "__aseq_step")));
 }
 /* The calls by which a method body changes what the load record holds:
    ones that define, undefine or set methods, constants or variables, mix
