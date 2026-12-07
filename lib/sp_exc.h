@@ -90,11 +90,17 @@ extern void (*sp_user_exc_ivinit_fn)(void *);
 /* Copies the ivars the runtime's map holds for one exception onto another
    (Exception#exception(msg) is a copy), once the program can write one. */
 extern void (*sp_exc_bivar_copy_fn)(void *from, void *to);
+/* The ivar named ivar (with its @) of an exception, where the program can
+   set it: a field of its class of the program's, or the runtime's map
+   (instance_variable_set). 1 with its value in *out, 0 where it is not
+   set. LoadError#path reads @path through it. */
+extern int (*sp_exc_ivar_get_fn)(void *e, const char *ivar, sp_RbVal *out);
 /* The modules a class includes, NULL-terminated, or NULL for none. Ruby's type
    hierarchy is not a chain -- `rescue IO::WaitReadable` and `e.is_a?(Retryable)`
    both ask about a MODULE, which a single-parent walk cannot answer. Same shape
    as the parent hook: a builtin table plus a per-program hook. */
 extern const char *const *(*sp_user_exc_modules_fn)(const char *);
+extern int (*sp_user_exc_mod_match_fn)(const char *, const char *);
 const char *const *sp_exc_modules_of_name(const char *cls);
 /* CRuby aliases some exception classes to one object (Errno::EWOULDBLOCK IS
    Errno::EAGAIN). Names cannot express identity, so both sides of a match are

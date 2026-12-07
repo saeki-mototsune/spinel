@@ -725,7 +725,7 @@ int emit_call_file_dir_time_arms(Compiler *c, int id, Buf *b, const NodeTable *n
       if (csep >= 0 || (chomp.p && !sp_streq(chomp.p, "0") && !sp_streq(chomp.p, "1"))) {
         buf_puts(b, "sp_file_readlines_sep(");
         emit_path_expr(c, argv[0], b); buf_puts(b, ", ");
-        if (csep >= 0) emit_str_expr(c, csep, b); else buf_puts(b, "\"\\n\"");
+        if (csep >= 0) emit_str_expr(c, csep, b); else buf_puts(b, g_writes_rs ? "sp_rs_default()" : "\"\\n\"");
         buf_printf(b, ", %s)", chomp.p ? chomp.p : "0");
         free(chomp.p); return 1;
       }
@@ -1560,6 +1560,12 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
 
   /* Process module methods */
   if (rcore == CORE_PROCESS) {
+    if (sp_streq(name, "__sp_fork_pid") && argc == 0) { buf_puts(b, "((sp_int)sp_kernel_fork_pid())"); return 1; }
+    if (sp_streq(name, "__sp_fork_result") && argc == 2) {
+      buf_puts(b, "sp_kernel_fork_result("); emit_boxed(c, argv[0], b);
+      buf_puts(b, ", "); emit_expr(c, argv[1], b); buf_puts(b, ")");
+      return 1;
+    }
     if (sp_streq(name, "pid") && argc == 0) { buf_puts(b, "((sp_int)getpid())"); return 1; }
     if (sp_streq(name, "times") && argc == 0) { buf_puts(b, "sp_process_times()"); return 1; }
     if (sp_streq(name, "ppid") && argc == 0) { buf_puts(b, "sp_process_ppid()"); return 1; }
@@ -2069,7 +2075,7 @@ int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable 
       } }
     if (tcn && (sp_streq(tcn, "IO") || sp_streq(tcn, "File")) && sp_streq(name, "popen")) {
       int ioc = comp_core_class(c, builtin_core_class_slot(tcn));
-      if (ioc < 0 || call_target(c, id, ioc, name, CT_CMETHOD, NULL) < 0) {
+      if (ioc < 0 || cplan_cmethod_target(c, id, ioc, name, 0) < 0) {
         unsupported_feature(c, id, "IO.popen is not supported (Open3.capture2 / capture3 or Process.spawn cover its uses)");
         buf_puts(b, "sp_box_nil()");
         return 1;
@@ -2115,7 +2121,7 @@ int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable 
     if (tcn && sp_feature_required("socket") && sp_streq(name, "getaddress") && argc == 1 &&
         (sp_streq(tcn, "IPSocket") || sp_streq(tcn, "TCPSocket") || sp_streq(tcn, "UDPSocket"))) {
       int skc = comp_core_class(c, builtin_core_class_slot(tcn));
-      if (skc < 0 || call_target(c, id, skc, name, CT_CMETHOD, NULL) < 0) {
+      if (skc < 0 || cplan_cmethod_target(c, id, skc, name, 0) < 0) {
         buf_puts(b, "sp_sock_getaddress(");
         emit_str_expr(c, argv[0], b);
         buf_puts(b, ")");
@@ -2129,7 +2135,7 @@ int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable 
         ((sp_streq(name, "do_not_reverse_lookup") && argc == 0) ||
          (sp_streq(name, "do_not_reverse_lookup=") && argc == 1))) {
       int skc = comp_core_class(c, builtin_core_class_slot(tcn));
-      if (skc < 0 || call_target(c, id, skc, name, CT_CMETHOD, NULL) < 0) {
+      if (skc < 0 || cplan_cmethod_target(c, id, skc, name, 0) < 0) {
         if (argc == 0) { buf_puts(b, "sp_sock_dnrl_default"); return 1; }
         int tv = ++g_tmp;
         buf_printf(b, "({ sp_RbVal _t%d = ", tv);
@@ -2145,7 +2151,7 @@ int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable 
     if (tcn && sp_feature_required("socket") && io_family_name(tcn) && !is_io_class_name(tcn) &&
         sp_streq(name, "for_fd") && argc == 1) {
       int skc = comp_core_class(c, builtin_core_class_slot(tcn));
-      if (skc < 0 || call_target(c, id, skc, name, CT_CMETHOD, NULL) < 0) {
+      if (skc < 0 || cplan_cmethod_target(c, id, skc, name, 0) < 0) {
         int kind = sp_streq(tcn, "TCPServer") ? 1 : sp_streq(tcn, "TCPSocket") ? 2 :
                    sp_streq(tcn, "UDPSocket") ? 3 : sp_streq(tcn, "UNIXServer") ? 4 :
                    sp_streq(tcn, "UNIXSocket") ? 5 : 0;
@@ -2160,7 +2166,7 @@ int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable 
     if (tcn && sp_streq(tcn, "UNIXSocket") && sp_feature_required("socket") &&
         is_socket_pair_alias(name) && argc <= 2 && nt_ref(nt, id, "block") < 0) {
       int skc = comp_core_class(c, builtin_core_class_slot(tcn));
-      if (skc < 0 || call_target(c, id, skc, name, CT_CMETHOD, NULL) < 0) {
+      if (skc < 0 || cplan_cmethod_target(c, id, skc, name, 0) < 0) {
         emit_sock_pair(c, -1, argc >= 1 ? argv[0] : -1, argc >= 2 ? argv[1] : -1, 1, b);
         return 1;
       }
@@ -2569,6 +2575,21 @@ int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable 
     if (tcn && sp_streq(tcn, "Thread") && sp_streq(name, "pass") && argc == 0) {
       /* Thread.pass yields the scheduler and evaluates to nil. */
       buf_puts(b, "(sp_Thread_pass(), sp_box_nil())"); return 1;
+    }
+    /* Thread.handle_interrupt(mask) { }: the block, lifted, runs with the
+       mask held on the running fiber (sp_Thread_handle_interrupt_proc) */
+    if (tcn && sp_streq(tcn, "Thread") && sp_streq(name, "handle_interrupt") && argc == 1 && nt_ref(nt, id, "block") >= 0) {
+      int cblk = resolve_forwarded_block(c, nt_ref(nt, id, "block"));
+      int bt = cblk >= 0 ? hoist_block_proc(c, cblk) : -1;
+      if (bt < 0) unsupported(c, id, "Thread.handle_interrupt block form");
+      buf_puts(b, "sp_Thread_handle_interrupt_proc("); emit_boxed(c, argv[0], b);
+      buf_printf(b, ", _t%d)", bt);
+      return 1;
+    }
+    if (tcn && sp_streq(tcn, "Thread") && sp_streq(name, "pending_interrupt?") && argc <= 1) {
+      if (argc == 0) { buf_puts(b, "sp_Thread_pending_interrupt_p(0, sp_box_nil())"); return 1; }
+      buf_puts(b, "sp_Thread_pending_interrupt_p(1, "); emit_boxed(c, argv[0], b); buf_puts(b, ")");
+      return 1;
     }
     if (tcn && sp_streq(tcn, "Thread") && sp_streq(name, "stop") && argc == 0) {
       /* Thread.stop sleeps until #wakeup and evaluates to nil. */

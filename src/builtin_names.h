@@ -397,12 +397,15 @@ int is_constant_or_object_reflection(const char *n);
    constant by a name it computes, or an object past the reads the program's syntax shows */
 int is_const_reaching_name(const char *n);
 int is_const_set_name(const char *n); /* const_set */
+int is_const_defined_name(const char *n); /* const_defined? */
 int is_const_query_name(const char *n); /* const_get const_defined? const_source_location */
 int is_constants_list_name(const char *n); /* constants */
 int is_autoload_query_name(const char *n); /* autoload? */
 int is_stmt_output_name(const char *n); /* puts print p */
 int is_class_body_acting_name(const char *n); /* output, raise, exit and the like */
 int is_definition_hook_name(const char *n); /* inherited included extended prepended method_added method_removed method_undefined their singleton forms const_added */
+int is_enumerator_generator(const char *recv, const char *n); /* Enumerator.new: a generator block, whose value is thrown away */
+int is_pattern_protocol_name(const char *n); /* deconstruct deconstruct_keys: what a case/in pattern calls */
 int is_module_hook_name(const char *n); /* ...Class's and Module's: all but the singleton forms */
 int is_basic_object_hook_name(const char *n); /* ...BasicObject's: singleton_method_added singleton_method_removed singleton_method_undefined */
 int is_const_added_name(const char *n); /* const_added */

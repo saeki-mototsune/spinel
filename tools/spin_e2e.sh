@@ -112,10 +112,10 @@ mv spin.toml.orig spin.toml
 # `spin build -- -c` used to write C SOURCE over build/bin/<target>, keep its
 # executable bit and exit 0, so nothing said the binary was gone.
 "$SPIN" build >/dev/null 2>&1 || fail "build before emit-only check: exited non-zero"
-before=$(head -c 4 build/bin/app | od -An -c | tr -d ' \n')
+before=$(od -An -c -N 4 build/bin/app | tr -d ' \n')
 "$SPIN" build -- -c >/dev/null 2>&1 && fail "build -- -c: exited zero"
 [ -f build/bin/app ] || fail "build -- -c: removed the binary"
-after=$(head -c 4 build/bin/app | od -An -c | tr -d ' \n')
+after=$(od -An -c -N 4 build/bin/app | tr -d ' \n')
 expect "build -- -c leaves the binary" "$before" "$after"
 "$SPIN" clean >/dev/null
 
@@ -320,6 +320,70 @@ case "$out" in *"ok   stale_test.rb"*) fail "broken build still reported ok" ;; 
 if [ "$status" = "0" ]; then fail "broken build exited 0"; fi
 rm -f test/stale_test.rb test/stale_test.rb.expected
 
+# a test that exits non-zero fails although its output is the snapshot;
+# `spin test` read the output and dropped the exit status
+printf 'puts "first"\nexit 3\n' > test/status_test.rb
+printf 'first\n' > test/status_test.rb.expected
+out=$("$SPIN" test status_test.rb 2>&1) && fail "test exiting 3 with the snapshot's output: spin test exited 0"
+expect "test (exit status 3)" "0/1 passed" "$(printf '%s\n' "$out" | tail -1)"
+case "$out" in *"FAIL status_test.rb (exit status 3)"*) ;; *) fail "exit status 3: no status in the FAIL line" ;; esac
+case "$out" in *"--- expected"*) fail "exit status 3: printed a diff of equal output" ;; esac
+printf 'puts "second"\nexit 3\n' > test/status_test.rb
+out=$("$SPIN" test status_test.rb 2>&1) && fail "test exiting 3 with other output: spin test exited 0"
+case "$out" in *"FAIL status_test.rb (exit status 3)"*"--- actual"*) ;; *) fail "exit status 3 with other output: no status or no diff" ;; esac
+printf 'puts "first"\n$stdout.flush\nProcess.kill("KILL", Process.pid)\n' > test/status_test.rb
+out=$("$SPIN" test status_test.rb 2>&1) && fail "test killed by a signal: spin test exited 0"
+# sh runs the test: a shell that forks it exits 137 for the signal
+case "$out" in *"FAIL status_test.rb (signal 9)"*|*"FAIL status_test.rb (exit status 137)"*) ;; *) fail "signal 9: no signal in the FAIL line" ;; esac
+printf 'puts "first"\nexit 0\n' > test/status_test.rb
+expect "test (exit status 0)" "1/1 passed" "$("$SPIN" test status_test.rb 2>&1 | tail -1)"
+rm -f test/status_test.rb test/status_test.rb.expected
+
+# a test that exits 77 is skipped: spin test prints the line the test wrote
+# after the test name, the summary counts the skip apart, and a skip alone
+# leaves the exit status 0
+printf 'puts "needs a server"\nexit 77\n' > test/skip_test.rb
+printf 'served\n' > test/skip_test.rb.expected
+out=$("$SPIN" test skip_test.rb 2>&1) || fail "skip: exited non-zero"
+expect "test (skip)" "0/0 passed, 1 skipped" "$(printf '%s\n' "$out" | tail -1)"
+case "$out" in *"skip skip_test.rb: needs a server"*) ;; *) fail "skip: no skip line" ;; esac
+# with no snapshot, where CRuby exits 77 for the same program
+rm -f test/skip_test.rb.expected
+out=$("$SPIN" test skip_test.rb 2>&1) || fail "skip with no snapshot: exited non-zero"
+expect "test (skip, no snapshot)" "0/0 passed, 1 skipped" "$(printf '%s\n' "$out" | tail -1)"
+# --regen leaves the snapshot of a test that CRuby skips as it was
+printf 'served\n' > test/skip_test.rb.expected
+out=$("$SPIN" test --regen skip_test.rb 2>&1) || fail "regen of a skip: exited non-zero"
+expect "regen (skip)" "skip skip_test.rb: needs a server" "$out"
+expect "regen (skip) snapshot" "served" "$(cat test/skip_test.rb.expected)"
+expect "regen leaves no capture file" "" "$(ls build/test/*.regen 2>/dev/null)"
+# --regen stops where the capture file cannot be written: the snapshot is
+# kept and the message names the test (a user other than root only)
+if [ "$(id -u)" != 0 ]; then
+  chmod 555 build/test
+  out=$("$SPIN" test --regen skip_test.rb 2>&1) && { chmod 755 build/test; fail "regen with build/test read-only exited 0"; }
+  chmod 755 build/test
+  case "$out" in *"cannot capture the output of test/skip_test.rb"*) ;; *) fail "regen read-only: got [$out]" ;; esac
+  expect "regen read-only snapshot" "served" "$(cat test/skip_test.rb.expected)"
+fi
+# output of two lines follows the skip line; empty output leaves the reason out
+printf 'puts "needs a server"\nputs "found none"\nexit 77\n' > test/skip_test.rb
+out=$("$SPIN" test skip_test.rb 2>&1) || fail "skip with two lines: exited non-zero"
+case "$out" in *"skip skip_test.rb
+needs a server
+found none
+0/0 passed, 1 skipped") ;; *) fail "skip with two lines: got [$out]" ;; esac
+printf 'exit 77\n' > test/skip_test.rb
+out=$("$SPIN" test skip_test.rb 2>&1) || fail "skip with empty output: exited non-zero"
+case "$out" in *"skip skip_test.rb
+0/0 passed, 1 skipped") ;; *) fail "skip with empty output: got [$out]" ;; esac
+# a skip beside a failure: the run exits 1 and the ratio leaves the skip out
+printf 'puts "second"\n' > test/status_test.rb
+printf 'first\n' > test/status_test.rb.expected
+out=$("$SPIN" test skip_test.rb status_test.rb 2>&1) && fail "skip beside a failure exited 0"
+expect "test (skip beside a failure)" "0/1 passed, 1 skipped" "$(printf '%s\n' "$out" | tail -1)"
+rm -f test/skip_test.rb test/skip_test.rb.expected test/status_test.rb test/status_test.rb.expected
+
 # a large test/ directory: enumerating ~60 entries allocates enough to GC
 # mid-glob, which swept the unrooted result array (heap corruption before
 # any child spawned, #2178)
@@ -489,6 +553,20 @@ git fetch -q origin
 OUT=$("$SPIN" publish --direct --repo https://example.com/you/spinel-publib 2>&1) \
   && fail "publish without tests must be refused"
 echo "$OUT" | grep -q "publish requires tests" || fail "missing-tests message"
+# a run in which every test skips returns normally, and is not a pass
+printf 'puts "needs a server"\nexit 77\n' > test/skip_only_test.rb
+git add test/skip_only_test.rb
+git -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qm "a test that skips"
+git push -q origin HEAD
+git fetch -q origin
+OUT=$("$SPIN" publish --direct --repo https://example.com/you/spinel-publib 2>&1) \
+  && fail "publish with every test skipped must be refused"
+echo "$OUT" | grep -q "every test skipped" || fail "all-skipped message: got [$OUT]"
+git rm -q test/skip_only_test.rb
+mkdir -p test
+git -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qm "drop the skipping test"
+git push -q origin HEAD
+git fetch -q origin
 printf 'require "publib"\nputs Publib.hi\n' > test/hi_test.rb
 git add test/hi_test.rb
 git -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e commit -qm tests
@@ -1261,7 +1339,9 @@ for host_flag in -Werror= -fmax-errors -fno-show-column -fno-diagnostics-show-ca
     fail "pack: Makefile carries the packer's own $host_flag"
 done
 # the build itself, with PATH holding no spinel and no spin
-( cd build/pack/packer && make -j4 >/dev/null 2>&1 ) || fail "pack: make in the pack"
+# (GNU make: a BSD's make is gmake)
+GMAKE=make; command -v gmake >/dev/null 2>&1 && GMAKE=gmake
+( cd build/pack/packer && $GMAKE -j4 >/dev/null 2>&1 ) || fail "pack: make in the pack"
 OUT=$( cd build/pack/packer && ./packer 2>&1 | tail -2 | tr '\n' '|' )
 expect "pack builds from C alone and answers the same" "$REF" "$OUT"
 
@@ -1277,7 +1357,7 @@ exec ${CC:-cc} "\$@"
 WRAPEOF
 chmod +x "$WORK/wrapcc"
 rm -f "$WORK/wrapcc.log"
-( cd build/pack/packer && make clean >/dev/null 2>&1 && make -j4 CC="$WORK/wrapcc" >/dev/null 2>&1 ) || \
+( cd build/pack/packer && $GMAKE clean >/dev/null 2>&1 && $GMAKE -j4 CC="$WORK/wrapcc" >/dev/null 2>&1 ) || \
   fail "pack: make CC=<other compiler> in the pack"
 [ -s "$WORK/wrapcc.log" ] || fail "pack: Makefile ignored CC"
 OUT2=$( cd build/pack/packer && ./packer 2>&1 | tail -2 | tr '\n' '|' )
@@ -1297,7 +1377,7 @@ for a in "\$@"; do case "\$a" in -lpthread|-pthread) echo "nopthread-cc: unknown
 exec ${CC:-cc} -I"$WORK/nopt/inc" "\$@"
 NOPTEOF
 chmod +x "$WORK/nopt/cc"
-NOPT_OUT=$( cd build/pack/packer && make clean >/dev/null 2>&1; make -j4 CC="$WORK/nopt/cc" 2>&1 || true )
+NOPT_OUT=$( cd build/pack/packer && $GMAKE clean >/dev/null 2>&1; $GMAKE -j4 CC="$WORK/nopt/cc" 2>&1 || true )
 case "$NOPT_OUT" in
   *"uses Thread"*"has no pthread"*) ;;
   *) fail "pack: a threaded pack on a target without pthread did not name the reason: $NOPT_OUT" ;;
@@ -1308,7 +1388,7 @@ cd plainpack
 printf 'puts "plain #{[1, 2, 3].sum}"\n' > bin/plainpack.rb
 "$SPIN" pack >/dev/null 2>&1 || fail "pack: spin pack plainpack"
 grep -q "SP_PTHREAD" build/pack/plainpack/Makefile && fail "pack: an unthreaded pack carries the pthread probe"
-( cd build/pack/plainpack && make -j4 CC="$WORK/nopt/cc" >/dev/null 2>&1 ) || \
+( cd build/pack/plainpack && $GMAKE -j4 CC="$WORK/nopt/cc" >/dev/null 2>&1 ) || \
   fail "pack: an unthreaded pack did not build on a target without pthread"
 expect "an unthreaded pack runs on a target without pthread" "plain 6" "$( cd build/pack/plainpack && ./plainpack 2>&1 )"
 

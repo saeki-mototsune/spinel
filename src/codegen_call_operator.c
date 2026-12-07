@@ -167,7 +167,7 @@ static int poly_cmp_reopen_test(Compiler *c, int id, int recv, const char *v, ch
   for (size_t i = 0; i < sizeof owners / sizeof owners[0]; i++) {
     int k = comp_core_class(c, owners[i].cls);
     if (k < 0) continue;
-    int mi = owners[i].cls == CORE_STRING ? call_target(c, id, k, "<=>", 0, NULL)
+    int mi = owners[i].cls == CORE_STRING ? cplan_core_method(c, id, CORE_STRING, "<=>")
                                           : cplan_implied_target(c, id, recv, k, "<=>", CIT_TABLE, NULL);
     if (mi < 0) continue;
     char one[200];
@@ -193,13 +193,13 @@ static int emit_nil_aware_num_eq(Compiler *c, int id, const char *name, int recv
   TyKind at = ar.as_ty;
   int a_num = oint_kind(at), a_poly = ar.kind == RK_BOXED || at == TY_UNKNOWN;
   if (!a_num && !a_poly) return 0;
-  if (!node_has_oint_form(c, recv) && !(a_num && node_has_oint_form(c, argv[0]))) return 0;
+  if (!repr_has_opt(c, recv) && !(a_num && repr_has_opt(c, argv[0]))) return 0;
   int ne = name[0] == '!';
   int tl = ++g_tmp, tr = ++g_tmp;
   /* against a number literal of the same kind: the flag and the value,
      with no oint built for the literal */
   NodeKind ak = nt_kind(c->nt, argv[0]);
-  if (rt == at && !node_has_oint_form(c, argv[0]) &&
+  if (rt == at && !repr_has_opt(c, argv[0]) &&
       ((rt == TY_INT && ak == NK_IntegerNode) || (rt == TY_FLOAT && ak == NK_FloatNode))) {
     /* an element of an array a loop holds the header of (`flags[i] == 1`):
        below the nil-free length the slot itself is compared with the
@@ -212,7 +212,7 @@ static int emit_nil_aware_num_eq(Compiler *c, int id, const char *name, int recv
     TyKind ert = er >= 0 ? repr_of(c, er).elem : TY_UNKNOWN;
     char hd[48], hl[48], hw[48];
     if (eav && ean == 1 && ert == rt &&
-        (repr_of(c, eav[0]).as_ty == TY_INT || hc_promoted_int(c, eav[0])) && !node_has_oint_form(c, eav[0]) &&
+        (repr_of(c, eav[0]).as_ty == TY_INT || hc_promoted_int(c, eav[0])) && !repr_has_opt(c, eav[0]) &&
         !view_nil_cold(c, er) &&
         hc_array(c, er, rt == TY_FLOAT, hd, hl, hw, sizeof hd)) {
       char hr[48]; hc_read_len(hd, hr, sizeof hr);
@@ -426,7 +426,7 @@ static int emit_isa_runtime_flag_class(Compiler *c, const NodeTable *nt, const c
         builtin_core_class_slot(eq) == CORE_ENUMERATOR) {
       int te = ++g_tmp;
       buf_printf(b, "({ sp_Enumerator *_t%d = ", te); emit_expr(c, recv, b);
-      buf_printf(b, "; (sp_bool)(_t%d && !_t%d->is_chain && !_t%d->is_product); })", te, te, te);
+      buf_printf(b, "; (sp_bool)(_t%d && !_t%d->is_chain && !_t%d->is_product && !_t%d->is_aseq); })", te, te, te, te);
       return 1;
     }
   }
@@ -443,7 +443,7 @@ static int emit_isa_runtime_flag_class(Compiler *c, const NodeTable *nt, const c
    where the box was expected. */
 static int kind_query_overridden(Compiler *c, int id, const char *name) {
   for (int k = 0; k < c->nclasses; k++)
-    if (!is_builtin_reopen(c->classes[k].name) && call_target(c, id, k, name, 0, NULL) >= 0) return 1;
+    if (!is_builtin_reopen(c->classes[k].name) && cplan_has_method(c, id, k, name, 0)) return 1;
   return 0;
 }
 /* Is kind query `id` on a boxed receiver the general dispatch's? When a
@@ -570,6 +570,15 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
       if (a0r.big) { buf_puts(b, "sp_bigint_shift_count("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
       else emit_int_expr(c, argv[0], b);
       buf_printf(b, "; sp_bigint_%s(_t%d, _t%d); })", sp_streq(name, "<<") ? "shl" : "shr", tbl, tbr);
+    }
+    else if (a0r.kind == RK_BOXED && !a0r.big) {
+      /* a boxed operand may be a program object (its #coerce answers the
+         pair), a Rational or a Complex: the boxed operator, as on the
+         Integer path. sp_poly_as_bigint read such an object as 0. */
+      buf_printf(b, "({ sp_Bigint *_t%d = ", tbl); emit_expr(c, recv, b);
+      buf_printf(b, "; SP_GC_ROOT(_t%d); sp_RbVal _t%d = ", tbl, tbr); emit_boxed(c, argv[0], b);
+      buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_poly_as_bigint(sp_poly_bitop(sp_box_bigint(_t%d), _t%d, %d)); })",
+                 tbr, tbl, tbr, name[0] == '&' ? 0 : name[0] == '|' ? 1 : 2);
     }
     else {
       const char *fn = sp_streq(name, "&") ? "and" : sp_streq(name, "|") ? "or" : "xor";
@@ -1060,7 +1069,7 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
        nil. User objects fall through to their own #<=> dispatch. A nullable
        Integer or Float receiver against nil is the exception: with its nil
        flag set it is nil, and nil <=> nil is 0. */
-    if ((ty_is_int_or_float(lrt)) && lat == TY_NIL && call_returns_nullable_int(c, recv)) {
+    if ((ty_is_int_or_float(lrt)) && lat == TY_NIL && repr_has_opt(c, recv)) {
       char ref[24];
       oint_unwrap_open(c, id, TY_INT, b);
       buf_puts(b, "({ "); emit_sentinel_bind(c, lrt, recv, ref, sizeof ref, b);
@@ -1321,7 +1330,7 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
        Set#< aliased to proper_subset?): dispatch to the user method. */
     if (ty_is_object(rt)) {
       int cid5 = ty_object_class(rt);
-      if (call_target(c, id, cid5, name, 0, NULL) >= 0) {
+      if (cplan_has_method(c, id, cid5, name, 0)) {
         Buf selfb = emit_cmp_self(c, recv, rt, NULL);
         emit_dispatch(c, cid5, name, selfb.p, nt_ref(nt, id, "arguments"), -1, b);
         free(selfb.p);
@@ -1333,7 +1342,7 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
        has no method */
     if (ty_is_object(rt)) {
       int cid4 = ty_object_class(rt);
-      if (call_target(c, id, cid4, name, 0, NULL) < 0 &&
+      if (!cplan_has_method(c, id, cid4, name, 0) &&
           cplan_implied_target(c, id, recv, cid4, "<=>", 0, NULL) >= 0 && class_is_comparable(c, cid4)) {
         if (user_cmp_invalid_ret(c, id, recv, cid4) != TY_UNKNOWN)
           unsupported_feature(c, id, "Comparable operator on an object whose #<=> returns a non-Integer (protocol requires Integer or nil)");
@@ -1359,7 +1368,7 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
     /* an object whose class has no such method and no Comparable to supply
        it (a `<=>` alone gives none): CRuby's NoMethodError, raised once the
        argument has run */
-    if (ty_is_object(rt) && call_target(c, id, ty_object_class(rt), name, 0, NULL) < 0) {
+    if (ty_is_object(rt) && !cplan_has_method(c, id, ty_object_class(rt), name, 0)) {
       int tv = hoist_boxed_rooted(c, recv);
       buf_puts(b, "({ (void)(");
       emit_expr_for_effect(c, argv[0], b);
@@ -1439,7 +1448,7 @@ int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
        String slot holds nil as NULL and answers the same way. */
     if (emit_scalar_class_test(c, recv, eff_rt, kcn, kcls,
                                sp_streq(name, "instance_of?"), b)) return 1;
-    if (yes >= 0 && oint_kind(eff_rt) && node_has_oint_form(c, recv)) {
+    if (yes >= 0 && oint_kind(eff_rt) && repr_has_opt(c, recv)) {
       /* a number that can be nil: nil's own answer where it is one
          (`Integer === nil` false, `nil.is_a?(Object)` true) */
       int nilyes = ty_matches_class(c, TY_NIL, kcn, kcls, sp_streq(name, "instance_of?"));
@@ -1689,7 +1698,7 @@ static int emit_poly_reopened_binop(Compiler *c, int id, const char *name, int r
     int k = comp_core_class(c, cn[i]);
     if (k < 0 || !class_is_prim_reopen(c, k)) continue;
     MethodLookup ml = { .def_class = -1 };
-    int mi = call_target(c, id, k, name, 0, &ml);
+    int mi = cplan_method_target(c, id, k, name, 0, &ml);
     if (mi < 0 || ml.def_class != k || c->scopes[mi].nparams != 1 || c->scopes[mi].rest_idx >= 0) continue;
     mis[i] = mi;
   }
@@ -1811,7 +1820,7 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
         buf_printf(b, "({ sp_String *_t%d = SP_STR_HDL(%s); sp_String_set_bin(_t%d, (&(\"\\xff\")[1]));",
                    tC2, srefC.p, tC2);
         free(srefC.p);
-        if (repr_of(c, id).handle || native_handle_wanted(c, id)) buf_printf(b, " _t%d; })", tC2);
+        if (native_handle_wanted(c, id)) buf_printf(b, " _t%d; })", tC2);
         else buf_printf(b, " sp_strbuf_read(_t%d); })", tC2);
         return 1;
       } }
@@ -1894,7 +1903,7 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
       /* +@ is the receiver itself: a value that can be nil passes through
          as its oint where the call's consumer takes one (unwrapped, nil's
          TypeError, otherwise) */
-      if (name[0] == '+' && (ty_is_int_or_float(rt)) && node_has_oint_form(c, recv)) {
+      if (name[0] == '+' && (ty_is_int_or_float(rt)) && repr_has_opt(c, recv)) {
         oint_unwrap_open(c, id, rt, b); emit_oint_expr(c, recv, rt, b); oint_unwrap_close(c, id, b);
       }
       /* a nullable Integer or Float slot's nil has no -@ */
@@ -1919,7 +1928,12 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
   if (recv >= 0 && sp_streq(name, "default_proc=") && argc == 1 &&
       (repr_hash_is(hrr, TY_STRING, TY_POLY) || repr_hash_is(hrr, TY_SYMBOL, TY_POLY) ||
        repr_hash_is(hrr, TY_POLY, TY_POLY)) &&
-      repr_of(c, argv[0]).as_ty == TY_PROC) {
+      (repr_of(c, argv[0]).as_ty == TY_PROC || repr_of(c, argv[0]).as_ty == TY_POLY ||
+       repr_of(c, argv[0]).kind == RK_BOXED)) {
+    /* a value that is not statically a Proc (nil, or a Proc among other
+       classes): nil clears the default proc, a Proc (or Method) installs,
+       anything else is CRuby's TypeError */
+    int dp_boxed = repr_of(c, argv[0]).as_ty != TY_PROC;
     TyKind hrt = hrr.as_ty;
     const char *hn2 = ty_hash_cname(hrt);
     const char *keyct = hrr.key == TY_SYMBOL ? "sp_sym"
@@ -1938,8 +1952,13 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
       dn2, hn2, keyct, kbox, hash_box_cls(hrt));
     int th2 = ++g_tmp, tp2 = ++g_tmp;
     buf_printf(b, "({ sp_%sHash *_t%d = ", hn2, th2); emit_expr(c, recv, b);
-    buf_printf(b, "; sp_Proc *_t%d = ", tp2); emit_expr(c, argv[0], b);
-    buf_printf(b, "; if (_t%d && sp_gc_is_frozen(_t%d)) sp_raise_frozen_hash_at(_t%d, %s);",
+    int tv2 = ++g_tmp;
+    if (dp_boxed) {
+      buf_printf(b, "; sp_RbVal _t%d = ", tv2); emit_boxed(c, argv[0], b);
+      buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_Proc *_t%d = sp_poly_default_proc_arg(_t%d", tv2, tp2, tv2);
+    }
+    else { buf_printf(b, "; sp_Proc *_t%d = (", tp2); emit_expr(c, argv[0], b); }
+    buf_printf(b, "); if (_t%d && sp_gc_is_frozen(_t%d)) sp_raise_frozen_hash_at(_t%d, %s);",
                th2, th2, th2, hash_box_cls(hrt));
     /* An assignment's value in Ruby is the RIGHT-HAND SIDE: `h.default_proc
        = p` answers the proc, not the hash, which would land a sp_XHash * in
@@ -1947,10 +1966,12 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
     Repr vt2r = repr_of(c, id);
     TyKind vt2 = vt2r.as_ty;
     int ans = (vt2 == TY_PROC || vt2r.kind == RK_BOXED || vt2 == TY_UNKNOWN) ? tp2 : th2;
-    /* (the proc replaces a default value, as CRuby's does) */
-    buf_printf(b, " _t%d->dproc = _sp_hash_dproc_%s; _t%d->dproc_self = (void *)_t%d; _t%d->default_v = sp_box_nil();"
-                  " sp_gc_wb((void *)_t%d); _t%d; })",
-               th2, dn2, th2, tp2, th2, th2, ans);
+    /* (the proc replaces a default value, as CRuby's does; nil clears it) */
+    buf_printf(b, " _t%d->dproc = _t%d ? _sp_hash_dproc_%s : NULL; _t%d->dproc_self = (void *)_t%d; _t%d->default_v = sp_box_nil();"
+                  " sp_gc_wb((void *)_t%d); ",
+               th2, tp2, dn2, th2, tp2, th2, th2);
+    if (dp_boxed && (vt2r.kind == RK_BOXED || vt2 == TY_POLY || vt2 == TY_UNKNOWN)) buf_printf(b, "_t%d; })", tv2);
+    else buf_printf(b, "_t%d; })", ans);
     return 1;
   }
   /* String#[]= (and insert, clear, slice!) change the receiver's String in
@@ -2023,7 +2044,7 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
        receiver to a pointer, which for a value-type object is not even a
        conversion the C accepts (#3819). */
     if (ty_is_object(rt)) {
-      int bmi = call_target(c, id, ty_object_class(rt), "!", 0, NULL);
+      int bmi = cplan_method_target(c, id, ty_object_class(rt), "!", 0, NULL);
       if (bmi >= 0) {
         buf_puts(b, "(");
         buf_puts(b, mc_method(c, &c->scopes[bmi]));
@@ -2074,14 +2095,14 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
   /* default Object#<=>: 0 when the operands are the same object or ==, nil
      otherwise. Only for a reference user object with no user `<=>` (#2686). */
   if (sp_streq(name, "<=>") && argc == 1 && recv >= 0 && ty_is_object(rt) &&
-      !comp_ty_value_obj(c, rt) && call_target(c, id, ty_object_class(rt), "<=>", 0, NULL) < 0 &&
+      !comp_ty_value_obj(c, rt) && !cplan_has_method(c, id, ty_object_class(rt), "<=>", 0) &&
       comp_native_method_find(c, ty_object_class(rt), "<=>", 1, 0) < 0) {
     const ClassInfo *rci = &c->classes[ty_object_class(rt)];
     const char *cn = rci->c_name;
     /* a class whose == is not identity (its own, or a Struct's or a Data's
        field-wise one): CRuby's rb_equal, the same object first, then ==;
        and a boxed operand, which may be the object itself */
-    if (rci->is_struct || rci->is_data || call_target(c, id, ty_object_class(rt), "==", 0, NULL) >= 0 ||
+    if (rci->is_struct || rci->is_data || cplan_has_method(c, id, ty_object_class(rt), "==", 0) ||
         repr_of(c, argv[0]).kind == RK_BOXED) {
       int ta = ++g_tmp, tb = ++g_tmp;
       buf_printf(b, "({ sp_RbVal _t%d = ", ta); emit_boxed(c, recv, b);

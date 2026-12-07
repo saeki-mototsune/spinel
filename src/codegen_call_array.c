@@ -1251,12 +1251,13 @@ int emit_op_array_flatten(Compiler *c, const BopCtx *x, Buf *b) {
          side effects run before the raise, as in CRuby */
       int t = ++g_tmp;
       buf_printf(b, "({ sp_%sArray *_t%d = ", k, t); emit_expr(c, recv, b);
-      buf_printf(b, "; SP_GC_ROOT(_t%d); (void)(", t); emit_int_expr(c, argv[0], b);
+      buf_printf(b, "; SP_GC_ROOT(_t%d); (void)sp_flatten_level(", t); emit_int_expr(c, argv[0], b);
       buf_printf(b, "); if (_t%d && _t%d->frozen) sp_raise_frozen_array_at(_t%d, %s); sp_box_nil(); })",
                  t, t, t, array_frozen_cls(rt));
     }
     else {
-      buf_puts(b, "((void)(");
+      /* the level is still a C int, as CRuby's NUM2INT takes it */
+      buf_puts(b, "((void)sp_flatten_level(");
       emit_int_expr(c, argv[0], b);
       buf_printf(b, "), sp_%sArray_dup(", k);
       emit_expr(c, recv, b);
@@ -1685,7 +1686,10 @@ int emit_op_array_fetch_values0(Compiler *c, const BopCtx *x, Buf *b) {
   if (rt == TY_POLY_ARRAY) return 0;
   /* fetch_values with no keys reads nothing: an empty Array */
   if (sp_streq(name, "fetch_values") && argc == 0) {
-    buf_printf(b, "((void)("); emit_expr_for_effect(c, recv, b); buf_printf(b, "), sp_%sArray_new())", k);
+    /* with a block (a literal one, or one handed on as `&b`) the call is
+       typed as the boxed array the fallback values mix into, as its arms
+       that take keys answer */
+    buf_printf(b, "((void)("); emit_expr_for_effect(c, recv, b); buf_printf(b, "), sp_%sArray_new())", block >= 0 ? "Poly" : k);
     return 1;
   }
   return 0;
@@ -2569,14 +2573,14 @@ int emit_call_store_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
            its oint and stored with its nil (_oset, DESIGN.md D3b-ii); the
            expression answers it in the form node_is_oint gives the store */
         int voset = !is_poly_hash && hvt == TY_INT && !unbox_poly_val &&
-                    (nt_kind(c->nt, argv[1]) == NK_NilNode || node_has_oint_form(c, argv[1]));
+                    (nt_kind(c->nt, argv[1]) == NK_NilNode || repr_has_opt(c, argv[1]));
         /* ...and a boxed one, which may hold nil at run time: unboxed with its
            nil, and the expression answers it boxed again */
         int vboxo = unbox_poly_val && hvt == TY_INT;
         /* ...and one that can be nil into a Hash of boxed values: held as
            its oint, boxed with its nil (a Float parameter that holds one) */
         TyKind vpt = ty_is_int_or_float(vt) ? vt : TY_UNKNOWN;
-        int vpolyo = is_poly_hash && vpt != TY_UNKNOWN && node_has_oint_form(c, argv[1]);
+        int vpolyo = is_poly_hash && vpt != TY_UNKNOWN && repr_has_opt(c, argv[1]);
         buf_puts(b, "({ ");
         /* A receiver or a key that can allocate goes into a temp ahead of the
            value, in Ruby's order; the receiver is rooted when the key or the
@@ -2584,8 +2588,7 @@ int emit_call_store_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
            statement form roots them. */
         int tr = -1, tk = -1;
         TyKind held_key = TY_UNKNOWN;
-        if (subtree_may_allocate(c, recv) || subtree_may_allocate(c, argv[0]) ||
-            hash_store_hold_boxed_key(c, rt, argv[0], argv[1])) {
+        if (hash_store_must_hold(c, rt, recv, argv[0], argv[1])) {
           tr = ++g_tmp; tk = ++g_tmp;
           buf_printf(b, "%s _t%d = ", c_type_name(rt), tr); emit_expr(c, recv, b); buf_puts(b, "; ");
           emit_index_recv_root(c, rt, id, recv, argv, 2, tr, 0, b);
@@ -2599,10 +2602,6 @@ int emit_call_store_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
                          : coerce_unknown_val ? hvt
                          : (is_poly_hash && !ty_is_untyped(vt_eff)) ? vt_eff
                          : (vt_eff != TY_UNKNOWN ? vt_eff : TY_POLY);
-        /* a String stored as the shared handle (`hh[k] = +"d"` in a Hash's
-           default block, whose value is what the read answers): boxed once,
-           so the store and the expression's value are the one handle */
-        if (is_poly_hash && repr_of(c, argv[1]).handle) decl_type = TY_POLY;
         /* a String into a Hash of String values is held as its handle
            (elem_held, emit_typed_elem_value), the temp built ahead of the
            store; the expression answers it in the face it is typed */
@@ -2628,12 +2627,11 @@ int emit_call_store_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
         else if (voset || vboxo) buf_puts(b, "sp_oint"); else emit_ctype_h(c, decl_type, vheld, b);
         buf_printf(b, " _t%d = ", tv);
         buf_drain_to(&value, b);
-        /* a key that is a shared String slot's read is a fresh copy, read
-           in the set after the value: the value is held across it */
-        if (tk < 0 && strbuf_read_copies(c, argv[0]) && (operand_may_allocate(c, argv[1]) || (vheld && typed_elem_hold_may_make(c, argv[1], rt)))) {
-          buf_puts(b, "; "); emit_gc_root_tmp_h(c, decl_type, vheld, tv, b);
+        buf_puts(b, "; ");
+        if (tk < 0 && !voset && !vboxo && !vpolyo) {
+          emit_gc_root_tmp_h(c, decl_type, vheld, tv, b); buf_puts(b, " ");
         }
-        buf_puts(b, "; if (sp_gc_is_frozen("); emit_node_or_tmp(c, recv, tr, b);
+        buf_puts(b, "if (sp_gc_is_frozen("); emit_node_or_tmp(c, recv, tr, b);
         buf_puts(b, ")) sp_raise_frozen_hash_at("); emit_node_or_tmp(c, recv, tr, b); buf_printf(b, ", %s); ", hash_box_cls(rt));
         buf_printf(b, "sp_%sHash_%s%s(", hn, voset || vboxo ? "oset" : "set", voset || vboxo ? "" : typed_elem_store_sfx(rt));
         emit_node_or_tmp(c, recv, tr, b); buf_puts(b, ", ");

@@ -77,6 +77,11 @@ typedef struct {
   unsigned char any_each_fall;
   unsigned char any_each_over;
   unsigned char versioned;
+  unsigned char dyn_ver;
+  unsigned char has_tl;
+  unsigned char built;
+  int hits;
+  unsigned char *k_flags; /* per class k: bit 0=inst/rd, 1=cm, 2=wr, 3=sg */
 } CFByName;
 /* per method, what binding a call's arguments asks at every call of its
    name in every round: which parameters are keywords, and each parameter's
@@ -134,6 +139,7 @@ typedef struct CF {
   unsigned char *protocol;              /* per scope: the runtime may call it with its own arguments */
   unsigned char *dead;                  /* per scope: a protocol method of a runtime module the program never names (cf_mark_dead_protocols) */
   const char **dyn; int ndyn, cdyn;     /* method names a send, a method(:m) or a define_method names */
+  ANameHash dyn_names;                  /* ...as a set: each method asks its name of them, and a scan per ask grew as the names times the methods */
   int dyn_all, all_ivars, has_mm;
   unsigned char *ivr_cls;               /* per class: a computed ivar reflection on self in an instance method of it */
   int *dsend, ndsend, cdsend;   /* (closed) the sends of a computed name, whose receivers' methods they reach (cf_dsend_wake) */
@@ -209,7 +215,10 @@ typedef struct CF {
   int *struct_cls, nstruct_cls;
   int *each_cls, neach_cls;
   int *each_mi;           /* per class k: comp_method_in_chain(c, k, "each", NULL), -1 if none */
+  int *mm_mi;             /* per class k: comp_method_in_chain(c, k, "method_missing", NULL), -1 if none */
+  unsigned char *poison;  /* per class k: cf_poison_const(c->classes[k].name) */
   SpStrSet ver_names;     /* method names with versions, guards, pins, undefs, removes, or explicit vis */
+  SpStrSet ver_dyn_names; /* subset without vis-only entries (names where call_target can find a target absent from static chain tables) */
 } CF;
 static int cf_ivars_reflected(CF *f, int cls);
 static int cf_ivars_reflected_at(CF *f, int v);
@@ -1230,8 +1239,7 @@ static int cf_is_class_const(CF *f, int n) {
 }
 /* the methods named `name`, memoized: the class structure does not move
    during the pass */
-static CFByName *cf_byname(CF *f, const char *name) {
-  Compiler *c = f->c;
+static CFByName *cf_byname_slot(CF *f, const char *name) {
   if (f->bn_n * 2 >= f->bn_cap) {
     int ncap = f->bn_cap ? f->bn_cap * 2 : 512;
     CFByName *nv = sp_xcalloc((size_t)ncap, sizeof *nv);
@@ -1250,14 +1258,23 @@ static CFByName *cf_byname(CF *f, const char *name) {
   }
   CFByName *e = &f->bn[j];
   e->name = sp_xstrdup(name);
-  e->versioned = (unsigned char)(sp_strset_has(&f->ver_names, name) != 0);
   f->bn_n++;
+  return e;
+}
+static CFByName *cf_byname(CF *f, const char *name) {
+  CFByName *e = cf_byname_slot(f, name);
+  if (e->built) return e;
+  Compiler *c = f->c;
+  e->built = 1;
+  e->versioned = (unsigned char)(sp_strset_has(&f->ver_names, name) != 0);
+  e->dyn_ver = (unsigned char)(sp_strset_has(&f->ver_dyn_names, name) != 0);
   int cap = 8, ccap = 4, rcap = 4, wcap = 4, scap = 0, icap = 4, mcap = 4;
   e->mi = sp_xmalloc(sizeof(int) * (size_t)cap); e->cmi = sp_xmalloc(sizeof(int) * (size_t)ccap);
   e->cm_rep = sp_xmalloc(sizeof(int) * (size_t)ccap);
   e->rd = sp_xmalloc(sizeof(int) * (size_t)rcap); e->wr = sp_xmalloc(sizeof(int) * (size_t)wcap);
   e->inst_mi = sp_xmalloc(sizeof(int) * (size_t)icap); e->inst_rep = sp_xmalloc(sizeof(int) * (size_t)icap);
   e->mod_mi = sp_xmalloc(sizeof(int) * (size_t)mcap); e->mod_rep = sp_xmalloc(sizeof(int) * (size_t)mcap);
+  e->k_flags = sp_xcalloc((size_t)(c->nclasses > 0 ? c->nclasses : 1), 1);
   char base[256];
   int is_w = setter_base_name(name, base, sizeof base);
   int is_aref = is_aref_name(name);
@@ -1265,6 +1282,7 @@ static CFByName *cf_byname(CF *f, const char *name) {
     int mdc = -1, rdc = -1;
     int mi = comp_method_in_chain(c, k, name, &mdc);
     int has_rd = comp_reader_in_chain(c, k, name, &rdc);
+    if (mi >= 0 || has_rd) e->k_flags[k] |= 1;
     int rd_wins = has_rd && (mi < 0 || (rdc >= 0 && mdc >= 0 && rdc != mdc && is_descendant(c, rdc, mdc)));
     if (mi >= 0) {
       int seen = 0;
@@ -1290,6 +1308,7 @@ static CFByName *cf_byname(CF *f, const char *name) {
     }
     int cm = comp_cmethod_in_chain(c, k, name, NULL);
     if (cm >= 0) {
+      e->k_flags[k] |= 2;
       int seen = -1;
       for (int i = 0; i < e->ncm; i++) if (e->cmi[i] == cm) { seen = i; break; }
       if (seen < 0) {
@@ -1324,10 +1343,12 @@ static CFByName *cf_byname(CF *f, const char *name) {
     }
     int has_wr = is_w && comp_writer_in_chain(c, k, base, NULL);
     if (has_wr) {
+      e->k_flags[k] |= 4;
       SP_VEC_ENSURE(e->wr, wcap, e->nwr + 1, 4);
       e->wr[e->nwr++] = k;
     }
     if (comp_is_sg_reader(&c->classes[k], name) || (is_w && comp_is_sg_writer(&c->classes[k], base))) {
+      e->k_flags[k] |= 8;
       SP_VEC_ENSURE(e->sg, scap, e->nsg + 1, 4);
       e->sg[e->nsg++] = k;
     }
@@ -1346,6 +1367,12 @@ static CFByName *cf_byname(CF *f, const char *name) {
     }
   }
   int tl = comp_method_index(c, name);
+  int mm_main = comp_main_method(c, name);
+  e->has_tl = (unsigned char)(tl >= 0 || mm_main >= 0);
+  if (e->has_tl) {
+    int ob = comp_core_class(c, CORE_OBJECT);
+    if (ob >= 0 && ob < c->nclasses) e->k_flags[ob] |= 1;
+  }
   if (tl >= 0) {
     int seen = 0;
     for (int i = 0; i < e->n; i++) if (e->mi[i] == tl) { seen = 1; break; }
@@ -1355,6 +1382,13 @@ static CFByName *cf_byname(CF *f, const char *name) {
     }
   }
   return e;
+}
+static CFByName *cf_byname_for_known(CF *f, const char *name, int nnew) {
+  CFByName *e = cf_byname_slot(f, name);
+  if (e->built) return e;
+  e->hits += nnew;
+  if (e->hits >= 16) return cf_byname(f, name);
+  return NULL;
 }
 
 /* A super in an instance method of class k reaches the methods of its name on k's chain: its classes into ch (cap
@@ -1381,21 +1415,20 @@ static int cf_super_reaches(CF *f, int t, const int *ch, int n) {
 }
 static int cf_is_dyn(CF *f, const char *name) {
   if (f->dyn_all || f->ndsend) return 1;
-  for (int i = 0; i < f->ndyn; i++) if (sp_streq(f->dyn[i], name)) return 1;
-  return 0;
+  return anh_has(&f->dyn_names, name);
 }
 static int cf_opaque_name(const char *nm);
 /* a method a send of a computed name may call, which no other way of the
    analysis reaches by name: it waits for such a send's receivers */
 static int cf_dyn_by_send(CF *f, const char *name) {
   if (f->dyn_all || !f->ndsend || cf_opaque_name(name)) return 0;
-  for (int i = 0; i < f->ndyn; i++) if (sp_streq(f->dyn[i], name)) return 0;
-  return 1;
+  return !anh_has(&f->dyn_names, name);
 }
 static void cf_dyn_add(CF *f, const char *name) {
   if (!name) return;
   SP_VEC_ENSURE(f->dyn, f->cdyn, f->ndyn + 1, 16);
   f->dyn[f->ndyn++] = name;
+  if (!anh_has(&f->dyn_names, name)) anh_add(&f->dyn_names, name);
 }
 
 /* a method name whose call the analysis cannot follow: its value, and
@@ -3589,6 +3622,16 @@ static void cf_call_known(CF *f, int v, int pidx, int recv_el, const char *nm, c
   int eh_buf[64], *eh_list = eh_buf, neh = 0, ceh = 64;
   int n_data_seen = 0, n_each_seen = 0;
   int tl_checked = 0, tl_handled = 0;
+  const unsigned char *k_flags = NULL;
+  int bn_dyn_ver = 1;
+  if (nnew >= 1) {
+    CFByName *bnp = cf_byname_for_known(f, nm, nnew);
+    if (bnp) {
+      k_flags = bnp->k_flags;
+      bn_dyn_ver = bnp->dyn_ver;
+      if (!bn_dyn_ver && !bnp->has_tl) { tl_checked = 1; tl_handled = 0; }
+    }
+  }
   for (int q = 0; q < nnew; q++) {
     int k = knew[q];
     if (k >= c->nclasses) {
@@ -3605,12 +3648,18 @@ static void cf_call_known(CF *f, int v, int pidx, int recv_el, const char *nm, c
         cf_construct(f, v, kc, argv, argc, blk, "new");
         continue;
       }
-      int cm = call_target(c, v, kc, nm, CT_CMETHOD, NULL);
+      int cm = (!k_flags || bn_dyn_ver || (k_flags[kc] & 2)) ? call_target(c, v, kc, nm, CT_CMETHOD, NULL) : -1;
       if (cm >= 0 && CF_UT(cm)) continue;
-      if (cm < 0 && cf_sg_access(f, v, kc, nm, argv, argc)) continue;
-      if (cm < 0 && f->mod[kc]) { int mm = call_target(c, v, kc, nm, 0, NULL); if (mm >= 0 && CF_UT(mm)) continue; }
+      if (cm < 0 && (!k_flags || (k_flags[kc] & 8)) && cf_sg_access(f, v, kc, nm, argv, argc)) continue;
+      if (cm < 0 && f->mod[kc] && (!k_flags || bn_dyn_ver || (k_flags[kc] & 1))) { int mm = call_target(c, v, kc, nm, 0, NULL); if (mm >= 0 && CF_UT(mm)) continue; }
       if (cf_class_has_natives(f, kc)) { cf_native_class_answer(f, v, kc, nm, argc); continue; }
-      if (cf_poison_class_call(f, v, c->classes[kc].name, nm, argv, argc, blk)) continue;
+      if (f->poison[kc] && cf_poison_class_call(f, v, c->classes[kc].name, nm, argv, argc, blk)) continue;
+      /* Module#name with no class method of the name: a String, or nil
+         (which the fact does not track) -- no Class object, as any
+         builtin's answer may be (cf_bv_set): `map[self.name] = proxy`
+         made every value the Hash gave out a possible Class object, and a
+         call on it a possible class method's */
+      if (argc == 0 && blk < 0 && sp_streq(nm, "name")) { cf_add_set(f, v, cf_bv_nil_set(f, CORE_STRING)); continue; }
       builtin = 1;
       continue;
     }
@@ -3621,8 +3670,14 @@ static void cf_call_known(CF *f, int v, int pidx, int recv_el, const char *nm, c
     if (has_data_m) n_data_seen++;
     if (each >= 0) n_each_seen++;
     MethodLookup ml = { .def_class = -1 };
-    int mi = call_target(c, v, k, nm, 0, &ml);
-    if (mi >= 0) { if (!CF_UT(mi)) builtin = 1; continue; }
+    int mi = (!k_flags || bn_dyn_ver || (k_flags[k] & 1)) ? call_target(c, v, k, nm, 0, &ml) : -1;
+    if (mi >= 0) {
+      /* A versioned Object public method whose absent-fallback entry is built
+         later (ver_late_make) returns ML_TABLE here; before that version is
+         installed, Object's builtin answers the call too. */
+      if (!CF_UT(mi) || (ml.kind == ML_TABLE && !class_is_blank_slate(c, k) && object_public_method_name(nm))) builtin = 1;
+      continue;
+    }
     if (ml.kind == ML_ATTR) {
       /* the reader an alias names reads its own ivar (`alias loc location`) */
       char ivn[256]; snprintf(ivn, sizeof ivn, "@%s", comp_resolve_alias(c, k, nm));
@@ -3631,7 +3686,7 @@ static void cf_call_known(CF *f, int v, int pidx, int recv_el, const char *nm, c
       if (cf_ivars_reflected(f, k)) cf_all(f, v);
       continue;
     }
-    if (is_w && comp_writer_in_chain(c, k, base, NULL)) {
+    if (is_w && (!k_flags || (k_flags[k] & 4)) && comp_writer_in_chain(c, k, base, NULL)) {
       char ivn[sizeof base + 1]; snprintf(ivn, sizeof ivn, "@%s", base);
       for (int a = 0; a < argc; a++) { cf_flow(f, argv[a], cf_entry(f, f->fam[k], ivn)); cf_flow(f, argv[a], v); }
       continue;
@@ -3644,11 +3699,11 @@ static void cf_call_known(CF *f, int v, int pidx, int recv_el, const char *nm, c
     if (tl_handled) continue;
     /* (one of Object's public methods is found before the hook; on a
        blank slate, one of BasicObject's own) */
-    if (comp_method_in_chain(c, k, "method_missing", NULL) >= 0 &&
+    int mm = f->mm_mi[k];
+    if (mm >= 0 &&
         !(class_is_blank_slate(c, k) ? basicobject_own_method(nm) : object_public_method_name(nm))) {
       /* (directed) the runtime calls the class's method_missing with the
          name and the arguments, which it has seen, and the block */
-      int mm = comp_method_in_chain(c, k, "method_missing", NULL);
       if (f->directed && f->rvis >= 0) {
         for (int a = 0; a < argc; a++) {
           NodeKind ak = nt_kind(f->nt, argv[a]);
@@ -4527,10 +4582,15 @@ static void cf_call(CF *f, int v) {
         for (int i = cls_set_next(&f->pool[dsi], -1); i >= 0; i = cls_set_next(&f->pool[dsi], i)) if (i != s->class_id && cf_sg_access(f, v, i, nm, argv, argc)) found = 1;
       }
       else {
+        int obj_ver_fallback = 0;
         for (int i = cls_set_next(&f->pool[dsi], -1); i >= 0; i = cls_set_next(&f->pool[dsi], i)) {
           MethodLookup ml = { .def_class = -1 };
           int mi = call_target(c, v, i, nm, 0, &ml);
-          if (mi >= 0) { if (cf_user_target(f, v, mi, argv, argc, blk)) found = 1; continue; }
+          if (mi >= 0) {
+            if (cf_user_target(f, v, mi, argv, argc, blk)) found = 1;
+            if (ml.kind == ML_TABLE && !class_is_blank_slate(c, i) && object_public_method_name(nm)) obj_ver_fallback = 1;
+            continue;
+          }
           if (ml.kind == ML_ATTR) {
             char ivn[256]; snprintf(ivn, sizeof ivn, "@%s", comp_resolve_alias(c, i, nm));
             cf_flow(f, cf_entry(f, f->fam[i], ivn), v);
@@ -4540,9 +4600,12 @@ static void cf_call(CF *f, int v) {
           }
         }
         if (!found) {
-          int mi = call_target(c, v, s->class_id, nm, 0, NULL);
+          MethodLookup ml = { .def_class = -1 };
+          int mi = call_target(c, v, s->class_id, nm, 0, &ml);
           if (mi >= 0 && cf_user_target(f, v, mi, argv, argc, blk)) found = 1;
+          if (mi >= 0 && ml.kind == ML_TABLE && !class_is_blank_slate(c, s->class_id) && object_public_method_name(nm)) obj_ver_fallback = 1;
         }
+        if (found && obj_ver_fallback) cf_builtin_rule(f, v, cf_self_recv(f, v, si, nm), argv, argc, blk, nm);
         /* (a Kernel function, `raise` in a delegator's abstract method, is answered before method_missing) */
         if (!found && f->has_mm && !ie_kernel_global(nm)) {
           for (int i = cls_set_next(&f->pool[dsi], -1); i >= 0 && !found; i = cls_set_next(&f->pool[dsi], i))
@@ -6302,7 +6365,9 @@ static void cf_solve(Compiler *c, int directed, int dump_facts) {
   f.data_hub = sp_xmalloc(sizeof(int) * ((size_t)c->nclasses + 1));
   f.each_hub = sp_xmalloc(sizeof(int) * ((size_t)c->nscopes + 1));
   f.each_mi = sp_xmalloc(sizeof(int) * ((size_t)c->nclasses + 1));
-  for (int k = 0; k <= c->nclasses; k++) { f.data_hub[k] = -1; f.each_mi[k] = -1; }
+  f.mm_mi = sp_xmalloc(sizeof(int) * ((size_t)c->nclasses + 1));
+  f.poison = sp_xcalloc((size_t)c->nclasses + 1, 1);
+  for (int k = 0; k <= c->nclasses; k++) { f.data_hub[k] = -1; f.each_mi[k] = -1; f.mm_mi[k] = -1; }
   for (int mi = 0; mi <= c->nscopes; mi++) f.each_hub[mi] = -1;
   f.exec_esc = sp_xcalloc((size_t)c->nscopes + 1, 1);
   f.exec_blk = sp_xcalloc((size_t)nt->count + 1, 1);
@@ -6331,31 +6396,39 @@ static void cf_solve(Compiler *c, int directed, int dump_facts) {
       if (comp_class_builds_by_aref(c, k)) cf_push_int(&f.aref_cls, &f.naref_cls, &caref, k);
       if (class_is_exc_subclass(c, k) || (ci->name && is_builtin_reopen(ci->name) && is_builtin_exception_name(ci->name)))
         cf_push_int(&f.exc_cls, &f.nexc_cls, &cexc, k);
-      if (!f.mod[k] && comp_method_in_chain(c, k, "method_missing", NULL) >= 0) cf_push_int(&f.mm_cls, &f.nmm_cls, &cmm, k);
+      int mm_k = comp_method_in_chain(c, k, "method_missing", NULL);
+      f.mm_mi[k] = mm_k;
+      if (!f.mod[k] && mm_k >= 0) cf_push_int(&f.mm_cls, &f.nmm_cls, &cmm, k);
       if (cf_class_has_natives(&f, k)) cf_push_int(&f.nat_cls, &f.nnat_cls, &cnat, k);
-      if (ci->name && cf_poison_const(ci->name)) cf_push_int(&f.poison_cls, &f.npoison_cls, &cpois, k);
+      if (ci->name && cf_poison_const(ci->name)) { f.poison[k] = 1; cf_push_int(&f.poison_cls, &f.npoison_cls, &cpois, k); }
       if (!f.mod[k] && ci->is_data) cf_push_int(&f.data_cls, &f.ndata_cls, &cdata, k);
       if (!f.mod[k] && ci->is_struct) cf_push_int(&f.struct_cls, &f.nstruct_cls, &cstruct, k);
       int em = !f.mod[k] ? comp_method_in_chain(c, k, "each", NULL) : -1;
       f.each_mi[k] = em;
       if (em >= 0) cf_push_int(&f.each_cls, &f.neach_cls, &ceach, k);
-      for (int u = 0; u < ci->nundefs; u++) sp_strset_add_ref(&f.ver_names, ci->undefs[u], 64);
-      for (int u = 0; u < ci->nremoves; u++) sp_strset_add_ref(&f.ver_names, ci->removes[u], 64);
+      for (int u = 0; u < ci->nundefs; u++) { sp_strset_add_ref(&f.ver_names, ci->undefs[u], 64); sp_strset_add_ref(&f.ver_dyn_names, ci->undefs[u], 64); }
+      for (int u = 0; u < ci->nremoves; u++) { sp_strset_add_ref(&f.ver_names, ci->removes[u], 64); sp_strset_add_ref(&f.ver_dyn_names, ci->removes[u], 64); }
       for (int u = 0; u < ci->nvis; u++) sp_strset_add_ref(&f.ver_names, ci->vis_names[u], 64);
       for (int u = 0; u < ci->ncm_vis; u++) sp_strset_add_ref(&f.ver_names, ci->cm_vis_names[u], 64);
       for (int u = 0; u < ci->nxcm_vis; u++) sp_strset_add_ref(&f.ver_names, ci->xcm_vis_names[u], 64);
     }
     for (int mi = 1; mi < c->nscopes; mi++) {
       const Scope *s = &c->scopes[mi];
-      if (s->name && (s->version_n > 0 || s->entry != ENTRY_NONE || s->mixin_guarded))
+      if (s->name && (s->version_n > 0 || s->entry != ENTRY_NONE || s->mixin_guarded)) {
         sp_strset_add_ref(&f.ver_names, s->name, 64);
+        sp_strset_add_ref(&f.ver_dyn_names, s->name, 64);
+      }
     }
-    for (int i = 0; i < c->nver_guards; i++)
+    for (int i = 0; i < c->nver_guards; i++) {
       sp_strset_add_ref(&f.ver_names, c->ver_guards[i].name, 64);
+      sp_strset_add_ref(&f.ver_dyn_names, c->ver_guards[i].name, 64);
+    }
     for (int i = 0; i < c->nver_pins; i++) {
       int sc = c->ver_pins[i].scope;
-      if (sc >= 0 && sc < c->nscopes && c->scopes[sc].name)
+      if (sc >= 0 && sc < c->nscopes && c->scopes[sc].name) {
         sp_strset_add_ref(&f.ver_names, c->scopes[sc].name, 64);
+        sp_strset_add_ref(&f.ver_dyn_names, c->scopes[sc].name, 64);
+      }
     }
   }
   /* the closed world: a value from anywhere is one of the program's
@@ -6657,18 +6730,20 @@ static void cf_solve(Compiler *c, int directed, int dump_facts) {
   free(f.lv_el); free(f.nlv); free(f.ret_el); free(f.yval_el); free(f.yarg_el); free(f.has_super); free(f.protocol); free(f.dead); free(f.byname); free(f.proto_pend); free(f.dsend); free(f.dsend_pend); free(f.bn_names);
   for (int q = 0; q < CF_PRN; q++) if (f.pr_built) { free(f.pr_mi[q]); free(f.pr_disp[q]); }
   sp_strint_free_owned(&f.okey);
-  free(f.def_mi); free(f.why); free(f.why_el); free(f.usz); free(f.uev); free(f.open); free(f.exec_esc); free(f.exec_blk); free(f.self_el); free(f.own); free(f.desc); free(f.fam); free(f.mod); free(f.ivr_cls); free(f.dyn); free(f.yval_used); free(f.has_native);
+  free(f.def_mi); free(f.why); free(f.why_el); free(f.usz); free(f.uev); free(f.open); free(f.exec_esc); free(f.exec_blk); free(f.self_el); free(f.own); free(f.desc); free(f.fam); free(f.mod); free(f.ivr_cls); free(f.dyn); anh_free(&f.dyn_names); free(f.yval_used); free(f.has_native);
   for (int k = 0; k < f.ent_cap; k++) free((char *)f.ent[k].name);
   free(f.ent);
   for (int k = 0; k < f.bn_cap; k++) if (f.bn[k].name) {
     free((char *)f.bn[k].name); free(f.bn[k].mi); free(f.bn[k].cmi); free(f.bn[k].rd); free(f.bn[k].wr); free(f.bn[k].sg);
     free(f.bn[k].inst_mi); free(f.bn[k].inst_rep); free(f.bn[k].cm_rep); free(f.bn[k].mod_mi); free(f.bn[k].mod_rep);
+    free(f.bn[k].k_flags);
   }
   free(f.bn);
   free(f.data_hub); free(f.each_hub); free(f.pool_dh); free(f.pool_eh); free(f.pool_pr); free(f.pool_pr_e);
   free(f.aref_cls); free(f.exc_cls); free(f.mm_cls); free(f.nat_cls);
-  free(f.poison_cls); free(f.data_cls); free(f.struct_cls); free(f.each_cls); free(f.each_mi);
+  free(f.poison_cls); free(f.data_cls); free(f.struct_cls); free(f.each_cls); free(f.each_mi); free(f.mm_mi); free(f.poison);
   sp_strset_free_refs(&f.ver_names);
+  sp_strset_free_refs(&f.ver_dyn_names);
   if (directed && getenv("SPINEL_CLS_FLOW")) fprintf(stderr, "cls-flow-stats: elements %d objects %d edges %ld pts-adds %ld drain-visits %ld rounds %d\n", f.nel, f.nobj, f.st_edges, f.st_pts, f.st_drain, f.round + 1);
   if (directed && getenv("SPINEL_CLS_FLOW") && sp_streq(getenv("SPINEL_CLS_FLOW"), "why")) {
     int cap = 100000; int *cnt = sp_xcalloc((size_t)cap * 2, sizeof(int));   /* (the seeding's 9000x lines too) */
@@ -6930,6 +7005,13 @@ int cls_fact_may_hold_builtin(Compiler *c, int node, int core) {
   for (int i = 0; i < CLS_BK_WORDS; i++)
     if (s->bk[i] & sub[i]) return 1;
   return 0;
+}
+
+/* See compiler.h. */
+int cls_fact_may_hold_any_builtin(Compiler *c, int node) {
+  const ClsSet *s = cls_fact_node(c, node);
+  if (!s || s->all || s->bv || s->os || s->bc || cls_bk_any(s)) return 1;
+  return cls_fact_may_hold_builtin(c, node, -1);
 }
 
 /* See compiler.h. The answer is the class's alone: kept per class (a

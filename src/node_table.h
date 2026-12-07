@@ -167,6 +167,11 @@ typedef struct {
      appends of non-constant/non-class nodes (e.g. desugar splits) leave it
      unchanged. */
   unsigned const_ver;
+  /* Bumped whenever parent/child edges, node kinds, or node slots below
+     cref_mark change (truncation, reparenting, array splice, reset, swap,
+     or retype). Pure appends of new nodes >= cref_mark leave it unchanged. */
+  unsigned par_ver;
+  int cref_mark;
   /* The parts of version that a local variable read appended by
      nt_new_local_read and a call renamed by nt_node_swap_str or
      nt_node_restore_str bumped (nt_stamp_holds). */
@@ -178,6 +183,14 @@ typedef struct {
      of being rebuilt (an_calls_named_first). */
   int low_mark;
   unsigned char low_touched;
+  /* The count SelfOnlyFacts (call_plan.c) last scanned to (sof_mark, set by
+     nt_sof_watch), whether an edit since mutated a CallNode, AliasMethodNode,
+     ArgumentsNode, DefNode, or node kind below it (sof_touched), and the
+     SymbolNode/StringNode ids below it whose value/content changed (sof_lit). */
+  int sof_mark;
+  unsigned char sof_touched;
+  int sof_lit[16];
+  int nsof_lit;
   unsigned char pm_flags_stale;   /* NT_PMF_STALE_* bits: invalidated when a retype occurs without nt->par */
   /* The count the load record's points were last placed over in full
      (elab_mark, set by nt_elab_watch), and whether since then a node below
@@ -202,6 +215,10 @@ typedef struct {
      which version leaves out. infer_type keeps an earlier query's answers
      only while neither it nor version has moved (#8852). */
   unsigned long edits;
+  /* The part of edits nt_node_set_int made: a cache of what no int field
+     decides (the tree's shape and names) keeps its answer across them, as
+     a re-entry that sets a flag on its call and puts it back makes. */
+  unsigned long int_edits;
   /* Per node (node_table.c): where a node appended from orig_lo on came
      from and the pass that appended it (nt_origin), and the scratch
      nt_clone_subtree marks its subtree with (a node is in the clone being
@@ -273,6 +290,9 @@ typedef struct {
      node reset or name edit */
   int *const_id;
   int const_id_cap;
+  /* Target node ids kept from dropped self-alias constant path writes
+     (desugar_constant_path_self_alias), so readers don't scan all NK_NilNode. */
+  int *dropped_targets, ndropped_targets, cdropped_targets;
   /* Each node's parent, as an_parent_map answers it, kept up by the edits
      that move a child (nt_parents): par[ch] is the highest id that holds ch,
      and nref[ch] how many ref and array slots hold it. par_old holds the
@@ -427,6 +447,11 @@ static inline int nt_is_callable_kind(NodeKind k) {
 }
 static inline int nt_is_while_or_until_kind(NodeKind k) {
   return k == NK_WhileNode || k == NK_UntilNode;
+}
+/* Is `node` in the subtree of `top` (parent: comp_parent_map's)? */
+static inline int nt_within(const int *parent, int node, int top) {
+  for (; node >= 0; node = parent[node]) if (node == top) return 1;
+  return 0;
 }
 static inline int nt_is_loop_kind(NodeKind k) {
   return k == NK_WhileNode || k == NK_UntilNode || k == NK_ForNode;
@@ -770,6 +795,8 @@ void nt_replace_child(NodeTable *nt, int parent, int old, int with);
 const int *nt_parents(NodeTable *nt);
 /* Drop the nodes from `count` on, which nothing may hold. */
 void nt_truncate(NodeTable *nt, int count);
+/* Record target node id of a dropped constant path write (self-alias). */
+void nt_note_dropped_target(NodeTable *nt, int target);
 /* A slot of `parent` that held `old` holds `with` now, written without the
    table's setters (nt_parents follows it). */
 void nt_parents_moved(NodeTable *nt, int parent, int old, int with);
@@ -796,6 +823,8 @@ int  nt_new_frozen_str_like(NodeTable *nt, int like, const char *s);
 int  nt_appended_only_local_reads(const NodeTable *nt, int from);
 /* Start watching the nodes below the count for edits (low_mark, low_touched). */
 void nt_low_watch(NodeTable *nt);
+/* Start watching the nodes below the count for SelfOnlyFacts (sof_mark). */
+void nt_sof_watch(NodeTable *nt);
 /* Start watching the nodes below the count for the load record (elab_mark). */
 void nt_elab_watch(NodeTable *nt);
 /* Set an array field of a node for a stretch only, its old contents
@@ -1111,10 +1140,9 @@ enum {
   NT_PF_EVENT_HOOK          = 1u << 8,
   NT_PF_DESUGAR_BUILTIN     = 1u << 9,
   NT_PF_BX_DONE             = 1u << 10,
-  NT_PF_SCLASS_PREPEND      = 1u << 11,
-  NT_PF_SG_UNTRACED_REFUSED = 1u << 12,
-  NT_PF_MASGN_EV            = 1u << 13,
-  NT_PF_DIR_AREF            = 1u << 14,  /* a Dir.glob call written as Dir[] */
+  NT_PF_SG_UNTRACED_REFUSED = 1u << 11,
+  NT_PF_MASGN_EV            = 1u << 12,
+  NT_PF_DIR_AREF            = 1u << 13,  /* a Dir.glob call written as Dir[] */
 };
 void nt_pass_flag_set(NodeTable *nt, int id, unsigned flag);
 void nt_pass_flag_clear(NodeTable *nt, int id, unsigned flag);

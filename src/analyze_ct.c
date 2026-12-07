@@ -127,11 +127,6 @@ static int ct_lexical_path(const NodeTable *nt, const int *parent, int node, cha
   return 1;
 }
 
-/* is `node` inside the subtree of `top` */
-static int ct_within(const int *parent, int node, int top) {
-  for (; node >= 0; node = parent[node]) if (node == top) return 1;
-  return 0;
-}
 
 /* a literal Symbol or String argument's text, or NULL */
 static const char *ct_lit_name(const NodeTable *nt, int arg) {
@@ -193,7 +188,7 @@ static int ct_gives_const(const NodeTable *nt, const int *parent, int id, char *
     path = id; leaf = nt_str(nt, id, "name");
     break;
   case NK_CallNode: {
-    if (!nt_str(nt, id, "name") || !is_const_set_name(nt_str(nt, id, "name")) || ct_within(parent, id, loop)) break;
+    if (!nt_str(nt, id, "name") || !is_const_set_name(nt_str(nt, id, "name")) || nt_within(parent, id, loop)) break;
     int an = 0, args = nt_ref(nt, id, "arguments"), rv = nt_ref(nt, id, "receiver");
     /* (at the loop's point, in the walk: a const_set on self in another
        class or module body sets that one's constant, never the loop's) */
@@ -943,6 +938,16 @@ static int ct_const_read(NodeTable *nt, const char *name) {
   return id;
 }
 
+/* `<id>.freeze`: an Array or Hash written anew keeps its frozen state */
+static int ct_freeze_node(NodeTable *nt, int id) {
+  int call = ct_node(nt, "CallNode");
+  nt_node_set_str(nt, call, "name", "freeze");
+  nt_node_set_ref(nt, call, "receiver", id);
+  nt_node_set_ref(nt, call, "arguments", -1);
+  nt_node_set_ref(nt, call, "block", -1);
+  return call;
+}
+
 /* the node of a value ct_spellable accepts */
 static int ct_value_node(NodeTable *nt, const CtEnv *e, CtVal v) {
   if (v.k == CT_CONST) return nt_clone_subtree(nt, v.node);
@@ -971,7 +976,7 @@ static int ct_value_node(NodeTable *nt, const CtEnv *e, CtVal v) {
     id = ct_node(nt, "HashNode");
     nt_node_set_arr(nt, id, "elements", el, v.mv.n);
     free(el);
-    return id;
+    return v.mv.frozen ? ct_freeze_node(nt, id) : id;
   }
   default: {
     int *el = sp_xmalloc(sizeof(int) * ((size_t)v.mv.n + 1));
@@ -982,7 +987,7 @@ static int ct_value_node(NodeTable *nt, const CtEnv *e, CtVal v) {
     id = ct_node(nt, "ArrayNode");
     nt_node_set_arr(nt, id, "elements", el, v.mv.n);
     free(el);
-    return id;
+    return v.mv.frozen ? ct_freeze_node(nt, id) : id;
   }
   }
 }
@@ -1412,7 +1417,10 @@ static int ct_macro_core_changed(Compiler *c, HostStep *h, const CtRan *ran, int
 }
 
 /* the frame the macro runs in: self is class cls at point p */
-typedef struct { Compiler *c; int cls; LoadPoint p; } CtMacroHost;
+typedef struct { Compiler *c; int cls; LoadPoint p; HostStep *h; int cdepth; } CtMacroHost;
+static struct CtMacroFacts *ct_macro_facts(Compiler *c, HostStep *h);
+static CtConstIdx *ct_const_idx(const NodeTable *nt, int count);
+static int ct_runs_after(const NodeTable *nt, const int *parent, const CtLoopAt *at, int id);
 static int ct_macro_core(void *host, const char *meth) {
   CtMacroHost *m = host;
   return elab_method_at(m->c, m->cls, meth, 1, m->p, NULL) == ELAB_NO;
@@ -1427,6 +1435,177 @@ static int ct_macro_def(void *host, const char *meth) {
       nt_kind(m->c->nt, d->node) != NK_DefNode || !elab_def_applied(m->c, d->node))
     return -1;
   return d->node;
+}
+
+/* A method whose answer tells nothing of its receiver's object: the
+   receiver is read, not handed on */
+static int ct_const_scalar_call(const char *m) {
+  static const char *const S[] = { "include?", "member?", "key?", "has_key?", "has_value?", "value?", "size", "length",
+    "count", "empty?", "any?", "all?", "none?", "index", "find_index", "frozen?", "==", "!=", "eql?", "equal?", "hash",
+    "inspect", "to_s", "join", "sum", "is_a?", "kind_of?", "respond_to?", "class", "nil?", NULL };
+  for (int i = 0; m && S[i]; i++) if (sp_streq(m, S[i])) return 1;
+  return 0;
+}
+/* a read-only method whose answer holds the receiver's elements, or is the receiver */
+static int ct_const_element_call(const char *m) {
+  static const char *const E[] = { "[]", "fetch", "dig", "first", "last", "each", "each_with_index", "each_index",
+    "reverse_each", "map", "collect", "flat_map", "filter_map", "select", "filter", "reject", "find", "detect",
+    "take", "drop", "reverse", "compact", "flatten", "uniq", "sort", "sort_by", "min_by", "max_by", "group_by",
+    "partition", "reduce", "inject", "zip", "to_a", "dup", "freeze", "values_at", "each_slice", "each_cons",
+    "sample", "shuffle", "cycle", "lazy", "min", "max", NULL };
+  for (int i = 0; m && E[i]; i++) if (sp_streq(m, E[i])) return 1;
+  return is_hash_read_only(m);
+}
+/* a method whose answer is the receiver itself (`each`, `freeze`): kept, it is another name of the object */
+static int ct_const_self_answer(const char *m) {
+  return is_hash_self_answer(m) || sp_streq(m, "each_with_index") || sp_streq(m, "each_index") ||
+         sp_streq(m, "reverse_each") || sp_streq(m, "to_a") || sp_streq(m, "each_slice") || sp_streq(m, "each_cons") ||
+         sp_streq(m, "lazy");
+}
+/* The class of the value a constant holds, as the program names it */
+static const char *ct_const_cls(Mv v) {
+  switch (v.k) {
+  case MV_ARR: return "Array";
+  case MV_HASH: return "Hash";
+  case MV_STR: return "String";
+  case MV_SYM: return "Symbol";
+  case MV_INT: return "Integer";
+  default: return NULL;
+  }
+}
+/* Is the value of `id` dropped: a statement whose value nothing reads. Not
+   the last of its statements; or the last, where the statements are the
+   program's or a loop's body, or a branch's, a begin's, a class body's
+   (whose own value is dropped in turn). A def's or a block's last statement
+   is its value, and so is any other position (an argument, a right-hand side). */
+static int ct_value_discarded(const NodeTable *nt, const int *parent, int id) {
+  for (int cur = id;;) {
+    int p = parent[cur];
+    if (p < 0) return 1;
+    switch (nt_kind(nt, p)) {
+    case NK_StatementsNode: {
+      int n = 0;
+      const int *b = nt_arr(nt, p, "body", &n);
+      if (n > 0 && b[n - 1] != cur) return 1;
+      int g = parent[p];
+      if (g < 0) return 1;
+      switch (nt_kind(nt, g)) {
+      case NK_ProgramNode: case NK_WhileNode: case NK_UntilNode: case NK_ForNode: return 1;
+      case NK_IfNode: case NK_UnlessNode: case NK_ElseNode: case NK_BeginNode: case NK_CaseNode: case NK_CaseMatchNode:
+      case NK_WhenNode: case NK_InNode: case NK_ParenthesesNode: case NK_RescueNode: case NK_EnsureNode:
+      case NK_ClassNode: case NK_ModuleNode: case NK_SingletonClassNode:
+        cur = g; continue;
+      default: return 0;
+      }
+    }
+    case NK_IfNode: case NK_UnlessNode: case NK_BeginNode: case NK_CaseNode: case NK_CaseMatchNode: case NK_RescueModifierNode:
+      /* (a case's subject is handed to `===`, not dropped; an if's condition is only tested) */
+      if ((nt_kind(nt, p) == NK_CaseNode || nt_kind(nt, p) == NK_CaseMatchNode) && nt_ref(nt, p, "predicate") == cur) return 0;
+      cur = p; continue;   /* (a branch's value is the branching's) */
+    default: return 0;
+    }
+  }
+}
+/* Use `id` of the constant named leaf `name` (a node of the facts' map):
+   1 a write of it, 0 a use that cannot change the object the constant
+   holds, -1 one that may. A read may be the receiver of a method whose
+   answer is a scalar; or, when the object holds no Array or Hash (its
+   elements are Symbols, Strings the program cannot change, Integers), of
+   a read-only method whose answer holds elements (containers: it holds
+   an Array, a Hash or an unfrozen String, which `first.replace(..)` or a
+   block would change) -- but one whose answer
+   is the object itself (`each`, `freeze`; a String's `to_s`, str) only
+   where its answer is dropped (ct_value_discarded). Any other read (an
+   argument, a value stored, a receiver of anything else) may hand the
+   object to code that changes it; so may a call of a core method of the
+   value's class `cls` that the program defines again (`def size; self <<
+   ..`), whatever its name (ct_core_method_changed over the table's nodes
+   [0, count)). */
+static int ct_const_use(const NodeTable *nt, const int *parent, int count, int id, const char *name, const char *cls,
+                        int containers, int str) {
+  switch (nt_kind(nt, id)) {
+  case NK_ConstantWriteNode: case NK_ConstantOrWriteNode: case NK_ConstantAndWriteNode:
+  case NK_ConstantOperatorWriteNode:
+    return ct_eq(nt_str(nt, id, "name"), name) ? 1 : 0;
+  case NK_ConstantTargetNode: case NK_ConstantPathTargetNode:
+    return ct_eq(nt_str(nt, id, "name"), name) ? -1 : 0;
+  case NK_ConstantPathWriteNode: case NK_ConstantPathOrWriteNode: case NK_ConstantPathAndWriteNode:
+  case NK_ConstantPathOperatorWriteNode:
+    return ct_eq(nt_str(nt, nt_ref(nt, id, "target"), "name"), name) ? 1 : 0;
+  case NK_ConstantReadNode: case NK_ConstantPathNode: {
+    if (!ct_eq(nt_str(nt, id, "name"), name)) return 0;
+    int p = parent[id];
+    if (p >= 0 && nt_kind(nt, p) == NK_ConstantPathNode && nt_ref(nt, p, "parent") == id) return 0;   /* (`NAME::X`) */
+    if (p < 0 || nt_kind(nt, p) != NK_CallNode || nt_ref(nt, p, "receiver") != id) return -1;
+    const char *m = nt_str(nt, p, "name");
+    if (!m || !cls) return -1;
+    CtRan ran = { cls, m };
+    if (ct_core_method_changed(nt, parent, count, &ran, 1)) return -1;
+    int stmt = ct_value_discarded(nt, parent, p);
+    if (str && (sp_streq(m, "to_s") || sp_streq(m, "to_str"))) return stmt ? 0 : -1;   /* (`S.to_s.replace(..)`) */
+    if (ct_const_scalar_call(m) && nt_ref(nt, p, "block") < 0) return 0;
+    if (containers || !ct_const_element_call(m)) return -1;
+    if (ct_const_self_answer(m) && !stmt) return -1;
+    return 0;
+  }
+  default: return 0;
+  }
+}
+/* is write `w` the one write of its constant's leaf name among the uses
+   that may run before the call, and no other use one that may change the
+   object (ct_const_use)? */
+static int ct_const_only_read(const NodeTable *nt, const int *parent, int count, const char *name, const char *cls, int w,
+                              int containers, int str, const CtLoopAt *at) {
+  int m = 0, writes = 0, mine = 0;
+  const int *ids = ct_const_idx_ids(at->idx, name, &m);
+  for (int k = 0; k < m; k++) {
+    if (ct_runs_after(nt, parent, at, ids[k])) continue;
+    int u = ct_const_use(nt, parent, count, ids[k], name, cls, containers, str);
+    if (u < 0) return 0;
+    if (u > 0) { writes++; mine |= ids[k] == w; }
+  }
+  return writes == 1 && mine;
+}
+/* The value constant read `node` names at the call's point (CtEnv.self_const):
+   the one write of the entity the read names (const_key_at, const_writes_head),
+   final (elab_const_write_final) and complete before the point
+   (elab_const_slot_present_at), whose value the evaluator computes (a
+   literal, or a read-only method's answer on a constant resolved in turn:
+   `RESERVED_PARAMETERS_COMPAT.keys`, `%w[a b].freeze`) by core methods the
+   program leaves as they are (ct_macro_core_changed), and whose object no
+   use of the program's that may run before the call changes
+   (ct_const_only_read). A constant holding a class, or one the record does
+   not settle at the point, stays a name. */
+static int ct_macro_const(void *host, int node, Mv *out) {
+  CtMacroHost *m = host;
+  Compiler *c = m->c;
+  const NodeTable *nt = c->nt;
+  const char *name = nt_str(nt, node, "name"), *key = name && m->h && m->cdepth < 8 ? const_key_at(c, node) : NULL;
+  int w = key ? const_writes_head(c, key) : -1;
+  if (w < 0 || const_writes_next(c, w) >= 0 || !elab_const_write_final(c, w) ||
+      elab_const_slot_present_at(c, key, m->p) != ELAB_YES)
+    return 0;
+  NodeKind wk = nt_kind(nt, w);
+  if (wk != NK_ConstantWriteNode && wk != NK_ConstantPathWriteNode) return 0;
+  CtEnv e; memset(&e, 0, sizeof e);
+  e.self_const = ct_macro_const; e.host = m;
+  m->cdepth++;
+  CtVal v;
+  int ok = ct_eval(nt, &e, nt_ref(nt, w, "value"), &v) && v.k == CT_VALUE && v.mv.k != MV_UNDEF;
+  m->cdepth--;
+  /* (a core method the value's computation ran that the program redefines,
+     `class Hash; def keys`, would answer otherwise at run time) */
+  if (ok) ok = !ct_macro_core_changed(c, m->h, e.ran, e.nran);
+  ct_env_free(&e);
+  if (!ok) return 0;
+  struct CtMacroFacts *f = ct_macro_facts(c, m->h);
+  if (!f->cidx) f->cidx = ct_const_idx(nt, f->count);
+  CtLoopAt at = { c, m->cls, m->p, f->cidx };
+  if (!ct_const_only_read(nt, f->parent, f->count, name, ct_const_cls(v.mv), w,
+                          (v.mv.k == MV_ARR || v.mv.k == MV_HASH) && mv_holds_mutable(v.mv), v.mv.k == MV_STR, &at))
+    return 0;
+  *out = v.mv;
+  return 1;
 }
 
 /* The code a macro's effect becomes, read in macro frame `frame` at block
@@ -1445,6 +1624,10 @@ typedef struct {
   NodeTable *nt; const CtEnv *e; int frame, lexical, residual, value, apply, root;
   const CtFx *fx;
   CtProm *prom; int nprom, cprom;
+  Compiler *c; int call;   /* the macro call, where a residual runs (ct_const_reads_alike) */
+  /* a define_method a residual's String may have changed the name of: each
+     effect's guard, the promoted local it reads (ct_str_guarded) */
+  struct { int fx; const char *as; } *guard; int nguard, cguard;
 } CtBind;
 
 /* is nm a local of some frame of e's, or the name a promoted local is
@@ -1510,14 +1693,44 @@ static NtWalkAction ct_reads_name_cb(const NodeTable *nt, int id, int depth, voi
 static int ct_reads_name(const NodeTable *nt, int id, const char *nm) {
   return nt_walk_preorder(nt, id, ct_reads_name_cb, (void *)nm);
 }
+/* Does value m hold String object str: m itself, or an element of an
+   Array or a Hash it holds (`box = [fk]`)? Past a depth or a number of
+   containers visited (an Array may hold one Array many times), it may. */
+#define CT_HOLDS_BUDGET 4096
+static int ct_mv_holds_str(const Mv *m, const char *str, int depth, int *budget) {
+  if (m->k == MV_STR) return m->s == str;
+  if (m->k != MV_ARR && m->k != MV_HASH) return 0;
+  if (depth > 16 || --*budget < 0) return 1;
+  int n = m->k == MV_HASH ? 2 * m->n : m->n;
+  for (int i = 0; i < n; i++) if (ct_mv_holds_str(&m->a[i], str, depth + 1, budget)) return 1;
+  return 0;
+}
+static int ct_locals_hold(const NodeTable *nt, int node, const char *str, const CtLocal *loc, int n) {
+  for (int i = 0; i < n; i++) {
+    int budget = CT_HOLDS_BUDGET;
+    if (loc[i].v.k == CT_VALUE && ct_reads_name(nt, node, loc[i].name) && ct_mv_holds_str(&loc[i].v.mv, str, 0, &budget))
+      return 1;
+  }
+  return 0;
+}
+/* Does node read, anywhere under it, local nm or a local that held String
+   object str: where the residual r ran (r's snapshot of the frame's
+   locals), or when the run left the frame (fr's locals) -- an effect keeps
+   no snapshot of its own */
+static int ct_reads_holder(const NodeTable *nt, int node, const char *nm, const char *str, const CtFx *r,
+                           const CtFrame *fr) {
+  if (ct_reads_name(nt, node, nm)) return 1;
+  return str && (ct_locals_hold(nt, node, str, r->snap, r->nsnap) || ct_locals_hold(nt, node, str, fr->loc, fr->nloc));
+}
 /* A residual hands a String local on to code that runs where it stands,
    which may change it (`keep(fk)`, a method of the program's that appends
    to its argument): the run went on reading the bytes it held. May an
-   effect the run made after the residual have read the local (a
-   define_method's name, not its block), or come of a frame the run
-   entered after it, whose arguments it may have computed from it? Then
-   the residual can't share it. */
-static int ct_read_after(const CtBind *b, const char *nm) {
+   effect the run made after the residual have read the String -- through
+   the local, or through another that held the same object (`g = fk`, `box
+   = [fk]`) -- (a define_method's name, not its block), or come of a frame
+   the run entered after it, whose arguments it may have computed from it?
+   Then the residual can't share it. */
+static int ct_read_str_after(const CtBind *b, const char *nm, const char *str) {
   const CtEnv *e = b->e;
   int at = b->fx ? (int)(b->fx - e->fx) : -1;
   if (at < 0 || at >= e->nfx) return 1;
@@ -1531,11 +1744,154 @@ static int ct_read_after(const CtBind *b, const char *nm) {
     if (f->k == CT_FX_DEFINE_METHOD) {
       int da = nt_int(b->nt, f->site, "define_method_name", 0) == 1 ? (int)nt_int(b->nt, f->site, "dm_args", -1)
                                                                     : nt_ref(b->nt, f->site, "arguments");
-      if (ct_reads_name(b->nt, da, nm)) return 1;
+      if (ct_reads_holder(b->nt, da, nm, str, b->fx, &e->frames[b->fx->frame])) return 1;
       continue;
     }
-    if (ct_reads_name(b->nt, f->site, nm)) return 1;
+    if (ct_reads_holder(b->nt, f->site, nm, str, b->fx, &e->frames[b->fx->frame])) return 1;
   }
+  return 0;
+}
+static int ct_read_after(const CtBind *b, const char *nm) {
+  const CtEnv *e = b->e;
+  int at = b->fx ? (int)(b->fx - e->fx) : -1;
+  if (at < 0 || at >= e->nfx) return 1;
+  /* (the object the residual reads: the local as it stood where it ran) */
+  const CtLocal *l = ct_frame_local(e, b->fx->frame, nm);
+  int li = l ? (int)(l - e->frames[b->fx->frame].loc) : -1;
+  const CtVal *rv = li >= 0 && li < b->fx->nsnap ? &b->fx->snap[li].v : NULL;
+  return ct_read_str_after(b, nm, rv && rv->k == CT_VALUE && rv->mv.k == MV_STR ? rv->mv.s : NULL);
+}
+/* The effects after residual b->fx that read String local nm, which
+   ct_read_after found: may each be checked where it runs instead? One is
+   a define_method named by the local itself (`define_method(fk)`, its
+   other argument a lambda body at most), in the residual's frame. The run
+   defined the method by the bytes it held; where the method is defined,
+   the statement before it checks that the local still holds them, and
+   raises NotImplementedError if a statement left as written changed
+   them (one that hands the String to code the run does not follow; one
+   that changes the local itself, ct_changes_local, is refused). Another read -- through another local holding the String, a
+   local write or an argument computed from it, a frame entered after the
+   residual -- may not be. record: note each guard (b->guard). */
+/* does statement node id change local nm where the compiler sees it: a
+   write of it, or a call on it of a method that is not read-only (`s <<
+   "y"`, `s.upcase!`), or one with a block */
+static int ct_changes_local(const NodeTable *nt, int id, const char *nm) {
+  if (id < 0) return 0;
+  NodeKind k = nt_kind(nt, id);
+  if (k == NK_DefNode || k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode) return 0;
+  if ((k == NK_LocalVariableWriteNode || k == NK_LocalVariableOperatorWriteNode || k == NK_LocalVariableOrWriteNode ||
+       k == NK_LocalVariableAndWriteNode || k == NK_LocalVariableTargetNode) && sp_streq(nt_str(nt, id, "name"), nm))
+    return 1;
+  if (k == NK_CallNode) {
+    int rv = nt_ref(nt, id, "receiver");
+    if (rv >= 0 && nt_kind(nt, rv) == NK_LocalVariableReadNode && sp_streq(nt_str(nt, rv, "name"), nm) &&
+        (!ct_readonly_call(nt_str(nt, id, "name")) || nt_ref(nt, id, "block") >= 0))
+      return 1;
+  }
+  for (int i = 0, nr = nt_num_refs(nt, id); i < nr; i++) if (ct_changes_local(nt, nt_ref_at(nt, id, i), nm)) return 1;
+  for (int i = 0, na = nt_num_arrs(nt, id); i < na; i++) {
+    int n = 0;
+    const int *v = nt_arr_at(nt, id, i, &n);
+    for (int j = 0; j < n; j++) if (ct_changes_local(nt, v[j], nm)) return 1;
+  }
+  return 0;
+}
+/* May the guard's `raise NotImplementedError, ...` in a class body run
+   something else: a method of the program's named raise, which the class
+   (self there) may answer -- a def of the name anywhere, a Symbol or String
+   spelling it (an alias, a define_singleton_method, a send), a
+   define_singleton_method of a name the program computes -- or a constant
+   of its own named NotImplementedError, which the body's lookup may find
+   first (written, or a const_set of the name or of one it cannot read)?
+   Or may its `!=` on the String not be String's: a def, alias or Symbol of
+   `!=` or `==` (String#!= answers by `==`)? (define_method makes instance
+   methods, which a class body's receiverless call does not reach.) */
+static int ct_guard_may_misfire(Compiler *c) {
+  const NodeTable *nt = c->nt;
+  static const char *const own[] = { "raise", "!=", "==" };
+  for (int i = 0; i < 3; i++) if (elab_name_spelled(c, own[i], -1, 0)) return 1;
+  NT_FOREACH_KIND(nt, NK_DefNode, n)
+    for (int i = 0; i < 3; i++) if (sp_streq(nt_str(nt, n, "name"), own[i])) return 1;
+  NT_FOREACH_KIND(nt, NK_AliasMethodNode, n) {
+    const char *a = vis_arg_name(nt, nt_ref(nt, n, "new_name"));
+    if (!a) return 1;
+    for (int i = 0; i < 3; i++) if (sp_streq(a, own[i])) return 1;
+  }
+  NT_FOREACH_KIND(nt, NK_CallNode, n) {
+    int ac = 0, used = 0;
+    const int *av = call_args(nt, n, &ac);
+    const char *m = nt_str(nt, n, "name"), *sm = call_sent_name(nt, n, &used);
+    if (m && (is_define_singleton_method_name(m) || is_send_family(m)) && (ac < 1 || !vis_arg_name(nt, av[0]))) return 1;
+    if (sm && is_const_set_name(sm)) {
+      const char *w = used < ac ? vis_arg_name(nt, av[used]) : NULL;
+      if (!w || sp_streq(w, "NotImplementedError")) return 1;
+    }
+  }
+  int nk = 0;
+  const NodeKind *ck = elab_const_write_kinds(&nk);
+  for (int i = 0; i < nk; i++)
+    NT_FOREACH_KIND(nt, ck[i], n) {
+      const char *w = nt_str(nt, n, "name");
+      int t = nt_ref(nt, n, ck[i] == NK_ClassNode || ck[i] == NK_ModuleNode ? "constant_path" : "target");
+      if (!w && t >= 0) w = nt_str(nt, t, "name");
+      if (!w || sp_streq(w, "NotImplementedError")) return 1;
+    }
+  return 0;
+}
+static int ct_str_guarded(CtBind *b, const char *nm, int record) {
+  const CtEnv *e = b->e;
+  const NodeTable *nt = b->nt;
+  if (ct_guard_may_misfire(b->c)) return 0;
+  /* (a residual that changes the local itself is sure to: refused where
+     it is written, not raised where it runs) */
+  if (b->fx && ct_changes_local(nt, b->fx->site, nm)) return 0;
+  int at = b->fx ? (int)(b->fx - e->fx) : -1;
+  const CtLocal *l = at >= 0 && at < e->nfx ? ct_frame_local(e, b->fx->frame, nm) : NULL;
+  int li = l ? (int)(l - e->frames[b->fx->frame].loc) : -1;
+  const CtVal *rv = li >= 0 && li < b->fx->nsnap ? &b->fx->snap[li].v : NULL;
+  if (!rv || rv->k != CT_VALUE || rv->mv.k != MV_STR) return 0;
+  const char *str = rv->mv.s;
+  for (int g = at + 1; g < e->nfx; g++) {
+    const CtFx *f = &e->fx[g];
+    if (f->frame != b->fx->frame) return 0;
+    int da = f->k == CT_FX_DEFINE_METHOD && nt_int(nt, f->site, "define_method_name", 0) == 1
+               ? (int)nt_int(nt, f->site, "dm_args", -1) : nt_ref(nt, f->site, "arguments");
+    if (f->k != CT_FX_DEFINE_METHOD) {
+      if (ct_reads_holder(nt, f->site, nm, str, b->fx, &e->frames[b->fx->frame])) return 0;
+      continue;
+    }
+    if (!ct_reads_holder(nt, da, nm, str, b->fx, &e->frames[b->fx->frame])) continue;
+    int an = 0;
+    const int *av = da >= 0 ? nt_arr(nt, da, "arguments", &an) : NULL;
+    if (an < 1 || an > 1 + f->lam || nt_kind(nt, av[0]) != NK_LocalVariableReadNode || nt_int(nt, av[0], "depth", 0) != 0 ||
+        !sp_streq(nt_str(nt, av[0], "name"), nm) || !f->name || strlen(f->name) != rv->mv.slen)
+      return 0;
+    if (!record) continue;
+    const char *as = ct_promoted(b, b->frame, nm);
+    int dup = 0;
+    for (int i = 0; i < b->nguard && !dup; i++) dup = b->guard[i].fx == g && sp_streq(b->guard[i].as, as);
+    if (dup) continue;
+    if (b->nguard == b->cguard) {
+      b->cguard = b->cguard ? b->cguard * 2 : 4;
+      b->guard = sp_xrealloc(b->guard, sizeof *b->guard * (size_t)b->cguard);
+    }
+    b->guard[b->nguard].fx = g;
+    b->guard[b->nguard++].as = as;
+  }
+  return 1;
+}
+/* A residual that reads an Array or a Hash local hands on the Strings in
+   it too (`grow(box[0])`, `grow_all(box)`, `grow(h[:k])`), which the code
+   may change where it runs. May an effect after the residual have read
+   one of them -- through the container's local, or through a local that
+   held the same String (`fk`)? A frozen literal's String can't change.
+   Past a depth or a number of containers visited, it may. */
+static int ct_container_read_after(const CtBind *b, const char *nm, const Mv *m, int depth, int *budget) {
+  if (m->k == MV_STR) return !(m->frozen && m->lit) && ct_read_str_after(b, nm, m->s);
+  if (m->k != MV_ARR && m->k != MV_HASH) return 0;
+  if (depth > 16 || --*budget < 0) return 1;
+  int n = m->k == MV_HASH ? 2 * m->n : m->n;
+  for (int i = 0; i < n; i++) if (ct_container_read_after(b, nm, &m->a[i], depth + 1, budget)) return 1;
   return 0;
 }
 
@@ -1569,16 +1925,21 @@ static int ct_bind_read(CtBind *b, int id, int lv, int par, int gpar) {
                          (gk != NK_EmbeddedStatementsNode && (!mv.frozen || !mv.lit || (gk != NK_BlockNode && gk != NK_BeginNode &&
                           gk != NK_RescueNode && gk != NK_ElseNode && gk != NK_EnsureNode)))))
   {
-    if ((b->residual && ct_read_after(b, nm)) || !ct_promote(b, l, nm)) return 0;
+    int guarded = b->residual && ct_read_after(b, nm);
+    if ((guarded && !ct_str_guarded(b, nm, 0)) || !ct_promote(b, l, nm)) return 0;
+    if (guarded) ct_str_guarded(b, nm, 1);
     if (b->apply) nt_node_set_str(nt, id, "name", ct_promoted(b, b->frame, nm));
     return 1;
   }
   /* an Array or a Hash is an object the code may hold or change (`[type,
      kwargs]`, `**kwargs`, `kwargs[:default]`): it reads the local, written
      once in the call's statements -- the object as it stood when the
-     statement ran, so not one a later write of the local replaced */
+     statement ran, so not one a later write of the local replaced. In a
+     residual, not one holding a String the run read after it */
   if ((mv.k == MV_ARR || mv.k == MV_HASH) && !(nt_kind(nt, par) == NK_StatementsNode && gk == NK_EmbeddedStatementsNode)) {
-    if (v->wr != l->wr || v->v.mv.a != l->v.mv.a || !ct_promote(b, l, nm)) return 0;
+    if (v->wr != l->wr || v->v.mv.a != l->v.mv.a || (b->residual && ct_container_read_after(b, nm, &mv, 0, &(int){CT_HOLDS_BUDGET})) ||
+        !ct_promote(b, l, nm))
+      return 0;
     if (b->apply) nt_node_set_str(nt, id, "name", ct_promoted(b, b->frame, nm));
     return 1;
   }
@@ -1648,6 +2009,54 @@ static int ct_residual_node(const NodeTable *nt, int id, NodeKind k) {
   }
 }
 
+/* Does constant read id, in a residual of a macro whose def stands in
+   another lexical scope than the class body (b->lexical 0), read the same
+   constant written into the class body as in the def's scopes, where Ruby
+   reads it? Where both scopes find the same write or class definition at
+   the call's point, and nothing in the program may write a constant of
+   that name but that one (a reopening of its class aside;
+   elab_const_written_only_by), no write the run makes -- an effect spliced
+   ahead of the residual, a call in the residual itself, a loop's next
+   round -- can give either scope another one. A builtin's own constant
+   (Math::PI) is no write the program makes: neither scope may be a
+   builtin's or inherit one's (elab_scopes_hold_builtin_consts). A read in
+   a block is left out still: it may run later, outside the run. */
+static int ct_const_reads_alike(const CtBind *b, int id, int lv) {
+  const NodeTable *nt = b->nt;
+  if (!b->c || b->call < 0 || lv != 0 || b->frame < 0) return 0;
+  int def = b->e->frames[b->frame].def;
+  if (elab_scopes_hold_builtin_consts(b->c, def) || elab_scopes_hold_builtin_consts(b->c, b->call)) return 0;
+  const char *nm = nt_str(nt, id, "qc_orig_name");
+  if (!nm) nm = nt_str(nt, id, "name");
+  if (!nm) return 0;
+  LoadPoint p = elab_point_of(b->c, b->call);
+  const LrDef *at_def = NULL, *at_call = NULL;
+  return elab_const_at(b->c, def, nm, p, &at_def) == ELAB_YES &&
+         elab_const_at(b->c, b->call, nm, p, &at_call) == ELAB_YES && at_def && at_def == at_call &&
+         elab_const_written_only_by(b->c, nm, at_def);
+}
+
+/* Is call `id`, in a macro's residual, a read of self's name: `self.name`,
+   `name`, `to_s` or `inspect` with no argument and no block, Module's (the
+   program defines no method of the name for the class at the call's point,
+   nor one of Class's or its ancestors': ct_macro_core_changed)? The macro's
+   self is the class whose body the call stands in, so the residual reads
+   the same name there (fluentd's `configure_proxy(self.name)`). */
+static int ct_bind_self_name(const CtBind *b, int id) {
+  const NodeTable *nt = b->nt;
+  const char *nm = nt_str(nt, id, "name");
+  int rv = nt_ref(nt, id, "receiver"), ac = 0;
+  if (!b->residual || b->e->self_macro != ct_macro_def || !nm ||
+      !(sp_streq(nm, "name") || sp_streq(nm, "to_s") || sp_streq(nm, "inspect")) ||
+      (rv >= 0 && nt_kind(nt, rv) != NK_SelfNode) || nt_ref(nt, id, "block") >= 0) return 0;
+  nt_call_args(nt, id, &ac);
+  if (ac != 0) return 0;
+  const CtMacroHost *m = b->e->host;
+  if (elab_method_at(m->c, m->cls, nm, 1, m->p, NULL) != ELAB_NO) return 0;
+  CtRan ran = { "Class", nm };
+  return !ct_macro_core_changed(m->c, m->h, &ran, 1);
+}
+
 static int ct_bind(CtBind *b, int id, int lv, int par, int gpar) {
   NodeTable *nt = b->nt;
   if (id < 0) return 1;
@@ -1662,7 +2071,7 @@ static int ct_bind(CtBind *b, int id, int lv, int par, int gpar) {
                   (nt_ref(nt, id, "receiver") < 0 || nt_kind(nt, nt_ref(nt, id, "receiver")) == NK_SelfNode) &&
                   nt_ref(nt, id, "block") < 0 && nt_str(nt, id, "name") && !ct_body_word_name(nt_str(nt, id, "name")) &&
                   b->e->self_macro(b->e->host, nt_str(nt, id, "name")) >= 0;
-  if (b->residual && !self_call && !ct_residual_node(nt, id, k)) return 0;
+  if (b->residual && !self_call && !(k == NK_CallNode && ct_bind_self_name(b, id)) && !ct_residual_node(nt, id, k)) return 0;
   switch (k) {
   case NK_LocalVariableReadNode: return !here || ct_bind_read(b, id, lv, par, gpar);
   case NK_LocalVariableWriteNode: case NK_LocalVariableOperatorWriteNode: case NK_LocalVariableOrWriteNode:
@@ -1685,7 +2094,10 @@ static int ct_bind(CtBind *b, int id, int lv, int par, int gpar) {
       nt_set_vcall(nt, id, 0);
     }
     break;
-  case NK_ConstantReadNode: case NK_ConstantWriteNode: case NK_ConstantOperatorWriteNode: case NK_ConstantOrWriteNode:
+  case NK_ConstantReadNode:
+    if (!b->lexical && !(b->residual && ct_const_reads_alike(b, id, lv))) return 0;
+    break;
+  case NK_ConstantWriteNode: case NK_ConstantOperatorWriteNode: case NK_ConstantOrWriteNode:
   case NK_ConstantAndWriteNode: case NK_ConstantTargetNode:
   case NK_ClassVariableReadNode: case NK_ClassVariableWriteNode: case NK_ClassVariableOperatorWriteNode:
   case NK_ClassVariableOrWriteNode: case NK_ClassVariableAndWriteNode: case NK_ClassVariableTargetNode:
@@ -1709,6 +2121,7 @@ static int ct_bind(CtBind *b, int id, int lv, int par, int gpar) {
 static void ct_bind_free(CtBind *b) {
   for (int i = 0; i < b->nprom; i++) free(b->prom[i].as);
   free(b->prom);
+  free(b->guard);
 }
 
 /* the code effect f of the macro becomes, bound: its node (a
@@ -1822,6 +2235,43 @@ static int ct_node_at(NodeTable *nt, const char *type, int call) {
     if (v >= 0) nt_node_set_int(nt, id, pos[i], v);
   }
   return id;
+}
+
+/* Node n and the nodes under it, at the call's place */
+static void ct_place_at(NodeTable *nt, int n, int call) {
+  int nn = 0;
+  int *all = nt_subtree_ids(nt, &n, 1, &nn);
+  const char *const pos[] = { "node_line", "node_file", "node_col" };
+  for (int i = 0; i < nn; i++)
+    for (int k = 0; k < 3; k++) {
+      long long v = nt_int(nt, call, pos[k], -1);
+      if (v >= 0) nt_node_set_int(nt, all[i], pos[k], v);
+    }
+  free(all);
+}
+/* The guard ct_str_guarded asks for: before the define_method the run
+   named `name` by String local `as`, the statement
+     raise NotImplementedError, "..." if as != "name"
+   so a statement left as written that changed the String does not leave
+   a method of the old name behind silently */
+static int ct_guard_stmt(NodeTable *nt, int call, const char *as, const char *name) {
+  int lv = nt_new_node(nt, "LocalVariableReadNode");
+  nt_node_set_str(nt, lv, "name", as);
+  nt_node_set_int(nt, lv, "depth", 0);
+  int bytes = nt_new_str_like(nt, -1, name);
+  nt_str_freeze(nt, bytes);
+  int ne = ast_call_args(nt, lv, "!=", &bytes, 1);
+  char msg[512];
+  snprintf(msg, sizeof msg, "spinel: a class-body macro defined method `%.200s`, but a statement it left to run changed the String "
+           "naming it; a define_method whose name changes so is not supported", name);
+  int ra[2] = { ast_const_read(nt, "NotImplementedError"), nt_new_str_like(nt, -1, msg) };
+  nt_str_freeze(nt, ra[1]);
+  int r = ast_call_args(nt, -1, "raise", ra, 2);
+  int ifn = nt_new_node(nt, "IfNode");
+  nt_node_set_ref(nt, ifn, "predicate", ne);
+  nt_node_set_ref(nt, ifn, "statements", ast_stmts(nt, &r, 1));
+  ct_place_at(nt, ifn, call);
+  return ifn;
 }
 
 static int syms0_of(const NodeTable *nt, int args) {
@@ -2422,10 +2872,11 @@ static int ct_ffi_decl_note(Compiler *c, HostStep *h, int call, int cls, LoadPoi
 }
 
 /* Does tree `id` hold a define_method of a computed name that the scope
-   walk made a refusal (define_method_name 1)? */
+   walk made a refusal (define_method_name 1), or an attr_* call of one
+   (attr_name)? */
 static NtWalkAction ct_holds_dm_refusal_cb(const NodeTable *nt, int id, int depth, void *ud) {
   (void)depth; (void)ud;
-  return (nt_kind(nt, id) == NK_CallNode && nt_int(nt, id, "define_method_name", 0) == 1)
+  return (nt_kind(nt, id) == NK_CallNode && (nt_int(nt, id, "define_method_name", 0) == 1 || nt_int(nt, id, "attr_name", 0)))
          ? NT_WALK_STOP : NT_WALK_CONTINUE;
 }
 static int ct_holds_dm_refusal(const NodeTable *nt, int id) {
@@ -2433,9 +2884,10 @@ static int ct_holds_dm_refusal(const NodeTable *nt, int id) {
 }
 
 /* A run that defined nothing (a macro that returned early, `return if
-   name == :id`) is still the macro's form when a def it ran holds such a
-   define_method: left as written, the call would reach that refusal,
-   where CRuby runs the same branch and defines nothing */
+   name == :id`; fluentd's `attr_accessor(name) unless RESERVED.include?(name.to_s)`
+   for a reserved name) is still the macro's form when a def it ran holds
+   such a define_method or attr_* call: left as written, the call would
+   reach that refusal, where CRuby runs the same branch and defines nothing */
 static int ct_ran_dm_refusal(const NodeTable *nt, const CtEnv *e) {
   for (int i = 0; i < e->nframes; i++)
     if (ct_holds_dm_refusal(nt, nt_ref(nt, e->frames[i].def, "body"))) return 1;
@@ -2462,9 +2914,10 @@ int ct_macro_form(Compiler *c, int call, int list, int j) {
     return -1;
   /* run it: self the class, the parameters the call's values; the macros
      it calls in turn run in frames of their own */
-  CtMacroHost mh = { c, cls, p };
+  CtMacroHost mh = { c, cls, p, h, 0 };
   CtEnv e; memset(&e, 0, sizeof e);
-  e.self_name = class_ruby_name(c, cls); e.self_core = ct_macro_core; e.self_macro = ct_macro_def; e.host = &mh;
+  e.self_name = class_ruby_name(c, cls); e.self_core = ct_macro_core; e.self_macro = ct_macro_def; e.self_const = ct_macro_const;
+  e.host = &mh;
   /* self's state as the class's statements before the call leave it */
   CtIvs st;
   ct_class_state(c, ct_macro_facts(c, h), cls, call, list, j, &st);
@@ -2498,7 +2951,7 @@ int ct_macro_form(Compiler *c, int call, int list, int j) {
   if (ok) ok = (defs > 0 || ct_ran_dm_refusal(nt, &e)) && !ct_macro_core_changed(c, h, e.ran, e.nran) && !ct_relied_redefined(c, nt, &e, tid, tn);
   /* the code each effect carries must run where the call stands; a local
      a promoted local's value reads may need promoting too */
-  CtBind b = { nt, &e, 0, 0, 0, 0, 0, -1, NULL, NULL, 0, 0 };
+  CtBind b = { nt, &e, 0, 0, 0, 0, 0, -1, NULL, NULL, 0, 0, c, call };
   for (int f = 0; f < e.nfx && ok; f++)
     if (e.fx[f].k != CT_FX_LOCAL && e.fx[f].k != CT_FX_ATTR && e.fx[f].k != CT_FX_EVAL &&
         (e.fx[f].k != CT_FX_CONST_SET || e.fx[f].vcode))
@@ -2517,6 +2970,7 @@ int ct_macro_form(Compiler *c, int call, int list, int j) {
   /* the call's value is the macro's: the class body's, when it is last */
   int last = -1, nout = 0;
   for (int f = 0; f < e.nfx; f++) if (ct_fx_kept(&b, &e.fx[f]) && tn[f]) { last = f; nout += tn[f]; }
+  for (int i = 0; i < b.nguard; i++) nout += ct_fx_kept(&b, &e.fx[b.guard[i].fx]) != 0;
   /* (only where the body's value is read: a class statement whose value is
      dropped, as nearly every one is, has its last statement's value read
      by no one) */
@@ -2536,7 +2990,11 @@ int ct_macro_form(Compiler *c, int call, int list, int j) {
   b.apply = 1;
   for (int f = 0, o = j; f < e.nfx; f++)
     if (e.fx[f].k == CT_FX_EVAL) for (int i = 0; i < tn[f]; i++) out[o++] = tid[f][i];
-    else if (ct_fx_kept(&b, &e.fx[f])) out[o++] = ct_fx_stmt(&b, c, list, call, &e.fx[f]);
+    else if (ct_fx_kept(&b, &e.fx[f])) {
+      for (int i = 0; i < b.nguard; i++)
+        if (b.guard[i].fx == f) out[o++] = ct_guard_stmt(nt, call, b.guard[i].as, e.fx[f].name);
+      out[o++] = ct_fx_stmt(&b, c, list, call, &e.fx[f]);
+    }
   if (!nout) { out[j] = ct_node_at(nt, "NilNode", call); nout = 1; }
   bb = nt_arr(nt, list, "body", &bn);
   memcpy(out + j + nout, bb + j + 1, sizeof(int) * (size_t)(bn - j - 1));

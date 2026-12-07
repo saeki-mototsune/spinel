@@ -183,7 +183,8 @@ module SQLite3
 
       initialize_extensions(options[:extensions])
 
-      ForkSafety.track(self)
+      # ForkSafety.discard only needs connections opened for writing.
+      ForkSafety.track(self) unless @readonly
 
       if block_given?
         begin
@@ -192,6 +193,15 @@ module SQLite3
           close
         end
       end
+    end
+
+    alias_method :close_native, :close
+    private :close_native
+
+    def close
+      close_native
+      ForkSafety.untrack(self) unless @readonly
+      self
     end
 
     # call-seq: db.encoding

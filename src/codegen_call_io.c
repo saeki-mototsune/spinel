@@ -31,8 +31,8 @@ static void emit_io_readlines_args(Compiler *c, const char *r, const int *pos, i
   }
   /* nil answers Kernel#readlines, which is private */
   buf_printf(b, "sp_bool _t%d = %s; if (!_t%d) sp_raise_cls(\"NoMethodError\", "
-                "\"private method 'readlines' called for nil\"); const char *_t%d = \"\\n\"; sp_int _t%d = 0; ",
-             tc, chomp, tf, ts, tl);
+                "\"private method 'readlines' called for nil\"); const char *_t%d = %s; sp_int _t%d = 0; ",
+             tc, chomp, tf, ts, g_writes_rs ? "sp_rs_default()" : "\"\\n\"", tl);
   if (np == 1)
     buf_printf(b, "if (sp_poly_nil_p(_t%d)) _t%d = NULL;\n"
                   "else if (sp_rbval_is_string(_t%d) || sp_poly_is_strbuf(_t%d)) _t%d = sp_poly_arg_str_chk(_t%d);\n"
@@ -167,7 +167,7 @@ static void emit_io_read_len_call(Compiler *c, const char *r, int len, Buf *b) {
     buf_printf(b, "; _t%d.tag == SP_TAG_NIL ? sp_File_read(%s) : sp_File_read_n(%s, sp_poly_arg_int_chk(_t%d)); })",
                tl, r, r, tl);
   }
-  else if (lt0 == TY_INT && node_has_oint_form(c, len)) {
+  else if (lt0 == TY_INT && repr_has_opt(c, len)) {
     int tl = ++g_tmp;
     buf_printf(b, "({ sp_oint _t%d = ", tl); emit_oint_expr(c, len, TY_INT, b);
     buf_printf(b, "; _t%d.nil ? sp_File_read(%s) : sp_File_read_n(%s, _t%d.v); })", tl, r, r, tl);
@@ -193,7 +193,8 @@ static void emit_io_line_args_spread(Compiler *c, const int *argv, int argc, int
   if (kwh >= 0) emit_poly_kw_all(c, kwh, th, any, 1, b);
   buf_printf(b, "const char *_t%d = NULL; SP_GC_ROOT_STR(_t%d); ", ls, ls);
   if (who)
-    buf_printf(b, "sp_int _t%d = 0; sp_bool _t%dz = sp_io_line_args(_t%d, &_t%d, &_t%d, \"%s\"); ", ll, ll, tpa, ls, ll, who);
+    buf_printf(b, "sp_int _t%d = 0; sp_bool _t%dz = sp_io_line_args(_t%d, &_t%d, &_t%d, \"%s\"); _t%d = SP_STR_BC(_t%d); ",
+               ll, ll, tpa, ls, ll, who, ls, ls);
   else
     buf_printf(b, "sp_oint _t%d = sp_io_gets_args(_t%d, &_t%d); ", ll, tpa, ls);
   buf_printf(b, "sp_bool _t%d = 0; ", lc);
@@ -772,7 +773,7 @@ static int emit_kernel_io_split(Compiler *c, int id, Buf *b, const NodeTable *nt
   int boxed[8];
   for (int i = 0; i < argc; i++) {
     TyKind at = repr_of(c, argv[i]).as_ty;
-    boxed[i] = at == TY_POLY || (oint_kind(repr_of(c, argv[i]).as_ty) && node_has_oint_form(c, argv[i]));
+    boxed[i] = at == TY_POLY || (oint_kind(at) && repr_has_opt(c, argv[i]));
     held[i] = hold_operand(c, argv[i], boxed[i] ? TY_POLY : at, boxed[i], ++g_tmp, 1, " ", &hb);
   }
   g_pre = saved_pre;
@@ -1485,7 +1486,7 @@ int emit_call_poly_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
                         "(sp_StrArray *)0", np);
         }
         else if (np) emit_io_readlines_args(c, tio, pos, np, kc.p ? kc.p : "0", b);
-        else buf_printf(b, "sp_File_readlines_sep(_t%d, \"\\n\", %s)", tio2, kc.p ? kc.p : "0");
+        else buf_printf(b, "sp_File_readlines_sep(_t%d, %s, %s)", tio2, g_writes_rs ? "sp_rs_default()" : "\"\\n\"", kc.p ? kc.p : "0");
         buf_puts(b, "; })");
         free(kc.p);
       }
@@ -2313,7 +2314,7 @@ int emit_call_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const ch
       else if (rsep < 0 && (!rchomp.p || sp_streq(rchomp.p, "0"))) buf_printf(b, "sp_File_readlines(%s)", r);
       else {
         buf_printf(b, "sp_File_readlines_sep(%s, ", r);
-        if (rsep >= 0) emit_expr(c, rsep, b); else buf_puts(b, "\"\\n\"");
+        if (rsep >= 0) emit_expr(c, rsep, b); else buf_puts(b, g_writes_rs ? "sp_rs_default()" : "\"\\n\"");
         buf_printf(b, ", %s)", rchomp.p ? rchomp.p : "0");
       }
       free(rchomp.p); free(rb.p); return 1;
@@ -2464,7 +2465,7 @@ int emit_call_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const ch
       int is_puts = sp_streq(name, "puts");
       /* An empty `print` (argc == 0, not puts) would emit an empty `({ })`,
          which is not a valid statement-expression; skip the block entirely. */
-      if (argc > 0 || is_puts) {
+      if (argc > 0 || is_puts || g_uses_ors) {
         emit_indent(g_pre, g_indent);
         buf_puts(g_pre, "({ ");
         for (int k = 0; k < argc; k++) {
@@ -2486,6 +2487,7 @@ int emit_call_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const ch
           free(abs[k].p);
         }
         if (is_puts && argc == 0) buf_printf(g_pre, "sp_File_write(%s, \"\\n\"); ", r);
+        if (!is_puts && g_uses_ors) buf_printf(g_pre, "sp_File_print_ors(%s); ", r);
         buf_puts(g_pre, "});\n");
       }
       else for (int k = 0; k < argc; k++) free(abs[k].p);
@@ -2538,7 +2540,7 @@ int emit_call_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const ch
       else {
         Buf esep, elim, echomp; memset(&esep, 0, sizeof esep); memset(&elim, 0, sizeof elim); memset(&echomp, 0, sizeof echomp);
         gets_sep_arg_texts(c, argv, argc, 1, &esep, &elim, &echomp);
-        buf_printf(b, "const char *_t%d = %s; SP_GC_ROOT_STR(_t%d); sp_int _t%d = %s; sp_bool _t%d = %s;",
+        buf_printf(b, "const char *_t%d = SP_STR_BC(%s); SP_GC_ROOT_STR(_t%d); sp_int _t%d = %s; sp_bool _t%d = %s;",
                    ls, esep.p, ls, ll, elim.p, lc, echomp.p);
         free(esep.p); free(elim.p); free(echomp.p);
         /* an Integer argument is the limit (gets_sep_arg_texts), and 0 is
@@ -2587,9 +2589,13 @@ int emit_call_handle_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
       int tf = ++g_tmp, tl = ++g_tmp;
       buf_printf(b, "({ int _t%d = ", tf);
       emit_kw_flag(c, chomp_kw, b);
-      buf_printf(b, "; const char *_t%d = sp_argf_gets(); SP_GC_ROOT_STR(_t%d);"
-                    " _t%d && _t%d && sp_str_byte_len(_t%d) > 0 && _t%d[sp_str_byte_len(_t%d) - 1] == '\\n'"
-                    " ? sp_str_chomp(_t%d) : _t%d; })", tl, tl, tl, tf, tl, tl, tl, tl, tl);
+      if (g_writes_rs)   /* (the separator it read by, an assigned `$/`) */
+        buf_printf(b, "; const char *_t%d = sp_argf_gets(); SP_GC_ROOT_STR(_t%d); _t%d ? sp_gets_chomp_rs(_t%d) : _t%d; })",
+                   tl, tl, tf, tl, tl);
+      else
+        buf_printf(b, "; const char *_t%d = sp_argf_gets(); SP_GC_ROOT_STR(_t%d);"
+                      " _t%d && _t%d && sp_str_byte_len(_t%d) > 0 && _t%d[sp_str_byte_len(_t%d) - 1] == '\\n'"
+                      " ? sp_str_chomp(_t%d) : _t%d; })", tl, tl, tl, tf, tl, tl, tl, tl, tl);
       return 1;
     }
     if (is_line_read(name)) { buf_puts(b, "sp_argf_gets()"); return 1; }

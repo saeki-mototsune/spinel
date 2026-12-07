@@ -122,9 +122,9 @@ int emit_op_kernel_string(Compiler *c, const BopCtx *x, Buf *b) {
   int argc = x->argc;
   const int *argv = x->argv ? x->argv : call_args(c->nt, x->id, &argc);
   int arg = argv[0], sym = comp_core_class(c, CORE_SYMBOL);
-  int str = sym >= 0 ? call_target(c, x->id, sym, "to_str", CT_IMPLIED, NULL) : -1;
+  int str = sym >= 0 ? cplan_method_target(c, x->id, sym, "to_str", CT_IMPLIED, NULL) : -1;
   MethodLookup lookup = { .def_class = -1 };
-  int text = sym >= 0 ? call_target(c, x->id, sym, "to_s", CT_IMPLIED, &lookup) : -1;
+  int text = sym >= 0 ? cplan_method_target(c, x->id, sym, "to_s", CT_IMPLIED, &lookup) : -1;
   int text_undef = lookup.kind == ML_NONE && lookup.why == MLW_UNDEF;
   if (str < 0 && text < 0 && !text_undef) {
     buf_puts(b, "sp_poly_as_strbuf(sp_kernel_string(");
@@ -316,7 +316,7 @@ int emit_op_kernel_conv(Compiler *c, const BopCtx *x, Buf *b) {
     Repr result = repr_of(c, id);
     TyKind rt9 = result.as_ty;
     if ((at == TY_INT || at == TY_FLOAT) && (rt9 == TY_INT || result.kind == RK_BOXED) &&
-        call_returns_nullable_int(c, av[0])) {
+        repr_has_opt(c, av[0])) {
       char ref[24];
       buf_puts(b, "({ "); emit_sentinel_bind(c, at, av[0], ref, sizeof ref, b);
       buf_puts(b, "if (!"); emit_slot_truthy(at, ref, b);
@@ -403,7 +403,7 @@ int emit_op_kernel_conv(Compiler *c, const BopCtx *x, Buf *b) {
       if (at == TY_UNKNOWN && (ek == NK_HashNode || ek == NK_KeywordHashNode || ek == NK_ArrayNode))
         at = TY_POLY_ARRAY; }
     /* the Float twin of Integer's nullable arm above */
-    if ((at == TY_INT || at == TY_FLOAT) && call_returns_nullable_int(c, av[0])) {
+    if ((at == TY_INT || at == TY_FLOAT) && repr_has_opt(c, av[0])) {
       char ref[24];
       buf_puts(b, "({ "); emit_sentinel_bind(c, at, av[0], ref, sizeof ref, b);
       buf_puts(b, "if (!"); emit_slot_truthy(at, ref, b);
@@ -475,7 +475,7 @@ int emit_op_kernel_conv(Compiler *c, const BopCtx *x, Buf *b) {
       int t = ++g_tmp;
       /* a nullable Integer or Float whose nil flag is set is nil, and
          Array(nil) is empty: the element goes in only when it is one */
-      if (at != TY_STRING && call_returns_nullable_int(c, av[0])) {
+      if (at != TY_STRING && repr_has_opt(c, av[0])) {
         char ref[24];
         buf_puts(b, "({ "); emit_sentinel_bind(c, at, av[0], ref, sizeof ref, b);
         buf_printf(b, "sp_%sArray *_t%d = sp_%sArray_new(); SP_GC_ROOT(_t%d); if (", ak, t, ak, t);
@@ -797,8 +797,13 @@ int emit_op_kernel_process(Compiler *c, const BopCtx *x, Buf *b) {
        the same END register it once */
     if (end_once) buf_printf(b, "({ static int _t%d; if (!SP_ATOMIC_EXCHANGE(&_t%d, 1, __ATOMIC_ACQ_REL)) { ", to, to);
     buf_puts(b, "sp_at_exit_push(");
-    /* (`at_exit(&pr)` registers the Proc the expression holds, not a block of its own) */
-    if (!emit_forwarded_proc_arg(c, nt_ref(nt, id, "block"), b)) emit_proc_literal(c, id, b);
+    /* (`at_exit(&pr)` registers the Proc the expression holds, not a block of its own;
+       a spliced method's `&b` is the block its caller handed it, or none) */
+    int ablk0 = nt_ref(nt, id, "block"), ablk = resolve_forwarded_block(c, ablk0);
+    const char *afwd = forwarded_real_proc(ablk0, ablk);
+    if (ablk < 0) buf_puts(b, afwd ? afwd : "NULL");
+    else if (ablk != ablk0) { if (!emit_forwarded_proc_arg(c, ablk, b)) emit_proc_literal(c, ablk, b); }
+    else if (!emit_forwarded_proc_arg(c, ablk0, b)) emit_proc_literal(c, id, b);
     buf_puts(b, ")");
     if (end_once) buf_puts(b, "; } 0; })");
     return 1;
@@ -978,7 +983,7 @@ int emit_op_kernel_introspect(Compiler *c, const BopCtx *x, Buf *b) {
   if (recv < 0 && is_freeze_family(name)) {
     Scope *s = comp_scope_of(c, id);
     int scid = s ? s->class_id : -1;
-    if (scid >= 0 && call_target(c, id, scid, name, 0, NULL) < 0) {
+    if (scid >= 0 && !cplan_has_method(c, id, scid, name, 0)) {
       if (!s->is_cmethod && !c->classes[scid].is_value_type) {
         if (sp_streq(name, "freeze"))
           buf_printf(b, "((sp_%s *)sp_gc_freeze((void *)%s))",
@@ -1069,6 +1074,7 @@ int emit_op_kernel_output(Compiler *c, const BopCtx *x, Buf *b) {
         if (sp_streq(name, "puts")) emit_puts_one(c, argv[k], b, 0);
         else emit_print_one(c, argv[k], b, 0);
       }
+      if (g_uses_ors && sp_streq(name, "print")) buf_puts(b, " sp_print_ors();");
     }
     buf_puts(b, " sp_box_nil(); })");
     return 1;
@@ -1115,7 +1121,11 @@ int emit_op_kernel_output(Compiler *c, const BopCtx *x, Buf *b) {
                sp_streq(name, "p") ? "fflush(stdout); " : "");   /* p flushes, as CRuby's does */
     char tv[16]; snprintf(tv, sizeof tv, "_t%d", t);
     /* a nullable number printed and handed on answers its oint */
-    if (oint_kind(at) && node_is_oint(c, id)) buf_printf(b, "%s(%s)", oint_unbox(at), tv);
+    /* (the call's own value boxed, where its argument is typed: a yield's
+       value at one site of a yielding method whose `p yield` answers every
+       site's, boxed) */
+    if (repr_of(c, id).kind == RK_BOXED && repr_of(c, argv[0]).kind != RK_BOXED) buf_puts(b, tv);
+    else if (oint_kind(at) && node_is_oint(c, id)) buf_printf(b, "%s(%s)", oint_unbox(at), tv);
     else emit_unbox_text(c, at, tv, b);
     buf_puts(b, "; })");
     return 1;
@@ -1420,9 +1430,12 @@ int emit_op_kernel_flow(Compiler *c, const BopCtx *x, Buf *b) {
         tag_kind = 3;
         const char *bp0 = block_param_name(c, blk, 0);
         if (bp0) {
+          Scope *csc = comp_scope_of(c, blk);
+          LocalVar *clv = csc ? scope_local(csc, bp0) : NULL;
           emit_indent(g_pre, g_indent);
           /* (one representation: in the parameter slot's face) */
-          buf_printf(g_pre, "lv_%s = SP_STR_TO(lv_%s, _ctagh%d);\n", rename_local(bp0), rename_local(bp0), t);
+          buf_printf(g_pre, "lv_%s = %s_ctagh%d);\n", rename_local(bp0),
+                     str_slot_face_open(repr_of_slot(c, clv).handle), t);
         }
       }
       if (tag_kind >= 0) {
@@ -1545,7 +1558,7 @@ int emit_op_kernel_flow(Compiler *c, const BopCtx *x, Buf *b) {
      Kernel.`("cmd"), and self's in a poly self dispatch's builtin default */
   if (sp_streq(name, "`") && nt_kind(nt, argv[0]) != NK_SplatNode &&
       repr_of(c, argv[0]).as_ty == TY_STRING &&
-      (recv < 0 ? call_target(c, id, -1, name, CT_INCLUDED, NULL) < 0
+      (recv < 0 ? !cplan_has_method(c, id, -1, name, CT_INCLUDED)
                 : an_kernel_backtick_recv(c, id, recv, 0, g_poly_builtin_arm && g_pd_skip == id))) {
     /* self in the default can be a BasicObject subclass's instance, which
        has no Kernel#`: it raises, as CRuby does */
@@ -1714,6 +1727,10 @@ int emit_call_kernel_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
     buf_printf(b, " _t%d; })", ta);
     return 1;
   }
+  if ((is_remove_method_name(name) || is_undef_method_name(name)) &&
+      emit_body_remove_undef(c, id, b, 0, 1))
+    return 1;
+  if ((is_undef_method_name(name) || is_remove_method_name(name)) && emit_dedit_undef(c, id, b)) return 1;
 
   return 0;
 }

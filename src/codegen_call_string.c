@@ -502,7 +502,7 @@ no_gsub_enum:
        receiver, the pattern and the position run in order, a nil receiver
        raises once they have, and the source is compiled then */
     if (are < 0 && ty_is_string(rt) && argc == 2 && repr_of(c, argv[0]).as_ty == TY_STRING &&
-        repr_of(c, argv[1]).as_ty == TY_INT && nt_kind(nt, argv[1]) != NK_SplatNode &&
+        (repr_of(c, argv[1]).as_ty == TY_INT || yield_site_type(c, argv[1]) == TY_POLY) && nt_kind(nt, argv[1]) != NK_SplatNode &&
         nt_ref(nt, id, "block") < 0 && (sp_streq(name, "match?") || sp_streq(name, "match"))) {
       int mp = sp_streq(name, "match?");
       int tr = ++g_tmp, ts = ++g_tmp, tp = ++g_tmp;
@@ -1323,20 +1323,15 @@ int emit_call_symbol_bool_string_arms(Compiler *c, int id, Buf *b, const NodeTab
        is the String itself where it is stored (`[@s.each_char { }]`
        stored the copy) */
     int th_ech = 0;
-    NodeKind rk_ech = nt_kind(nt, recv);
     Buf hb_ech; memset(&hb_ech, 0, sizeof hb_ech);
     int tr_line = 0, ts_line = 0, tc_line = 0, n_line = 0;
     if (is_line) emit_string_line_operands(c, recv, argc, argv, &tr_line, &ts_line, &tc_line, &n_line, b);
     else {
-      Buf rb = expr_buf(c, recv);
-      if ((rk_ech == NK_InstanceVariableReadNode || rk_ech == NK_ClassVariableReadNode ||
-           rk_ech == NK_GlobalVariableReadNode) && strbuf_slot_text(c, recv, &hb_ech)) {
-        th_ech = ++g_tmp;
-        buf_printf(b, "({ sp_String *_t%d = SP_STR_HDL(%s); SP_GC_ROOT(_t%d); ", th_ech, hb_ech.p, th_ech);
-      }
-      buf_printf(b, "({ const char *_t%d = %s; SP_GC_ROOT_STR(_t%d); ", ts, rb.p ? rb.p : "", ts);
-      free(rb.p);
-      if (!recv_never_nil(c, recv)) buf_printf(b, "if (!_t%d) sp_nil_recv(\"%s\"); ", ts, name);
+      emit_str_form_handle(c, recv, &hb_ech);
+      th_ech = ++g_tmp;
+      buf_printf(b, "({ sp_String *_t%d = %s; SP_GC_ROOT(_t%d); ", th_ech, hb_ech.p ? hb_ech.p : "NULL", th_ech);
+      if (!recv_never_nil(c, recv)) buf_printf(b, "if (!_t%d) sp_nil_recv(\"%s\"); ", th_ech, name);
+      buf_printf(b, "const char *_t%d = sp_strbuf_read_own(_t%d); SP_GC_ROOT_STR(_t%d); ", ts, th_ech, ts);
     }
     free(hb_ech.p);
     /* Save outer variable before loop to restore it afterward */
@@ -1398,8 +1393,8 @@ int emit_call_symbol_bool_string_arms(Compiler *c, int id, Buf *b, const NodeTab
     if (is_line && answer.kind == RK_BOXED && !native_handle_wanted(c, id)) buf_printf(b, " } _t%d; })", tr_line);
     else if (is_line && native_handle_wanted(c, id)) buf_printf(b, " } sp_poly_as_strbuf(_t%d); })", tr_line);
     else if (is_line) buf_printf(b, " } sp_poly_recv_s(_t%d, \"%s\"); })", tr_line, name);
-    else buf_printf(b, " } _t%d; })", ts);
-    if (th_ech) buf_printf(b, "; sp_strbuf_read(_t%d); })", th_ech);
+    else if (native_handle_wanted(c, id)) buf_printf(b, " } _t%d; })", th_ech);
+    else buf_printf(b, " } sp_strbuf_read(_t%d); })", th_ech);
     return 1;
   }
 
@@ -1457,7 +1452,7 @@ int emit_op_string_scrub_block(Compiler *c, const BopCtx *x, Buf *b) {
   int argc;
   const int *argv = call_args(nt, x->id, &argc);
   int ts = ++g_tmp, tl = ++g_tmp, tp = ++g_tmp, tout = ++g_tmp, tb = ++g_tmp, tn = ++g_tmp, tbin = ++g_tmp;
-  emit_indent(g_pre, g_indent); buf_printf(g_pre, "const char *_t%d = %s; SP_GC_ROOT_STR(_t%d);\n", ts, x->rtext, ts);
+  emit_indent(g_pre, g_indent); buf_printf(g_pre, "const char *_t%d = SP_STR_BC(%s); SP_GC_ROOT_STR(_t%d);\n", ts, x->rtext, ts);
   if (argc == 1 && nt_kind(nt, argv[0]) != NK_NilNode) {
     Buf ab; memset(&ab, 0, sizeof ab); emit_boxed(c, argv[0], &ab);
     emit_indent(g_pre, g_indent);
@@ -1529,7 +1524,6 @@ static void emit_string_prepend_ordered(Compiler *c, int recv_tmp, int argc,
 }
 
 int emit_string_handle_append(Compiler *c, int id, Buf *b, const char *name, int recv, int argc, const int *argv) {
-  const NodeTable *nt = c->nt;
   /* The zero-argument row still checks frozen state and answers self,
      including when an outer call has held the receiver as a handle. */
   if (argc == 0 && is_string_append_or_prepend(name) &&
@@ -1540,7 +1534,7 @@ int emit_string_handle_append(Compiler *c, int id, Buf *b, const char *name, int
       buf_printf(b, "({ sp_String *_t%d = SP_STR_HDL(%s); if (sp_String_is_frozen(_t%d)) "
                     "sp_raise_frozen_str(sp_String_cstr(_t%d)); ", t, ref.p, t, t);
       free(ref.p);
-      if (repr_of(c, id).handle || native_handle_wanted(c, id)) buf_printf(b, "_t%d; })", t);
+      if (native_handle_wanted(c, id)) buf_printf(b, "_t%d; })", t);
       else buf_printf(b, "sp_strbuf_read(_t%d); })", t);
       return 1;
     }
@@ -1552,22 +1546,18 @@ int emit_string_handle_append(Compiler *c, int id, Buf *b, const char *name, int
        buffer with args-then-contents, keeping the handle stable (#3227). */
     { Buf sref0; memset(&sref0, 0, sizeof sref0);
       int sr = nt_paren_single(c->nt, recv);
-      const char *sn = nt_kind(nt, sr) == NK_CallNode ? nt_str(nt, sr, "name") : NULL;
-      Repr rp = repr_of(c, sr);
-      int chain_handle = sn && is_append_concat(sn) && rp.handle && repr_is_strbuf(rp);
       /* or a route over a handle (`(+s) << x`), which
          appends to the String it hands on */
-      int hr0 = chain_handle ? 0 : strbuf_recv_handle(c, id, sr, &sref0);
+      int hr0 = strbuf_recv_handle(c, id, sr, &sref0);
       /* a route over a handle (a chain of calls answering their receiver
          over one, `id(s).concat(x).insert(0, y) << z`) that
          strbuf_recv_handle did not take is emitted whole */
       Buf lb; memset(&lb, 0, sizeof lb);
-      if (!chain_handle && !hr0 && emit_recv_route_handle(c, id, sr, &lb)) hr0 = 2;
-      if (chain_handle || hr0) {
+      if (!hr0 && emit_recv_route_handle(c, id, sr, &lb)) hr0 = 2;
+      if (hr0) {
         int tb2 = ++g_tmp;
         buf_printf(b, "({ sp_String *_t%d = ", tb2);
-        if (chain_handle) emit_expr(c, sr, b);
-        else buf_puts(b, lb.p ? lb.p : sref0.p);
+        buf_puts(b, lb.p ? lb.p : sref0.p);
         free(lb.p); free(sref0.p);
         buf_puts(b, ";");
         /* (prepend builds its text with sp_str_concat, which allocates) */
@@ -1604,7 +1594,7 @@ int emit_string_handle_append(Compiler *c, int id, Buf *b, const char *name, int
         }
         /* an append marked to hand out the handle (`r = obj.buf << x`)
            answers the receiver itself; otherwise its String read */
-        if (repr_of(c, id).handle || native_handle_wanted(c, id)) buf_printf(b, " _t%d; })", tb2);
+        if (native_handle_wanted(c, id)) buf_printf(b, " _t%d; })", tb2);
         else buf_printf(b, " sp_strbuf_read(_t%d); })", tb2);
         return 1;
       }
@@ -1903,7 +1893,7 @@ static void str_mut_bytes(Buf *b, int t) { buf_printf(b, "sp_String_cstr(_t%d)",
    value is kept as one, else its bytes, the payload view every face macro
    finds the handle of */
 static void str_mut_self_answer(Compiler *c, const BopCtx *x, int t, Buf *b) {
-  if (repr_of(c, x->id).handle || native_handle_wanted(c, x->id)) buf_printf(b, " _t%d; })", t);
+  if (native_handle_wanted(c, x->id)) buf_printf(b, " _t%d; })", t);
   else buf_printf(b, " sp_strbuf_read(_t%d); })", t);
 }
 
@@ -2015,7 +2005,6 @@ static void str_mut_value_answer(Compiler *c, const BopCtx *x, const StrMutOp *o
     else emit_unbox_text(c, w.as_ty, tn, b);
   }
   else if (wbox) emit_boxed(c, o->node, b);
-  else if (w.handle) { buf_puts(b, "SP_STR_HDL("); emit_expr(c, o->node, b); buf_puts(b, ")"); }
   else emit_expr(c, o->node, b);
   buf_puts(b, "; })");
 }

@@ -270,7 +270,7 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
     }
     /* Mutex#synchronize { ... } answers its block's value as well: its oint
        where the block's tail can be nil (`3 if c`, `c ? 3 : nil`) */
-    if (sp_streq(nm, "synchronize") && r >= 0 && rt == TY_MUTEX && an2 == 0 && blk >= 0 && nt_kind(nt, blk) == NK_BlockNode) {
+    if (sp_streq(nm, "synchronize") && r >= 0 && (rt == TY_MUTEX || rt == TY_POLY) && an2 == 0 && blk >= 0 && nt_kind(nt, blk) == NK_BlockNode) {
       int bb = nt_ref(nt, blk, "body");
       int bn = 0; const int *bs = bb >= 0 ? nt_arr(nt, bb, "body", &bn) : NULL;
       return bn > 0 && (node_has_oint_form_ctx(c, bs[bn - 1], ctx) || nt_kind(nt, bs[bn - 1]) == NK_NilNode);
@@ -284,7 +284,10 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
       int sa = nt_ref(nt, node, "arguments"), san = 0;
       const int *sav = nt_arr(nt, sa, "arguments", &san);
       int lv = sav[san - 1];
-      return nt_kind(nt, lv) == NK_NilNode || repr_of_ctx(c, lv, ctx).kind == RK_BOXED || node_has_oint_form_ctx(c, lv, ctx);
+      if (lv < 0) return 0;
+      if (nt_kind(nt, lv) == NK_NilNode) return 1;
+      ReprKind lk = (ReprKind)repr_of_ctx(c, lv, ctx).kind;
+      return lk == RK_BOXED || lk == RK_OPT;
     }
     /* `x.tap { ... }` answers its receiver, in the receiver's form */
     if (kernel && is_tap_name(nm) && blk >= 0 && nt_kind(nt, blk) == NK_BlockNode && r >= 0 && oint_kind(rt)) return node_is_oint_ctx(c, r, ctx);
@@ -564,12 +567,8 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
          ((sp_streq(nm, "pop") || sp_streq(nm, "shift")) && an2 == 0))) return 1;
     if (r >= 0 && ty_is_hash(rt) && (sp_streq(nm, "delete") || sp_streq(nm, "find_index"))) return 1;
     if (r >= 0 && ty_is_obj_array(rt) && (sp_streq(nm, "index") || sp_streq(nm, "find_index")) && an2 == 1) return 1;
-    int md_recv = (rt == TY_MATCHDATA) ||
-                  (rt == TY_POLY && ty_poly_handle_face_args(nm, an2) == TY_MATCHDATA &&
-                   cplan_user(c, node).dispatch == CP_NONE);
-    if (r >= 0 && md_recv && (sp_streq(nm, "bytebegin") || sp_streq(nm, "byteend"))) return 1;
-    if (is_range_bound_reader(nm) && r >= 0 &&
-        (md_recv || rt == TY_RANGE || rt == TY_FLOAT_RANGE)) return 1;
+    if (r >= 0 && an_matchdata_opt_int(c, node, rt, nm, an2)) return 1;
+    if (is_range_bound_reader(nm) && r >= 0 && (rt == TY_RANGE || rt == TY_FLOAT_RANGE)) return 1;
     if (r >= 0 && (ty_is_num_array(rt))) {
       /* an Integer / Float array's element answers: nil when empty or missing */
       if (an2 == 0 && blk < 0 &&
@@ -801,6 +800,10 @@ TyKind repr_opt_kind(const Compiler *c, int node) {
   return r.kind == RK_OPT ? r.as_ty : TY_UNKNOWN;
 }
 
+int repr_has_opt(const Compiler *c, int node) {
+  return node >= 0 && (nt_kind(c->nt, node) == NK_NilNode || repr_opt_kind(c, node) != TY_UNKNOWN);
+}
+
 /* repr.h: the write's slot holds the rule's handle */
 int repr_write_share(const Compiler *c, int node) {
   if (node < 0) return 0;
@@ -896,7 +899,7 @@ static int repr_boxed_native_handle(Compiler *c, int v) {
     for (int i = 0; i < p.n && arm < 0; i++)
       if (p.arm[i].key == ks[j]) arm = i;
     /* (a class with no arm and no method_missing raises NoMethodError,
-       which answers no String: strbuf_poly_user_boxes) */
+       which answers no String) */
     if (arm < 0) {
       if (ks[j] < 0 || ks[j] >= c->nclasses || call_target(c, v, ks[j], METHOD_MISSING_NAME, CT_METHODS, NULL) >= 0 ||
           call_answers(c, -1, ks[j], nm, 0, NULL))
@@ -1124,7 +1127,8 @@ int repr_self_boxed(const Compiler *c, int scope) {
   static const int cores[] = { CORE_OBJECT, CORE_NUMERIC, CORE_ARRAY, CORE_HASH };
   for (size_t i = 0; i < sizeof cores / sizeof cores[0]; i++)
     if (s->class_id == comp_core_class(c, cores[i])) return 1;
-  return 0;
+  /* (a Range's too, where a Range of another kind reaches the reopening's methods: g_range_self_boxed) */
+  return g_range_self_boxed && s->class_id == comp_core_class(c, CORE_RANGE);
 }
 
 int repr_self_shared(const Compiler *c, int node) {
@@ -1174,15 +1178,6 @@ int repr_env_store_operand(Compiler *c, int v) {
       !env_value_recv(c, recv, comp_ntype(c, recv))) return -1;
   TyKind ty = comp_ntype_settled(c, argv[1]);
   return ty_is_string(ty) ? argv[1] : -1;
-}
-/* Does string conversion `node` hand on a handle: the operand it ends in,
-   through further conversions, is a boxed value or a route that carries
-   one through the value emitter? */
-static int repr_conversion_hands_handle(Compiler *c, int node) {
-  int x = repr_string_conversion_operand(c, node), more;
-  while ((more = x >= 0 ? repr_string_conversion_operand(c, x) : -1) >= 0) x = more;
-  return x >= 0 && (repr_of(c, x).kind == RK_BOXED || repr_is_strbuf(repr_of(c, x)) ||
-                    repr_call_returns_handle(c, x) || strbuf_slot_has(c, x));
 }
 /* Where the boxed form of a shared-mutable String comes from, as emit_boxed
    decides it for a node stored as (or holding) the handle. */
@@ -1286,7 +1281,6 @@ static Repr repr_of_ctx(const Compiler *c, int node, ReprQueryCtx ctx) {
   repr_layout(&r, r.as_ty);
   r.narrowed = comp_nilnarrow_of(c, node);
   r.handle = 0;
-  r.read_raw = c->strbuf_read_raw ? c->strbuf_read_raw[node] != 0 : 0;
   /* a node is boxed as the type it is stored as; a nil-guard narrowing is
      read where the value is used, not where it is boxed */
   TyKind kt = r.as_ty;
@@ -1299,8 +1293,7 @@ static Repr repr_of_ctx(const Compiler *c, int node, ReprQueryCtx ctx) {
   }
   r.opt_producer = (unsigned)opt_producer;
   r.strbuf_src = (unsigned char)repr_strbuf_src(c, node, kt);
-  if (r.strbuf_src == RS_SLOT_POLY && !(r.narrowed == TY_STRING)) r.kind = RK_BOXED;
-  else if (r.strbuf_src != RS_NONE) r.kind = RK_PTR;
+  if (r.strbuf_src != RS_NONE) r.kind = RK_PTR;
   /* a pointer that can be nil (repr_may_nil); a by-value user object the
      nil fact says may be nil too, whose layout has no nil to hold it in */
   if ((r.kind == RK_PTR || r.kind == RK_VOBJ) &&
@@ -1316,12 +1309,39 @@ static Repr repr_of_ctx(const Compiler *c, int node, ReprQueryCtx ctx) {
   return r;
 }
 
+static int repr_cache_eligible(const Compiler *c, int node) {
+  return c->repr_sealed && c->node_repr && node >= 0 && node < c->node_repr_cap &&
+         !sp_yield_site_type_hook && view_depth() == 0 && !imemo_dep_on &&
+         !ivs_in_flight() && comp_ty_edits != 0;
+}
+
+static Repr repr_of_plain_cached(const Compiler *c, int node) {
+  if (!repr_cache_eligible(c, node)) return repr_of_ctx(c, node, repr_ctx_plain());
+  unsigned long ver = comp_ty_edits;
+  if (c->node_repr_ver[node] == ver) {
+    if (g_repr_check) {
+      Repr fresh = repr_of_ctx(c, node, repr_ctx_plain());
+      if (memcmp(&c->node_repr[node], &fresh, sizeof fresh) != 0)
+        fprintf(stderr, "repr-check: conflict: materialized Repr mismatch on node %d (%s)\n",
+                node, nt_type(c->nt, node));
+    }
+    return c->node_repr[node];
+  }
+  Repr r = repr_of_ctx(c, node, repr_ctx_plain());
+  if (comp_ty_edits == ver) {
+    ((Compiler *)c)->node_repr[node] = r;
+    ((Compiler *)c)->node_repr_ver[node] = ver;
+  }
+  return r;
+}
+
 Repr repr_of(const Compiler *c, int node) {
+  if (repr_cg_ctx_is_plain(node)) return repr_of_plain_cached(c, node);
   return repr_of_ctx(c, node, repr_ctx_codegen());
 }
 
 Repr repr_of_static(const Compiler *c, int node) {
-  return repr_of_ctx(c, node, repr_ctx_plain());
+  return repr_of_plain_cached(c, node);
 }
 
 int repr_elem_nil_reach(const Compiler *c, int node) {
@@ -1461,7 +1481,7 @@ const char *repr_form_name(int form) {
   static const char *const names[RF__COUNT] = {
     "PASS", "NIL_EFFECT", "INT", "INT_NIL", "FLT", "FLT_NIL", "BIGINT", "STR",
     "BOOL", "SYM", "STRUCT", "NULLABLE", "NULLABLE_DYN", "VOBJ",
-    "STRBUF_HANDLE", "STRBUF_FRESH", "PTR_ARRAY", "YIELD", "SPECIAL",
+    "STRBUF_HANDLE", "PTR_ARRAY", "YIELD", "SPECIAL",
   };
   return form >= 0 && form < RF__COUNT ? names[form] : "?";
 }
@@ -1725,6 +1745,18 @@ static void repr_check_block_params(Compiler *c) {
 
 void repr_seal(Compiler *c) {
   c->repr_sealed = 1;
+  int n = c->nt ? c->nt->count : 0;
+  free(c->node_repr);
+  free(c->node_repr_ver);
+  c->node_repr = NULL;
+  c->node_repr_ver = NULL;
+  c->node_repr_cap = 0;
+  if (n > 0) {
+    c->node_repr = sp_xcalloc((size_t)n, sizeof *c->node_repr);
+    c->node_repr_ver = sp_xcalloc((size_t)n, sizeof *c->node_repr_ver);
+    c->node_repr_cap = n;
+  }
+  if (comp_ty_edits == 0) comp_ty_edits = 1;
   if (g_repr_check) repr_check_block_params(c);
 }
 

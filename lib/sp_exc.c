@@ -68,6 +68,7 @@ int sp_builtin_class_id_of(const char *n) {
 /* Check if exception class name `raised` is the same as or a subclass of
    `target`, using both the built-in hierarchy and the user hierarchy callback. */
 const char *const *(*sp_user_exc_modules_fn)(const char *) = 0;
+int (*sp_user_exc_mod_match_fn)(const char *, const char *) = 0;
 
 /* Errno::EWOULDBLOCK and Errno::EAGAIN are the same class in CRuby, as are the
    IO::EWOULDBLOCKWait* and IO::EAGAINWait* pairs; a name-keyed hierarchy has to
@@ -241,6 +242,7 @@ static int sp_exc_level_matches(const char *cls, const char *target) {
   if (!mods && sp_user_exc_modules_fn) mods = sp_user_exc_modules_fn(cls);
   for (int i = 0; mods && mods[i]; i++)
     if (!strcmp(mods[i], target)) return 1;
+  if (sp_user_exc_mod_match_fn && sp_user_exc_mod_match_fn(cls, target)) return 1;
   return 0;
 }
 
@@ -1083,9 +1085,12 @@ sp_RbVal sp_exc_receiver_acc(sp_Exception *e) {SP_GC_ROOT(e);
   return e->xrecv;
 }
 /* LoadError#path: the feature a require that loaded nothing was given
-   (sp_raise_load_error); nil for one raised by hand, as in CRuby */
+   (sp_raise_load_error); nil for one raised by hand, as in CRuby, unless
+   the program set its @path, which CRuby's reader answers */
 sp_RbVal sp_exc_path_acc(sp_Exception *e) {SP_GC_ROOT(e);
   sp_exc_acc_gate(e, SP_BCLS_LOADERROR, "LoadError", "path");
+  sp_RbVal v;
+  if (e && sp_exc_ivar_get_fn && sp_exc_ivar_get_fn(e, "@path", &v)) return v;
   return e->has_key ? e->xkey : sp_box_nil();
 }
 sp_RbVal sp_exc_result_acc(sp_Exception *e) {SP_GC_ROOT(e);
