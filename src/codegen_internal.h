@@ -852,6 +852,12 @@ int iow_opnd_held(Compiler *c, int id);
 void *hcv_begin(Compiler *c, int node, int body, int blk, const char *bi, const char *bic,
                 const char *trip, int trip_node, int walk, Buf **bp);
 void hcv_end(Compiler *c, void *v, int indent);
+/* `a.size.times { |i| }` inside another loop's header-cache region: reads
+   a[i] in place and leaves its polls to that loop, as a proved while
+   (codegen_stmt.c). hc_count_loop_end puts the region's proof back. */
+typedef struct { void *r; const char *bi, *ba; char *bic, *bac; int on; } HcCountSave;
+int hc_count_loop_begin(Compiler *c, int recv, int body, const char *bi, const char *bic, HcCountSave *sv);
+void hc_count_loop_end(HcCountSave *sv);
 /* an array's block walk, versioned with a counter it steps (`i = 0` ahead,
    `i += 1` last) as its index where it has one */
 void *hcv_begin_walk(Compiler *c, int node, int body, int blk, const char *trip, int trip_node, Buf **bp);
@@ -966,6 +972,7 @@ void emit_state_release(Compiler *c, EmitUnitState *s, int rollback);
    block this proc body is (-1 for none): a `yield` of that method in here
    cannot reach the caller's block. */
 void refuse_yield_lost_block(Compiler *c, int id);
+void refuse_conv_hook_at(Compiler *c, int site, int val, const char *hook);   /* analyze_desugar.c: an implicit conversion a reopening's hook would not answer */
 /* Entering the body of a proc made from a literal block of scope `bs`, with
    `outer_block` the block the enclosing emission splices for its yields:
    sets g_proc_lost_yield_scope and returns the value to restore. */
@@ -1219,8 +1226,8 @@ void unit_pragma_reset(Buf *dst);
 void unit_file_key(const NodeTable *nt, int node, char *out, size_t sz);
 
 /* Static regex-literal table: each distinct (source, flags) pair compiles once
-   to an sp_re_pat_<i> global initialized in sp_tu_init(). */
-typedef struct { char **src; int *flg; int count, cap; } CgRegexTable;
+   to a global initialized in sp_tu_init(), named by re_pat_name. */
+typedef struct { char **src; int *flg; char **name; int count, cap; } CgRegexTable;
 extern CgRegexTable g_re;
 #define g_re_src   (g_re.src)
 #define g_re_flg   (g_re.flg)
@@ -1940,6 +1947,7 @@ void emit_case_expr(Compiler *c, int id, Buf *b);
 /* Find or add a RegularExpressionNode literal; returns its table index, or
    -1 if the node isn't a static regex literal. */
 int re_lit_index(Compiler *c, int nid);
+const char *re_pat_name(int i);   /* the C name of regex table entry i */
 int re_lit_node(Compiler *c, int nid);
 /* Codegen's whole-program lookups, built once and rebuilt when the node or
    scope count changes (#4966). cg_scope_nodes: the node ids whose nscope is
@@ -2071,6 +2079,8 @@ void ucall_emitted(int id);
 void ucall_refused(int id);
 /* how deep emit_inline_call_x is in spliced bodies (codegen_iter.c) */
 int inline_splice_depth(void);
+/* the call whose body emit_inline_call_x splices innermost, or -1 */
+int inline_splice_call(void);
 void inline_splice_depth_reset(int d);
 /* One refusal: where and what. Recorded in order for --emit-types. */
 typedef struct { const char *file; int line; const char *msg; } SpDiag;
@@ -2397,6 +2407,9 @@ void emit_poly_sum_seed(Compiler *c, int recv, int seed, Buf *b);
 void emit_c_escaped_n(Buf *b, const char *s, size_t len);
 int emit_str_eq_lit_tmp(Compiler *c, int t, int lit, Buf *b);
 void emit_c_escaped(Buf *b, const char *s);
+/* s as the text of a C string literal, escaped as emit_c_escaped escapes it:
+   s itself when it needs no escape (see codegen_util.c) */
+const char *c_lit_text(const char *s);
 /* A poly RHS assigned into a scalar slot needs an unbox. The statement form
    (emit_assign) and the expression form (`x = v` in value position) share the
    rule; #3303 was the expression form missing it. Returns 1 when it emitted. */
@@ -3137,7 +3150,7 @@ int view_mark(void);
    (masgn_el_back_kind). root_arm names the class of the dispatch whose default arm is being written when that
    arm runs a top-level def or Object's method (cplan_self_root_override), else -1: such a method takes no self,
    or self boxed; the arm's arguments are written with it cleared (emit_dispatch_arm_text). */
-typedef struct DsendFrame { int id, depth; const struct DsendFrame *up; } DsendFrame;
+typedef struct DsendFrame { int id, depth, via, *copies; const struct DsendFrame *up; } DsendFrame;
 typedef struct MasgnBack { int mw, n; const int *tv; } MasgnBack;
 struct SwitchRtId;
 typedef struct { int pd_skip, prbd_skip, builtin_arm, send_split, each_inline, each_dispatch, gap_watch; int *gap_hit; const char *arm_cls;
@@ -3169,6 +3182,7 @@ int view_push_root_arm(int cid);
    pushed and popped like a view (view_pop) and put back by view_unwind
    (face_of, analyze.h). */
 int view_push_face(int node, TyKind kind);
+int view_push_retype_face(int node, TyKind kind);
 /* the statement whose prelude buffer `pre` is open (emit_with_prelude), and
    the innermost such statement: 0 when none is open. view_push_stmt answers
    -1 (nothing to pop) when the stack is too deep to take one. */
@@ -3293,6 +3307,7 @@ int emit_op_str_affix_any(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_pattern(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_pattern_all(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_default_proc(Compiler *c, const BopCtx *x, Buf *b);
+void ensure_hash_dproc_set_tramp(TyKind hrt);
 int emit_op_hash_to_proc(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_aref(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_has_key(Compiler *c, const BopCtx *x, Buf *b);
@@ -3515,6 +3530,7 @@ int emit_op_poly_case_options(Compiler *c, const BopCtx *x, Buf *b);
 int user_defines_or_reads(Compiler *c, const char *name);
 /* does an instance method of that name call super? (codegen_call.c) */
 int user_defines_calls_super(Compiler *c, const char *name);
+int user_plain_class_defines(Compiler *c, const char *name);
 int splat_mutator_block_ok(Compiler *c, int id);
 int poly_cls_value_owns(Compiler *c, int id, const char *name);
 int poly_cls_value_may_arm(Compiler *c, int id, const char *name);
@@ -3768,6 +3784,7 @@ int emit_unresolved_coerced_h(Compiler *c, int node, TyKind target, int handle, 
 int emit_unresolved_coerced_text(Compiler *c, int node, TyKind target, const char *txt, Buf *b);
 int emit_unresolved_coerced_text_h(Compiler *c, int node, TyKind target, int handle, const char *txt, Buf *b);
 int call_answers_no_value(Compiler *c, int node);
+int untyped_cond_node(Compiler *c, int node);   /* an if / unless / `||` / `&&` of no type, held boxed */
 void emit_reading_no_value(Compiler *c, int id, void (*emit)(Compiler *, int, Buf *), Buf *b);
 void emit_int_divisor(Compiler *c, int node, Buf *b);
 void emit_float_expr(Compiler *c, int node, Buf *b);
@@ -3832,6 +3849,8 @@ int proc_body_calls_block(Compiler *c, int id);   /* a yield, or a call of the m
 int proc_body_has_return(Compiler *c, int id);
 int scope_creates_returning_proc(Compiler *c, int si);
 int fiber_body_uses_self(Compiler *c, int id);
+/* Does the visibility check a call of a guarded name writes read self as the caller's class (dedit_caller)? */
+int dedit_site_reads_self(Compiler *c, int id);
 void emit_fiber_new(Compiler *c, int id, Buf *b, int as_gen, int size_node);
 void emit_proc_literal(Compiler *c, int create, Buf *b);
 int is_builtin_reopen(const char *name);
