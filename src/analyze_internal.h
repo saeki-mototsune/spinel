@@ -41,6 +41,8 @@ int ie_kernel_global(const char *n);
 /* Forward declarations for FFI helpers defined later in this file. */
 int ffi_arg_int(const NodeTable *nt, int nid);
 TyKind ffi_spec_to_ty(const char *spec);
+TyKind ffi_ret_to_ty(const char *spec);
+int ffi_int64_boxes(const char *spec);
 int ffi_find_func(Compiler *c, const char *mod, const char *name);
 /* `Fiber.new { }`'s block, or -1 */
 int ffi_find_buf(Compiler *c, const char *mod, const char *name);
@@ -69,6 +71,7 @@ int local_takes_unwritten_value(Compiler *c, Scope *sc, const char *vn);
 int method_recv_nodes(Compiler *c, int recv, int **out);
 int proc_to_proc_method_nodes(Compiler *c, int recv, int **out);
 int local_sole_range_node(Compiler *c, int recv);
+int local_sole_range_shape(Compiler *c, int recv);
 int const_array_elems_all_int_array(Compiler *c, const char *cname);
 int *an_parent_map(const NodeTable *nt);
 /* (borrowed: an edit that changes the table's version or count, followed by
@@ -355,6 +358,8 @@ extern int yield_block_tails_next;
 /* The block value reaching `mi` from a child's `super` (see analyze_util.c). */
 TyKind yield_value_type_via_super(Compiler *c, int mi);
 int method_hands_block_tail(Compiler *c, int mi);   /* mi ends in a super handing its block to a yield-tailed chain */
+TyKind method_block_value(Compiler *c, int mi);   /* what the blocks mi is entered with answer, joined */
+int method_may_lack_block(Compiler *c, int mi);   /* may some call enter mi without a block? */
 /* Whether a block-passing call hands on its enclosing method's own block
    (`...`, `&` of the block parameter) rather than a proc value of its own. */
 int call_forwards_own_block(Compiler *c, int cid);
@@ -415,7 +420,7 @@ int an_block_captures(const NodeTable *nt, int node, int level);
 void an_block_env(const NodeTable *nt, int block, ANameSet *names, int *yields);
 const char *an_literal_name(const NodeTable *nt, int node);   /* a Symbol or String node's text, or NULL */
 int an_aliases_name(Compiler *c, const char *a, const char *b);   /* does the program alias method a or b (b may be NULL), or an alias it cannot read */
-const char *an_block_env_gap(const NodeTable *nt, int block);   /* why a define_method block cannot close over the method around it (it yields to its block, or writes a local through a named capture), or NULL */
+const char *an_block_env_gap(const NodeTable *nt, int block);   /* why a define_method block cannot close over the method around it (it yields to its block), or NULL */
 /* The return type of a call to method `mi`. A method whose body is just a
    bare `yield` returns the block's value -- and since it inlines per call
    site, use THIS site's block value type rather than the unified return. */
@@ -541,6 +546,7 @@ void elab_walk_leave(Compiler *c, int e);
 void elab_walk_rest(Compiler *c, int id, ElabPos pos);
 void elab_walk_site(Compiler *c, int id, const ElabPos *pos);
 int elab_header_entity(Compiler *c, int node, const ElabPos *pos);
+int elab_header_clash(Compiler *c, int node, int *value);
 void elab_place_path(Compiler *c, int node, int path, const ElabPos *pos);
 int scope_qualified_name(Compiler *c, int id, int np, int salt, char *out, size_t cap, char *rb, size_t rcap);
 char **elab_const_key_map(Compiler *c);
@@ -553,6 +559,7 @@ void elab_builder_entity(Compiler *c, int node, const ElabPos *pos);
 void elab_header_opened(Compiler *c, int node, int cls, int made);
 int elab_rec_open(Compiler *c, int node, int cp, const char *cname, const char *rname, int encl);
 void elab_prov_apply(Compiler *c);
+void elab_unplaced_headers_check(Compiler *c);
 void header_parent_encloses(Compiler *c, int par, int child, const char *leaf, int named);
 enum { ELAB_SITE_SURE = 2 };
 void elab_load_sites(Compiler *c, int stmt, void (*fn)(void *ud, int load, int in_place), void *ud);
@@ -577,6 +584,7 @@ void register_aliases(Compiler *c);
 void register_alias_methods(Compiler *c, int modules);   /* analyze_scope.c */
 void scope_copy_method_shape(Scope *dst, Scope *src);    /* analyze_scope.c */
 void register_undefs(Compiler *c);
+int class_side_undef(Compiler *c, int id, int cls, const char *name);   /* analyze_scope.c: an undef takes name from cls's class side at call id (1), may (2) */
 void register_removes(Compiler *c);
 int is_c_ident(const char *s);
 void register_globals_consts(Compiler *c);
@@ -606,7 +614,6 @@ void resolve_inherited_aliases(Compiler *c);
 void settle_object_builtin_aliases(Compiler *c);
 void settle_mixin_aliases(Compiler *c);       /* an alias names the method in effect where it appears */
 void process_include_body(Compiler *c, int ci, int body_node);
-void desugar_module_prepends(Compiler *c);
 void register_includes(Compiler *c);
 int desugar_included_self_class(Compiler *c, int body, const char *cn);
 int desugar_included_bare_builtin(Compiler *c, int body, const char *cn);
@@ -754,7 +761,9 @@ int interp_is_literal_fold(const NodeTable *nt, int id);         /* codegen_expr
 int is_fresh_array(Compiler *c, int v);                          /* analyze_pass.c */
 int an_is_fresh_hash_value(Compiler *c, int node);               /* analyze_pass.c */
 int an_is_fresh_array_value(Compiler *c, int node);              /* analyze_pass.c */
-int ivar_assigned_in_initialize(Compiler *c, int k, const char *ivn);  /* analyze.c */
+int ivar_assigned_in_initialize(Compiler *c, int k, const char *ivn);
+/* May an `allocate` make an object of class k with ivn unset (analyze.c)? */
+int allocated_without(Compiler *c, int k, const char *ivn);  /* analyze.c */
 int kwh_lookup(const NodeTable *nt, int kwh, const char *kname); /* codegen_fold.c */
 int lazy_endpoint_is_infinite(Compiler *c, int right);           /* codegen_call.c */
 int proc_form_source(Compiler *c, int s);                        /* codegen_util.c */
@@ -942,7 +951,6 @@ int builtin_enum_name_index(const char *name);
 void enum_send_copy_take(NodeTable *nt, int call);
 int an_class_includes_enumerable(Compiler *c, int ci);
 int method_body_next_to_return(NodeTable *nt, int id);
-void desugar_extended_module_attrs(Compiler *c);
 int desugar_enumerable_via_to_a(Compiler *c);
 int desugar_public_method(Compiler *c);
 int desugar_class_eval_value(Compiler *c);
@@ -1008,7 +1016,7 @@ int desugar_reopen_implicit_self(Compiler *c);
 int desugar_handle_ivars(Compiler *c);
 int desugar_fiber_prepended_init(Compiler *c);
 int desugar_handle_reopen_self_recv(Compiler *c);
-int desugar_call_or_write_reopen(Compiler *c);
+int desugar_call_or_write_reopen(Compiler *c, int settled);
 int ct_method_defined(const NodeTable *nt, const char *meth);   /* the program defines `meth` anywhere (analyze_ct.c) */
 int ct_method_defined_for_class_values(const NodeTable *nt, const int *parent, const char *meth);   /* ...where a class or module value reaches it */
 int ct_loop_consts_given_elsewhere(const NodeTable *nt, const int *parent, int count, int loop,
@@ -1025,9 +1033,9 @@ int ct_in_walk_loop_block(const NodeTable *nt, const int *parent, int call);   /
 
 /* the rows, in the order the stage runs them */
 enum {
-  LW_SYM_PROC_BLOCK, LW_FWD_SUPER_TO_REST, LW_FORWARDABLE_DELEGATORS, LW_NIL_BLOCK_ARG, LW_GUARDED_INCLUDE, LW_CONST_SET_WRITE, LW_THREAD_START, LW_MARSHAL_RESTORE, LW_SOCKET_OPEN, LW_SYSTEM_OPTIONS, LW_IO_POPEN_BLOCK,
+  LW_SYM_PROC_BLOCK, LW_FWD_SUPER_TO_REST, LW_FORWARDABLE_DELEGATORS, LW_NIL_BLOCK_ARG, LW_GUARDED_INCLUDE, LW_CONST_SET_WRITE, LW_THREAD_START, LW_MARSHAL_RESTORE, LW_SOCKET_OPEN, LW_SYSTEM_OPTIONS, LW_BACKTRACE_LOCATIONS, LW_IO_POPEN_BLOCK,
   LW_USER_BACKTICK, LW_LITERAL_UNDEF_METHOD, LW_EXPLICIT_INITIALIZE_CALLS, LW_NOARG_DISPLAY_WRAPPERS, LW_BIND_ATTR_HELPERS,
-  LW_PAREN_BLOCK_ARG, LW_PAREN_OPERANDS, LW_SEND_CLASS_MAKERS, LW_CLASS_VALUE_RECORD_BUILDERS, LW_BODY_SEND_DECL, LW_BODY_CLASS_EXEC_ARGS, LW_BUILTIN_REOPEN_SELF_CALLS, LW_BUILTIN_IVARS, LW_SELF_SUPERCLASS, LW_STRUCT_SUBCLASS_NEW_WRITE,
+  LW_PAREN_BLOCK_ARG, LW_PAREN_OPERANDS, LW_SEND_CLASS_MAKERS, LW_CLASS_VALUE_RECORD_BUILDERS, LW_BODY_SEND_DECL, LW_BODY_CLASS_EXEC_ARGS, LW_BUILTIN_REOPEN_SELF_CALLS, LW_RESCUE_NONLOCAL_REF, LW_BUILTIN_IVARS, LW_SELF_SUPERCLASS, LW_STRUCT_SUBCLASS_NEW_WRITE,
   LW_REFUSE_SUPERCLASS_EXPRS, LW_RESCUE_BLOCK_BODIES, LW_BIND_MEMBER_HELPERS,
   LW_MARK_SYM_PROC_BLOCKS, LW_BUILDER_BLOCK_PARAM, LW_BODY_LOCAL_SCOPES, LW_ERRNO_ALIASES, LW_PAREN_DEF_BODY, LW_MARK_MATCH_RANGES,
   LW_MARK_RANGE_LOCALS, LW_DUPLICATE_UNDERSCORE_PARAMS, LW_ENCODING_QUERIES, LW_ALIAS_METHOD_STRING_NAMES,
@@ -1134,6 +1142,9 @@ int elab_walk_replace(Compiler *c, int old, int with);   /* ...and node with, sp
 int elab_class_opening_body(Compiler *c, int cls, int i, int *header);   /* the i-th opening's statements of class cls the record holds (-1: none), -2 past the last; *header its header */
 int elab_stmt_list(Compiler *c, int node, int *frame);   /* the statement list statement node is an element of, *frame the class or module header around it (-1: main's); -1 for no statement */
 int sce_walk_frame(Compiler *c, HostStep *h, int frame);
+int sce_text_stmt_names(int s, void (*add)(void *ud, const char *name), void *ud);   /* the names a read statement's class_eval texts define */
+void sce_text_names_drop(void);
+int elab_text_names(const NodeTable *t, void (*add)(void *ud, const char *name), void *ud);
 void sce_pending_clear(void);   /* the texts' defs the folds ahead of the walk read are the walk's now */
 int enum_sites_after_graft(Compiler *c, HostStep *h, int body, int at, int n);   /* a grafted text's sites of a builtin's Ruby implementation take their copies */
 void host_lower_now(Compiler *c, HostStep *h, int owner, int body, int at, int n, int scope);
@@ -1160,11 +1171,12 @@ LowerFn desugar_guarded_include_at, desugar_guarded_include_left;         /* ana
 int desugar_builtin_ivars_def(Compiler *c, const char *cn, int d);
 LowerGate desugar_guarded_include_gate;
 LowerGate desugar_thread_start_gate, desugar_marshal_restore_gate, desugar_socket_open_gate;   /* analyze.c */
-LowerGate desugar_system_options_gate, desugar_io_popen_block_gate;
+LowerGate desugar_system_options_gate, desugar_io_popen_block_gate, desugar_backtrace_locations_gate;
 LowerFn desugar_thread_start_at, desugar_thread_start_left;
 LowerFn desugar_marshal_restore_at, desugar_marshal_restore_left;
 LowerFn desugar_socket_open_at, desugar_socket_open_left;
 LowerFn desugar_system_options_at, desugar_system_options_left;
+LowerFn desugar_backtrace_locations_at, desugar_backtrace_locations_left;
 LowerFn desugar_io_popen_block_at, desugar_io_popen_block_left;
 LowerGate desugar_itself_receiver_gate, desugar_builtin_kwsplat_gate;
 LowerFn desugar_itself_receiver_at, desugar_itself_receiver_left;
@@ -1225,6 +1237,7 @@ LowerFn desugar_anon_block_param_at, desugar_anon_block_param_left;
 LowerFn desugar_multi_value_jump_at, desugar_multi_value_jump_left;
 LowerFn desugar_block_destructure_params_at, desugar_block_destructure_params_left;  /* analyze_pass.c */
 LowerFn desugar_for_nonlocal_index_at, desugar_for_nonlocal_index_left;
+LowerFn desugar_rescue_nonlocal_ref_at, desugar_rescue_nonlocal_ref_left;
 LowerFn desugar_enum_for_with_args_at;                                       /* analyze.c */
 LowerFn desugar_enumerator_produce_at, desugar_enumerator_produce_left;
 LowerFn desugar_param_default_assigns_local_at;                              /* analyze_desugar.c */
@@ -1265,6 +1278,7 @@ int exc_ctor_self_class(Compiler *c, int id);
 int desugar_env_enum(Compiler *c);
 int desugar_obj_range_via_a(Compiler *c);
 int desugar_dir_surface(Compiler *c);
+int desugar_file_open_ensure(Compiler *c);
 int local_write_binds_value(NodeKind k);
 int desugar_enumerable_chain(Compiler *c);
 int desugar_called_visibility_block(Compiler *c);
@@ -1383,11 +1397,12 @@ int desugar_defined_method_call(Compiler *c);
 int desugar_respond_to_flag(Compiler *c);
 int desugar_respond_to_missing(Compiler *c);
 int desugar_respond_to_probe(Compiler *c);
-int desugar_call_op_write(Compiler *c);
+int desugar_call_op_write(Compiler *c, int settled);
 int desugar_program_name_op_write(Compiler *c);
 int desugar_gets_sets_lastline(Compiler *c);
 int desugar_argv_global(Compiler *c);
 int desugar_match_last_line(Compiler *c);
+int desugar_conv_keywords(Compiler *c);
 int desugar_reopened_op_write(Compiler *c);
 int desugar_array_at(Compiler *c);
 int desugar_unused_block_arg(Compiler *c);
@@ -1427,18 +1442,17 @@ int desugar_const_ivar_access(Compiler *c);
 int desugar_class_eval_ivars(Compiler *c);
 int cev_body_has_own_ivar(Compiler *c, int body);
 int desugar_builtin_ivars(Compiler *c);
+int desugar_builtin_ivars_subclasses(Compiler *c);
 int desugar_send_aliases(Compiler *c);
 int desugar_ext_forwarders(Compiler *c);
 const char *const *elab_prov_qualified_leaves(int *n);
 void elab_prov_free_leaves(void);
 int elab_prov_any(void);
-int desugar_inherited_aliases(Compiler *c);
 int desugar_builtin_alias_calls(Compiler *c);
 int desugar_core_initialize_calls(Compiler *c);
 int desugar_random_number_calls(Compiler *c);
 int desugar_readers_over_inherited_defs(Compiler *c);
 int desugar_inline_struct_blocks(Compiler *c);
-int desugar_singleton_class_meta(Compiler *c);
 int desugar_class_new_blocks(Compiler *c, HostStep *h);
 int desugar_extend_enumerable(Compiler *c, HostStep *h);
 int desugar_include_math_methods(Compiler *c, HostStep *h);
@@ -1454,6 +1468,8 @@ typedef struct {
   LoadPoint p;
 } InclSubst;
 void incl_subst(Compiler *c, NodeTable *nt, int node, const InclSubst *is, int self_mod);
+int incl_self_ivar_call(const NodeTable *nt, int node);   /* `instance_variable_get(:@x)`, `_set` or `_defined?` on self, the name a literal: its accessor kind + 1 */
+void incl_self_ivar_calls(Compiler *c, NodeTable *nt, int node, const InclSubst *is);   /* each such call of a hook's body, where self is the module: the module's accessor's */
 void incl_emit_stmt(const NodeTable *nt, int s, int **out, int *no, int *cap, char **frame);
 void incl_detach_shell(NodeTable *nt, int node, const int *out, int no);   /* an unwrapped container lets its statements go */
 int incl_hook_acts_on_param(const NodeTable *nt, int node, const char *param);
@@ -1476,6 +1492,10 @@ typedef struct { int *cls, n, one; } IvarSlots;
 int ivar_src_slots(Compiler *c, int v, const char **ivn, IvarSlots *sl);
 int ivar_value_slots(Compiler *c, int v, const char **ivn, IvarSlots *sl);
 void ivar_slots_free(IvarSlots *sl);
+/* the ivars a zero-argument getter's tail and every `return` hand back
+   (`@x`, `@x ||= v`, `@x = v`), their count; 0 when an exit is anything
+   else (analyze_pass.c) */
+int getter_exit_ivars(Compiler *c, int mi, const char **names, int max);
 void cr_collect_calls(Compiler *c, const NodeTable *nt, int id, char ***out, int *n, int *cap, int instance_self);
 void cr_collect_program_end(Compiler *c, char ***out, int *n, int *cap);   /* the printer of an uncaught exception */
 int cr_ty_builtin_value(Compiler *c, TyKind t);

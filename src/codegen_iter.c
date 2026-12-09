@@ -457,104 +457,19 @@ static int inline_self_below(Compiler *c, int id, int mi, int ecls) {
   return k >= 0 && ecls >= 0 && k != ecls && !c->classes[k].is_value_type && is_descendant(c, k, ecls) && cplan_pinned(c, id) ? k : -1;
 }
 
-/* a class method of a class (not a module, whose module_function twins
-   are its instance methods too) */
-static int cmethod_of_class(Compiler *c, const Scope *encl) {
-  return encl->is_cmethod && encl->class_id >= 0 && !comp_class_is_module(c, &c->classes[encl->class_id]);
-}
 static void emit_inline_receiver(Compiler *c, int mi, int recv, Buf *b) {
   if (g_inline_recv_expr) buf_puts(b, g_inline_recv_expr);  /* pre-hoisted cast (#2448) */
   else if (repr_self_handle(c, mi)) emit_strbuf_handle_of(c, recv, b);
   else emit_expr(c, recv, b);
 }
 
-static void inline_target_lookup(Compiler *c, int id, const char *name, int recv, InlineTarget *t) {
-  const NodeTable *nt = c->nt;
-  t->mi = -1; t->recv_class = -1; t->cm_class = -1; t->cm_self_id = 0; t->implicit_self = 0; t->self_below = 0;
-  if (recv < 0) {
-    /* A bare call resolves to self first, as Ruby does and as the analyzer
-       does (comp_self_call_mi): a top-level `def request` beside a class's
-       own `request` took the free function here, the inline declined on its
-       arity, and the fallback called a symbol the self method never had
-       because every other site inlined it (#4500). */
-    Scope *encl = comp_scope_of(c, id);
-    /* inside an instance_eval/exec splice self is the rebound receiver */
-    if (g_ie_class_id >= 0 && (t->mi = call_target(c, id, g_ie_class_id, name, 0, NULL)) >= 0)
-      t->recv_class = g_ie_class_id;
-    else if (encl && encl->class_id >= 0) {
-      if (encl->is_cmethod) t->mi = call_target(c, id, encl->class_id, name, CT_CMETHOD, NULL);
-      /* a class's class method has the class as self: its instance methods
-         are out of reach (a bare `new` is Class#new, not a yielding
-         instance `new` beside it) */
-      if (t->mi < 0 && !cmethod_of_class(c, encl)) {
-        t->mi = call_target(c, id, encl->class_id, name, 0, NULL);
-        if (t->mi >= 0) t->implicit_self = 1;
-        if ((t->recv_class = inline_self_below(c, id, t->mi, encl->class_id)) >= 0) t->self_below = 1;
-      }
-    }
-    else if (emit_self_class_body(c, id) >= 0) {
-      t->mi = call_target(c, id, g_class_body_id, name, CT_CMETHOD, NULL);
-      if (t->mi >= 0) t->cm_class = g_class_body_id;
-    }
-    if (t->mi < 0) t->mi = call_target(c, id, -1, name, CT_TOP, NULL);   /* free function */
-    /* A method of a module included at the top level is callable bare, like
-       a free function. A yielding one exists only inlined, so a call left to
-       the top-level-include arm in emit_call named a function that was never
-       emitted and the link failed. A module_function method is a class
-       method here, and it runs with the module as self, as it does when
-       called through the module. One that touches an instance variable is
-       left to that arm, which refuses it: main holds no module state. */
-    if (t->mi < 0) {
-      int imi = call_target(c, id, -1, name, CT_INCLUDED, NULL);
-      if (imi >= 0 && !scope_uses_ivars(c, imi)) {
-        t->mi = imi;
-        if (c->scopes[imi].is_cmethod) t->cm_class = c->scopes[imi].class_id;
-      }
-    }
-  }
-  else {
-    TyKind rt = repr_of(c, recv).as_ty;
-    NodeKind rk = nt_kind(nt, recv);
-    /* a scoped receiver (NS::Base.transaction { }) resolves by its leaf name,
-       the key classes are indexed under */
-    const char *cname = ((nt_is_const_ref_kind(rk)))
-                        ? key_name(c, recv) : NULL;
-    /* (the class the node names: an alias's too) */
-  int ci = cname ? const_node_class_index(c, recv) : rk == NK_SelfNode && class_body_self_ci(c, recv) >= 0 ? class_body_self_ci(c, recv) : self_class_static_ci(c, recv);
-    if ((t->mi = class_reopen_cmethod(c, id, recv, name)) >= 0) {
-      t->cm_class = c->scopes[t->mi].class_id;
-      t->cm_self_id = builtin_class_id(cname);
-    }
-    else if (ci >= 0) {
-      /* Cls.method with a yield block: look up as a class method (a
-         `new`: the one the call reaches, cplan_user_new) */
-      t->mi = is_new_name(name) ? cplan_user_new(c, id, ci) : call_target(c, id, ci, name, CT_CMETHOD, NULL);
-      t->cm_class = ci;
-    }
-    else if (ty_is_object(rt)) {
-      /* An instance receiver -- including a constant that holds an instance
-         (e.g. `S = Set.new(...); S.each { }`), which is not a class name so
-         falls through here rather than the class-method lookup above. */
-      t->recv_class = ty_object_class(rt);
-      t->mi = call_target(c, id, t->recv_class, name, 0, NULL);
-    }
-    else if (g_inline_recv_expr && g_inline_recv_class >= 0) {
-      /* poly-receiver dispatch arm (#2448): self is pre-bound to a cast of the
-         boxed receiver, and the concrete class is supplied out of band */
-      t->recv_class = g_inline_recv_class;
-      t->mi = call_target(c, id, t->recv_class, name, 0, NULL);
-    }
-  }
-}
-
-/* The same from the call's plan (call_plan.c), for the plans whose form says
-   the binding: a bare call on the enclosing class's chain, its class methods
-   in a class method, a class body's class method, a top-level method or an
-   included module's; a class constant's class method (a Class reopen's for a
-   builtin class); an instance receiver's own lookup. An instance_exec self
-   and a poly arm's receiver class are read into the plan (cplan_user_in).
-   0 for a plan of another kind, which keeps the lookup. `narrow` is
-   call_targets_yielding_method's shorter echo: a constant receiver only, and
+/* Resolve the inlineable target of call `id` from the call plan (call_plan.c):
+   a bare call on the enclosing class's chain, its class methods in a class
+   method, a class body's class method, a top-level method or an included
+   module's; a class constant's class method (a Class reopen's for a builtin
+   class); an instance receiver's own lookup. An instance_exec self and a poly
+   arm's receiver class are read into the plan (cplan_user_in). `narrow` is
+   call_targets_yielding_method's shorter query: a constant receiver only, and
    no Class reopen. */
 static int inline_target_plan(Compiler *c, int id, const char *name, int recv, int narrow,
                               InlineTarget *t) {
@@ -659,11 +574,6 @@ static int inline_target_plan(Compiler *c, int id, const char *name, int recv, i
   return 0;
 }
 
-static int inline_target_same(const InlineTarget *a, const InlineTarget *b) {
-  return a->mi == b->mi && a->recv_class == b->recv_class && a->cm_class == b->cm_class &&
-         a->cm_self_id == b->cm_self_id && a->implicit_self == b->implicit_self && a->self_below == b->self_below;
-}
-
 int emit_inline_call_x(Compiler *c, int id, Buf *b, int indent, int as_expr) {
   if (g_plan_check) ucall_emitted(id);
   const NodeTable *nt = c->nt;
@@ -674,27 +584,9 @@ int emit_inline_call_x(Compiler *c, int id, Buf *b, int indent, int as_expr) {
      here on the non-nil receiver (g_sn_skip): spliced ahead of the guard,
      the body ran on a nil receiver, where the call answers nil */
   if (sn_guard_pending(c, id)) return 0;
-  /* the target is the call's plan where its form says the binding;
-     otherwise, and under --plan-check as the assertion, the lookup */
   InlineTarget it;
-  /* (not the call emit_dedit_site makes a public one's: the method itself, the lookup's, g_dedit_open) */
-  int served = id != g_dedit_open && inline_target_plan(c, id, name, recv, 0, &it);
+  int served = inline_target_plan(c, id, name, recv, 0, &it);
   if (g_plan_check && served) cplan_served("inline-call");
-  if (g_plan_check || !served) {
-    InlineTarget ot;
-    inline_target_lookup(c, id, name, recv, &ot);
-    if (!served) {
-      if (g_plan_check && ot.mi >= 0)
-        fprintf(stderr, "plan-check: cplan-fallback: inline-call node %d %s%s\n", id, name,
-                g_ie_class_id >= 0 ? " (instance_exec self)" : "");
-      it = ot;
-    }
-    else if (!inline_target_same(&it, &ot))
-      fprintf(stderr, "plan-check: cplan-conflict: inline-call node %d %s: plan %d/%d/%d/%d/%d, "
-              "lookup %d/%d/%d/%d/%d\n", id, name, it.mi, it.recv_class, it.cm_class,
-              it.cm_self_id, it.implicit_self, ot.mi, ot.recv_class, ot.cm_class, ot.cm_self_id,
-              ot.implicit_self);
-  }
   int mi = it.mi, recv_class = it.recv_class, cm_class = it.cm_class;
   int cm_self_id = it.cm_self_id, implicit_self = it.implicit_self;
   if (mi < 0) return 0;
@@ -740,6 +632,9 @@ int emit_inline_call_x(Compiler *c, int id, Buf *b, int indent, int as_expr) {
       return 1;
     }
     free(vb.p);
+    /* ... and a protected one whose owner is below the caller's class raises under the test of self, ahead of
+       the body */
+    if (as_expr ? g_pre != NULL : 1) emit_protected_self_closed_ahead(c, id, as_expr ? g_pre : b, as_expr ? g_indent : indent);
   }
   /* A `return` inside the yielding method used to bail here -- but a bailed
      block call falls back to a plain function call against a symbol that is
@@ -1009,7 +904,7 @@ int emit_inline_call_x(Compiler *c, int id, Buf *b, int indent, int as_expr) {
   }
 
   /* declare method locals under renamed names */
-  emit_inlined_locals(c, &c->scopes[mi], tag, b, din);
+  emit_inlined_locals(c, &c->scopes[mi], tag, b, din, fwd_yield_proc ? -2 : block);
 
   char dflt_cm_self[32];
   const char *dflt_self = recv_self_deref ? selfbuf : NULL, *dflt_deref = recv_self_deref;
@@ -3479,8 +3374,13 @@ static int emit_poly_recv_block_dispatch_x(Compiler *c, int id, Buf *b, int inde
     int v = view_push(c, recv, ty_object(k));  /* so the inline entry classifies the receiver */
     size_t before = sw.len;
     int rv = result >= 0 ? view_push(c, id, TY_POLY) : -1;
+    /* an arm's value form: the raise under the test of self goes in the arm, ahead of the store, where the arm's
+       receiver is declared (the inlined value's own goes to the caller's prelude, outside the switch) */
+    int sv_gid = g_prot_guard_id;
+    if (result >= 0 && emit_protected_self_closed_ahead(c, id, &sw, indent + 1)) g_prot_guard_id = id;
     if (result >= 0) buf_printf(&sw, "_t%d = ", result);
     int armed = emit_inline_call_x(c, id, &sw, indent + 1, result >= 0);
+    g_prot_guard_id = sv_gid;
     if (result >= 0) { buf_puts(&sw, ";\n"); view_pop(c, rv); }
     int empty = !armed || sw.len == before;
     g_inline_recv_expr = sv_expr;
@@ -3740,58 +3640,10 @@ int call_targets_yielding_method(Compiler *c, int id) {
   const char *name = nt_str(nt, id, "name");
   if (!name) return 0;
   int recv = nt_ref(nt, id, "receiver");
-  /* the call's plan where its form says the target (inline_target_plan);
-     otherwise, and under --plan-check as the assertion, the echo below */
   InlineTarget it;
   int served = inline_target_plan(c, id, name, recv, 1, &it);
   if (g_plan_check && served) cplan_served("yielding-target");
-  if (served && !g_plan_check) return it.mi >= 0 && c->scopes[it.mi].yields;
-  int mi = -1;
-  if (recv < 0) {
-    /* emit_inline_call_x's order: the instance_exec class, then the
-       enclosing class chain (its class methods first in a class method),
-       then the class body, and only then the top level. Looking at the top
-       level first took a top-level def that does not yield for a class's
-       own yielding method of the same name, so the call was left to a plain
-       call of a function a yielding method never has; and in a class method
-       the instance chain was asked before the class methods. */
-    Scope *encl = comp_scope_of(c, id);
-    if (g_ie_class_id >= 0) mi = call_target(c, id, g_ie_class_id, name, 0, NULL);
-    if (mi < 0 && encl && encl->class_id >= 0) {
-      if (encl->is_cmethod) mi = call_target(c, id, encl->class_id, name, CT_CMETHOD, NULL);
-      if (mi < 0 && !cmethod_of_class(c, encl)) mi = call_target(c, id, encl->class_id, name, 0, NULL);
-    }
-    else if (mi < 0 && emit_self_class_body(c, id) >= 0)
-      mi = call_target(c, id, g_class_body_id, name, CT_CMETHOD, NULL);
-    if (mi < 0) mi = call_target(c, id, -1, name, CT_TOP, NULL);
-    /* A bare call to a method of a module included at the top level, which
-       emit_inline_call_x splices under the same condition. Missed here, a
-       block whose tail is such a call took the statement form, and the
-       splice read for the block's value was void: `check { raises? { raise
-       E } }` under `include T` gave "invalid argument type 'void' to unary
-       expression" at check's `unless yield`. */
-    if (mi < 0) {
-      int imi = call_target(c, id, -1, name, CT_INCLUDED, NULL);
-      if (imi >= 0 && !scope_uses_ivars(c, imi)) mi = imi;
-    }
-  }
-  else {
-    TyKind rt = repr_of(c, recv).as_ty;
-    NodeKind rk = nt_kind(nt, recv);
-    const char *cn = (nt_is_const_ref_kind(rk))
-                     ? key_name(c, recv) : NULL;
-    /* (the class the node names, as inline_target_lookup asks) */
-    int ci = cn ? const_node_class_index(c, recv) : rk == NK_SelfNode ? class_body_self_ci(c, recv) : -1;
-    if (ci >= 0) mi = call_target(c, id, ci, name, CT_CMETHOD, NULL);
-    else if (ty_is_object(rt)) mi = call_target(c, id, ty_object_class(rt), name, 0, NULL);
-  }
-  if (served && it.mi != mi)
-    fprintf(stderr, "plan-check: cplan-conflict: yielding-target node %d %s: plan %d, lookup %d\n",
-            id, name, it.mi, mi);
-  if (!served && g_plan_check && mi >= 0)
-    fprintf(stderr, "plan-check: cplan-fallback: yielding-target node %d %s\n", id, name);
-  if (served) mi = it.mi;
-  return mi >= 0 && c->scopes[mi].yields;
+  return it.mi >= 0 && c->scopes[it.mi].yields;
 }
 
 static int emit_inline_expr_held(Compiler *c, int id, Buf *b);
@@ -6031,12 +5883,21 @@ static int iter_range_upto_arms(Compiler *c, int id, Buf *b, int indent, const N
     int g0 = 0, wl0 = 0;
     char lbl0[32] = "";
     if (open0) { wl0 = ++g_tmp; snprintf(lbl0, sizeof lbl0, "_wl%d", wl0); emit_indent(b, indent); buf_printf(b, "sp_int _t%d;\n", ti0); }
-    emit_indent(b, indent);
-    { char v[32], f[40], s[32], l[32];
+    if (!open0 && range_lit_int_span(c, recv) >= 0) {
+      /* one with an Integer begin counts its passes, which a block loop's
+         region takes in runs (emit_int_count_walk_head) */
+      char cnt[48], from[48];
+      snprintf(cnt, sizeof cnt, "sp_range_count(_t%d)", t0); snprintf(from, sizeof from, "sp_range_count_from(_t%d)", t0);
+      emit_int_count_walk_head(b, indent, cnt, from, NULL, NULL, NULL, 0);
+    }
+    else {
+      char v[32], f[40], s[32], l[32];
       snprintf(v, sizeof v, "_t%d", ti0); snprintf(f, sizeof f, "_t%d.first", t0);
       snprintf(s, sizeof s, "_t%d", ts0); snprintf(l, sizeof l, "_t%d", te0);
+      emit_indent(b, indent);
       if (open0) g0 = emit_range_walk_head_at(b, indent, v, 0, f, s, l, lbl0);
-      else emit_range_walk_head(b, indent, v, 1, f, s, l); }
+      else emit_range_walk_head(b, indent, v, 1, f, s, l);
+    }
     emit_loop_body(c, body, b, indent + 1);
     emit_indent(b, indent); buf_puts(b, "}\n");
     if (open0) {
@@ -6175,7 +6036,27 @@ static int iter_range_upto_arms(Compiler *c, int id, Buf *b, int indent, const N
     char rbic[300]; snprintf(rbic, sizeof rbic, "lv_%s", p0);
     void *hcv = hcv_begin(c, id, body, block, p0_orig, rbic, rtrip, -1, 0, &b);
     int g = 0;
-    { Buf v; memset(&v, 0, sizeof v); char f[40], s[32], l[32];
+    int span = open ? -1 : range_lit_int_span(c, recv);
+    if (span == 1) {
+      /* `(a...b).each`: a step of one up to an end it stops short of, so
+         a counter climbs to it with no guard against the word's end, and
+         a walk in a block loop's region polls once per run of passes as
+         `n.times` does (cp_chunk_loops) */
+      int tw = ++g_tmp;
+      emit_indent(b, indent);
+      buf_printf(b, "for (sp_int _t%d = _t%d.first; _t%d < _t%d.last; _t%d++) {\n", tw, t, tw, t, tw);
+      emit_indent(b, indent + 1); buf_printf(b, "lv_%s = _t%d;\n", p0, tw);
+    }
+    else if (span == 0) {
+      /* `(a..b).each`: its end may be the word's last value, which a
+         counter past it would overflow, so the walk counts its passes */
+      char cnt[48], from[48], f[40], val[200];
+      snprintf(cnt, sizeof cnt, "sp_range_count(_t%d)", t); snprintf(from, sizeof from, "sp_range_count_from(_t%d)", t);
+      snprintf(f, sizeof f, "_t%d.first", t);
+      emit_int_count_walk_head(b, indent, cnt, from, f, "1", val, sizeof val);
+      emit_indent(b, indent + 1); buf_printf(b, "lv_%s = %s;\n", p0, val);
+    }
+    else { Buf v; memset(&v, 0, sizeof v); char f[40], s[32], l[32];
       buf_printf(&v, "lv_%s", p0); snprintf(f, sizeof f, "_t%d.first", t);
       snprintf(s, sizeof s, "_t%d", ts); snprintf(l, sizeof l, "_t%d", te);
       g = emit_range_walk_head_at(b, indent, v.p, 0, f, s, l, NULL); free(v.p); }
@@ -6316,46 +6197,62 @@ static int iter_range_upto_arms(Compiler *c, int id, Buf *b, int indent, const N
       char ubic[300]; snprintf(ubic, sizeof ubic, "lv_%s", p0);
       hcv = hcv_begin(c, id, body, block, p0_orig, ubic, utrip, -1, 0, &b);
     }
-    emit_indent(b, indent);
-    if (repr_of(c, argv[0]).as_ty == TY_FLOAT) {
-      buf_printf(b, "for (sp_int _t%d = ", ti); buf_puts(b, lo.p);
-      buf_puts(b, "; ");
-      if (tbr) buf_printf(b, "_t%d >= 0 && ", tbr);
-      buf_printf(b, "_t%d %s ", ti, up ? "<=" : ">="); buf_puts(b, hi.p);
-      buf_printf(b, "; _t%d%s) {\n", ti, up ? "++" : "--");
+    char cval[200] = "";
+    if (!tbw && !tbr && !tpv && repr_of(c, argv[0]).as_ty != TY_FLOAT) {
+      /* an Integer limit within the word: the walk counts its passes,
+         which a block loop's region takes in runs (emit_int_count_walk_head);
+         the receiver is taken once, as the head above took it */
+      char f[48], cnt[256], from[256];
+      if (nt_kind(nt, recv) == NK_IntegerNode) snprintf(f, sizeof f, "%s", lo.p);
+      else { int tf = ++g_tmp; emit_indent(b, indent); buf_printf(b, "sp_int _t%d = %s;\n", tf, lo.p); snprintf(f, sizeof f, "_t%d", tf); }
+      snprintf(cnt, sizeof cnt, "sp_range_walk_count(%s, %s, 0, %s)", f, hi.p, up ? "1" : "-1");
+      snprintf(from, sizeof from, "sp_range_walk_from(%s, %s, 0, %s)", f, hi.p, up ? "1" : "-1");
+      emit_int_count_walk_head(b, indent, cnt, from, f, up ? "1" : "-1", cval, sizeof cval);
     }
     else {
-      /* an Integer limit is the counter's last value: the loop steps only
-         while the next one is within it, so a limit of 2**63-1 ends the
-         loop where `_t <= limit; _t++` went past it and round forever */
-      int tg = ++g_tmp;
-      buf_printf(b, "for (sp_int _t%d = ", ti); buf_puts(b, lo.p);
-      buf_printf(b, ", _t%d = ", tg);
-      if (tbw) buf_printf(b, "_t%d >= 0 && ", tbw);
-      if (tbr) buf_printf(b, "_t%d >= 0 && ", tbr);
-      buf_printf(b, "_t%d %s ", ti, up ? "<=" : ">="); buf_puts(b, hi.p);
-      if (tpv) {
-        /* past the word: the boxed value steps on while it is within the
-           limit (the first one past is, as the limit lies ahead) */
-        buf_printf(b, "; _t%d; _t%d = _t%d.tag == SP_TAG_NIL ? (sp_int_loop_next(&_t%d, ", tg, tg, tpv, ti); buf_puts(b, hi.p);
-        buf_printf(b, ", %s) || (_t%d > 0 && (_t%d = sp_poly_add(sp_box_int(_t%d), sp_box_int(%s)), 1)))",
-                   up ? "1" : "-1", tbw, tpv, ti, up ? "1" : "-1");
-        buf_printf(b, " : (_t%d = sp_poly_add(_t%d, sp_box_int(%s)), sp_bigint_cmp((sp_Bigint *)_t%d.v.p, _t%d) %s 0)) {\n",
-                   tpv, tpv, up ? "1" : "-1", tpv, tbl, up ? "<=" : ">=");
+      emit_indent(b, indent);
+      if (repr_of(c, argv[0]).as_ty == TY_FLOAT) {
+        buf_printf(b, "for (sp_int _t%d = ", ti); buf_puts(b, lo.p);
+        buf_puts(b, "; ");
+        if (tbr) buf_printf(b, "_t%d >= 0 && ", tbr);
+        buf_printf(b, "_t%d %s ", ti, up ? "<=" : ">="); buf_puts(b, hi.p);
+        buf_printf(b, "; _t%d%s) {\n", ti, up ? "++" : "--");
       }
       else {
-        buf_printf(b, "; _t%d; _t%d = sp_int_loop_next(&_t%d, ", tg, tg, ti); buf_puts(b, hi.p);
-        buf_printf(b, ", %s)", up ? "1" : "-1");
-        if (tbw) buf_printf(b, " || (_t%d > 0 && sp_int_walk_past(%d))", tbw, up);
-        buf_puts(b, ") {\n");
+        /* an Integer limit is the counter's last value: the loop steps only
+           while the next one is within it, so a limit of 2**63-1 ends the
+           loop where `_t <= limit; _t++` went past it and round forever */
+        int tg = ++g_tmp;
+        buf_printf(b, "for (sp_int _t%d = ", ti); buf_puts(b, lo.p);
+        buf_printf(b, ", _t%d = ", tg);
+        if (tbw) buf_printf(b, "_t%d >= 0 && ", tbw);
+        if (tbr) buf_printf(b, "_t%d >= 0 && ", tbr);
+        buf_printf(b, "_t%d %s ", ti, up ? "<=" : ">="); buf_puts(b, hi.p);
+        if (tpv) {
+          /* past the word: the boxed value steps on while it is within the
+             limit (the first one past is, as the limit lies ahead) */
+          buf_printf(b, "; _t%d; _t%d = _t%d.tag == SP_TAG_NIL ? (sp_int_loop_next(&_t%d, ", tg, tg, tpv, ti); buf_puts(b, hi.p);
+          buf_printf(b, ", %s) || (_t%d > 0 && (_t%d = sp_poly_add(sp_box_int(_t%d), sp_box_int(%s)), 1)))",
+                     up ? "1" : "-1", tbw, tpv, ti, up ? "1" : "-1");
+          buf_printf(b, " : (_t%d = sp_poly_add(_t%d, sp_box_int(%s)), sp_bigint_cmp((sp_Bigint *)_t%d.v.p, _t%d) %s 0)) {\n",
+                     tpv, tpv, up ? "1" : "-1", tpv, tbl, up ? "<=" : ">=");
+        }
+        else {
+          buf_printf(b, "; _t%d; _t%d = sp_int_loop_next(&_t%d, ", tg, tg, ti); buf_puts(b, hi.p);
+          buf_printf(b, ", %s)", up ? "1" : "-1");
+          if (tbw) buf_printf(b, " || (_t%d > 0 && sp_int_walk_past(%d))", tbw, up);
+          buf_puts(b, ") {\n");
+        }
       }
     }
+    /* the walk's value: the counted walk's, else its counter */
+    if (!cval[0]) snprintf(cval, sizeof cval, "_t%d", ti);
     if (p0 && tpv) {
       emit_indent(b, indent + 1);
       buf_printf(b, "lv_%s = _t%d.tag == SP_TAG_NIL ? sp_box_int(_t%d) : _t%d;\n", p0, tpv, ti, tpv);
     }
-    else if (p0) { char ts[32]; snprintf(ts, sizeof ts, "_t%d", ti); emit_iter_param_assign(c, block, p0_orig, p0, TY_INT, ts, b, indent + 1); }
-    { char rs_es[32]; snprintf(rs_es, sizeof rs_es, "_t%d", ti);
+    else if (p0) emit_iter_param_assign(c, block, p0_orig, p0, TY_INT, cval, b, indent + 1);
+    { const char *rs_es = cval;
       int rs_np = 0; while (block_param_name(c, block, rs_np)) rs_np++;
       emit_iter_bind_rest(c, block, rs_np, TY_INT, rs_es, b, indent + 1); }
     emit_loop_body(c, body, b, indent + 1);
@@ -6840,16 +6737,14 @@ static int iter_enum_poly_walk_arms(Compiler *c, int id, Buf *b, int indent, con
     if (rev) { emit_indent(b, indent); buf_printf(b, "sp_int _t%d = sp_%sArray_length(%s);\n", tn, k, rb.p); }
     /* an Integer or Float array the loop's region caches (hc_iter_begin)
        is walked through that header, as a while loop's reads are: its
-       length and its elements below the nil-free length, the rest by the
-       accessor as before. A String or object array (or a table) has no
-       nil-free length (hc_ptr_array, hp): every element below the held
-       length is read where the header holds it. */
-    char hd[48] = "", hl[48], hw[48], hr[48];
+       length and, below it, its elements in place (a slot that holds an
+       oint takes the element's nil by the accessor). A String or object
+       array (or a table) is held the same way (hc_ptr_array, hp): every
+       element below the held length is read where the header holds it. */
+    char hd[48] = "", hl[48], hw[48];
     int hp = 0;
-    if (!rev && (ty_is_num_array(rt)) &&
-        hc_array(c, recv, rt == TY_FLOAT_ARRAY, hd, hl, hw, sizeof hd))
-      hc_read_len(hd, hr, sizeof hr);
-    else if (!rev && hc_ptr_array(c, recv, hd, hl, sizeof hd)) hp = 1;
+    int hn = !rev && ty_is_num_array(rt) && hc_array(c, recv, rt == TY_FLOAT_ARRAY, hd, hl, hw, sizeof hd);
+    if (!hn && !rev && hc_ptr_array(c, recv, hd, hl, sizeof hd)) hp = 1;
     /* the element and other arrays read at the index -- a counter the body
        steps once per pass, `i = 0` ahead of the walk -- in place, behind one
        test (hcv_begin_walk), as a while over the same array reads them */
@@ -6959,10 +6854,13 @@ static int iter_enum_poly_walk_arms(Compiler *c, int id, Buf *b, int indent, con
         }
         else if (hp) buf_printf(b, "lv_%s = %s[_t%d];\n", p0, hd, t);
         else if (hd[0] && !o0) {
+          /* the walk's own bound is the cached length, so _t is in range,
+             and an in-range get is the cached element whatever its nil bit
+             (an oint slot, below, takes the nil): the element itself, as a
+             while's read below its own bound is */
           buf_printf(b, "lv_%s = ", p0);
           int cob = ehcv ? iter_cob_open(c, recv, 0, et, t, b) : 0;
-          buf_printf(b, "SP_LIKELY((unsigned long long)_t%d < (unsigned long long)%s) ? %s[_t%d] : sp_%sArray_get(%s, _t%d)",
-                     t, hr, hd, t, k, rb.p, t);
+          buf_printf(b, "%s[_t%d]", hd, t);
           if (cob) hc_cob_mark(b, 2);
           buf_puts(b, ";\n");
         }
@@ -7654,8 +7552,12 @@ static int iter_ewi_zip_poly_arms(Compiler *c, int id, Buf *b, int indent, const
     /* the walk's value is read (twres): a generator's `y.yield` answers the
        block's value, as CRuby's each hands it back, so a step with no
        break, next or redo of its own runs as a value and feeds the walker
-       its answer (the walk pulled the element; nil was fed before) */
-    int feed_walk = twres && block >= 0 && nt_kind(nt, block) == NK_BlockNode &&
+       its answer (the walk pulled the element; nil was fed before). A
+       `x.n += 1` still written as one is a store with no value, kept where
+       no y.yield reads the answer (cow_statement_dropped) */
+    int last_bn = 0;
+    const int *last_b = body >= 0 ? nt_arr(c->nt, body, "body", &last_bn) : NULL;
+    int feed_walk = twres && !(last_bn > 0 && nt_kind(c->nt, last_b[last_bn - 1]) == NK_CallOperatorWriteNode) && block >= 0 && nt_kind(nt, block) == NK_BlockNode &&
                     !iter_step_needs_frame(c, block) && !subtree_has_loop_break(c, body);
     if (feed_walk) {
       Buf *sv_pre = g_pre; Buf sp = {0}, vb = {0};
@@ -8728,22 +8630,36 @@ static int emit_iteration_stmt_body(Compiler *c, int id, Buf *b, int indent) {
       emit_indent(b, indent);
       buf_printf(b, "if (_t%d.first == INTPTR_MIN) sp_raise_cls(\"ArgumentError\","
                     " \"#step for non-numeric beginless ranges is meaningless\");\n", tr);
-      emit_indent(b, indent);
-      buf_printf(b, "sp_int _t%d = _t%d.last - (_t%d.excl ? 1 : 0);\n", tl2, tr, tr);
-      int td2 = ++g_tmp;
-      emit_indent(b, indent);
-      buf_printf(b, "sp_int _t%d = _t%d.last == INTPTR_MAX ? INTPTR_MIN : _t%d.last + (_t%d.excl ? 1 : 0);\n",
-                 td2, tr, tr, tr);
-      emit_indent(b, indent);
-      { char v[32], f[40], s[32], l[80];
+      char elem[200];
+      snprintf(elem, sizeof elem, "_t%d", tv2);
+      if (range_lit_int_span(c, recv) >= 0) {
+        /* one with an Integer begin and end counts its passes, which a
+           block loop's region takes in runs (emit_int_count_walk_head) */
+        /* (an endless one stepping down walks to the word's bottom:
+           sp_range_step_last) */
+        char cnt[256], from[256], f[40], s[32];
+        snprintf(cnt, sizeof cnt, "sp_range_walk_count(_t%d.first, sp_range_step_last(_t%d, _t%d), sp_range_step_excl(_t%d, _t%d), _t%d)",
+                 tr, tr, ts2, tr, ts2, ts2);
+        snprintf(from, sizeof from, "sp_range_walk_from(_t%d.first, sp_range_step_last(_t%d, _t%d), sp_range_step_excl(_t%d, _t%d), _t%d)",
+                 tr, tr, ts2, tr, ts2, ts2);
+        snprintf(f, sizeof f, "_t%d.first", tr); snprintf(s, sizeof s, "_t%d", ts2);
+        emit_int_count_walk_head(b, indent, cnt, from, f, s, elem, sizeof elem);
+      }
+      else {
+        emit_indent(b, indent);
+        buf_printf(b, "sp_int _t%d = _t%d.last - (_t%d.excl ? 1 : 0);\n", tl2, tr, tr);
+        int td2 = ++g_tmp;
+        emit_indent(b, indent);
+        buf_printf(b, "sp_int _t%d = _t%d.last == INTPTR_MAX ? INTPTR_MIN : _t%d.last + (_t%d.excl ? 1 : 0);\n",
+                   td2, tr, tr, tr);
+        char v[32], f[40], s[32], l[80];
         snprintf(v, sizeof v, "_t%d", tv2); snprintf(f, sizeof f, "_t%d.first", tr);
         snprintf(s, sizeof s, "_t%d", ts2); snprintf(l, sizeof l, "(_t%d > 0 ? _t%d : _t%d)", ts2, tl2, td2);
-        emit_range_walk_head(b, indent, v, 1, f, s, l); }
-      if (p0) {
-        char elem[32]; snprintf(elem, sizeof elem, "_t%d", tv2);
-        emit_iter_param_assign(c, block, p0_orig, p0, TY_INT, elem, b, indent + 1);
+        emit_indent(b, indent);
+        emit_range_walk_head(b, indent, v, 1, f, s, l);
       }
-      { char rs_es[32]; snprintf(rs_es, sizeof rs_es, "_t%d", tv2);
+      if (p0) emit_iter_param_assign(c, block, p0_orig, p0, TY_INT, elem, b, indent + 1);
+      { const char *rs_es = elem;
         int rs_np = 0; while (block_param_name(c, block, rs_np)) rs_np++;
         emit_iter_bind_rest(c, block, rs_np, TY_INT, rs_es, b, indent + 1); }
       emit_loop_body(c, body, b, indent + 1);

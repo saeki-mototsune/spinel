@@ -344,11 +344,26 @@ static const BuiltinZeroOp bop_zero_ops[] = {
 #undef BZ_STR
 };
 
+#define BOP_NZERO ((int)(sizeof bop_zero_ops / sizeof bop_zero_ops[0]))
+#define BOP_ZERO_CAP 128
+_Static_assert(BOP_NZERO * 2 <= BOP_ZERO_CAP, "bop_zero_ht load factor <= 50%");
+static unsigned char bop_zero_ht[BOP_ZERO_CAP];
+static int bop_zero_built;
+
 const BuiltinZeroOp *bop_zero_find(TyKind recv, const char *name) {
   if (!name) return NULL;
-  for (unsigned i = 0; i < sizeof bop_zero_ops / sizeof bop_zero_ops[0]; i++) {
-    if (bop_zero_ops[i].recv != recv) continue;
-    if (sp_streq(name, bop_zero_ops[i].name)) return &bop_zero_ops[i];
+  if (!bop_zero_built) {
+    for (int i = 0; i < BOP_NZERO; i++) {
+      unsigned h = (((unsigned)bop_zero_ops[i].recv * 2654435761u) ^ sp_strhash(bop_zero_ops[i].name)) & (BOP_ZERO_CAP - 1);
+      while (bop_zero_ht[h]) h = (h + 1) & (BOP_ZERO_CAP - 1);
+      bop_zero_ht[h] = (unsigned char)(i + 1);
+    }
+    bop_zero_built = 1;
+  }
+  unsigned h = (((unsigned)recv * 2654435761u) ^ sp_strhash(name)) & (BOP_ZERO_CAP - 1);
+  for (unsigned slot; (slot = bop_zero_ht[h]) != 0; h = (h + 1) & (BOP_ZERO_CAP - 1)) {
+    const BuiltinZeroOp *r = &bop_zero_ops[slot - 1];
+    if (r->recv == recv && sp_streq(r->name, name)) return r;
   }
   return NULL;
 }
@@ -695,13 +710,13 @@ static const BuiltinOp bop_rows[] = {
 /* the TypeError names the operand as CRuby does (sp_cmperr_desc): a
    special constant (nil, true, false, an Integer, a Float, a Symbol) by its
    inspect, anything else by its class */
-#define CX_TYPEERROR "((void)($r), (sp_raise_cls(\"TypeError\", sp_sprintf(\"%s can't be coerced into Complex\", sp_cmperr_desc($b0))), (sp_Complex){0,0,0}))"
+#define CX_TYPEERROR "((void)($r), (sp_raise_cls(\"TypeError\", sp_sprintf(\"%s can't be coerced into Complex\", sp_cmperr_desc($b0))), sp_complex_new(0, 0, 0)))"
   { TY_COMPLEX, "real",        0, 127, BF_ANY, TY_POLY,       BOPE_TEMPLATE,
-    "({ sp_Complex _t$t = $r; sp_complex_comp_v(_t$t.re, _t$t.fl & SP_CPLX_RE_F); })" },
+    "({ sp_Complex _t$t = $r; sp_complex_re_box(_t$t); })" },
   { TY_COMPLEX, "imaginary",   0, 127, BF_ANY, TY_POLY,       BOPE_TEMPLATE,
-    "({ sp_Complex _t$t = $r; sp_complex_comp_v(_t$t.im, _t$t.fl & SP_CPLX_IM_F); })" },
+    "({ sp_Complex _t$t = $r; sp_complex_im_box(_t$t); })" },
   { TY_COMPLEX, "imag",        0, 127, BF_ANY, TY_POLY,       BOPE_TEMPLATE,
-    "({ sp_Complex _t$t = $r; sp_complex_comp_v(_t$t.im, _t$t.fl & SP_CPLX_IM_F); })" },
+    "({ sp_Complex _t$t = $r; sp_complex_im_box(_t$t); })" },
   { TY_COMPLEX, "conjugate",   0, 127, BF_ANY, TY_COMPLEX,    BOPE_TEMPLATE, "sp_complex_conjugate($r)" },
   { TY_COMPLEX, "conj",        0, 127, BF_ANY, TY_COMPLEX,    BOPE_TEMPLATE, "sp_complex_conjugate($r)" },
   /* abs/abs2: the CRuby class depends on the component classes (Integer
@@ -712,27 +727,27 @@ static const BuiltinOp bop_rows[] = {
   { TY_COMPLEX, "magnitude",   0, 127, BF_ANY, TY_POLY,       BOPE_NONE },
   { TY_COMPLEX, "abs2",        0,   0, BF_ANY, TY_POLY,       BOPE_TEMPLATE, "sp_complex_abs2_v($r)" },
   { TY_COMPLEX, "abs2",        0, 127, BF_ANY, TY_POLY,       BOPE_NONE },
-  { TY_COMPLEX, "arg",         0,   0, BF_ANY, TY_FLOAT,      BOPE_TEMPLATE, "({ sp_Complex _t$t = $r; atan2(_t$t.im, _t$t.re); })" },
+  { TY_COMPLEX, "arg",         0,   0, BF_ANY, TY_FLOAT,      BOPE_TEMPLATE, "({ sp_Complex _t$t = $r; atan2(sp_complex_im_f(_t$t), sp_complex_re_f(_t$t)); })" },
   { TY_COMPLEX, "arg",         0, 127, BF_ANY, TY_FLOAT,      BOPE_NONE },
-  { TY_COMPLEX, "angle",       0,   0, BF_ANY, TY_FLOAT,      BOPE_TEMPLATE, "({ sp_Complex _t$t = $r; atan2(_t$t.im, _t$t.re); })" },
+  { TY_COMPLEX, "angle",       0,   0, BF_ANY, TY_FLOAT,      BOPE_TEMPLATE, "({ sp_Complex _t$t = $r; atan2(sp_complex_im_f(_t$t), sp_complex_re_f(_t$t)); })" },
   { TY_COMPLEX, "angle",       0, 127, BF_ANY, TY_FLOAT,      BOPE_NONE },
-  { TY_COMPLEX, "phase",       0,   0, BF_ANY, TY_FLOAT,      BOPE_TEMPLATE, "({ sp_Complex _t$t = $r; atan2(_t$t.im, _t$t.re); })" },
+  { TY_COMPLEX, "phase",       0,   0, BF_ANY, TY_FLOAT,      BOPE_TEMPLATE, "({ sp_Complex _t$t = $r; atan2(sp_complex_im_f(_t$t), sp_complex_re_f(_t$t)); })" },
   { TY_COMPLEX, "phase",       0, 127, BF_ANY, TY_FLOAT,      BOPE_NONE },
   /* instance #polar ([abs, arg]) and #rect ([re, im]): poly pairs, since
      each element's class follows its component */
   { TY_COMPLEX, "polar",       0,   0, BF_ANY, TY_POLY_ARRAY, BOPE_TEMPLATE,
     "({ sp_Complex _t$t = $r; sp_PolyArray *_t$u = sp_PolyArray_new();"
     " sp_PolyArray_push(_t$u, sp_complex_abs_v(_t$t));"
-    " sp_PolyArray_push(_t$u, sp_box_float(atan2(_t$t.im, _t$t.re))); _t$u; })" },
+    " sp_PolyArray_push(_t$u, sp_box_float(atan2(sp_complex_im_f(_t$t), sp_complex_re_f(_t$t)))); _t$u; })" },
   { TY_COMPLEX, "polar",       0, 127, BF_ANY, TY_POLY_ARRAY, BOPE_NONE },
   { TY_COMPLEX, "rectangular", 0, 127, BF_ANY, TY_POLY_ARRAY, BOPE_TEMPLATE,
     "({ sp_Complex _t$t = $r; sp_PolyArray *_t$u = sp_PolyArray_new();"
-    " sp_PolyArray_push(_t$u, sp_complex_comp_v(_t$t.re, _t$t.fl & SP_CPLX_RE_F));"
-    " sp_PolyArray_push(_t$u, sp_complex_comp_v(_t$t.im, _t$t.fl & SP_CPLX_IM_F)); _t$u; })" },
+    " sp_PolyArray_push(_t$u, sp_complex_re_box(_t$t));"
+    " sp_PolyArray_push(_t$u, sp_complex_im_box(_t$t)); _t$u; })" },
   { TY_COMPLEX, "rect",        0, 127, BF_ANY, TY_POLY_ARRAY, BOPE_TEMPLATE,
     "({ sp_Complex _t$t = $r; sp_PolyArray *_t$u = sp_PolyArray_new();"
-    " sp_PolyArray_push(_t$u, sp_complex_comp_v(_t$t.re, _t$t.fl & SP_CPLX_RE_F));"
-    " sp_PolyArray_push(_t$u, sp_complex_comp_v(_t$t.im, _t$t.fl & SP_CPLX_IM_F)); _t$u; })" },
+    " sp_PolyArray_push(_t$u, sp_complex_re_box(_t$t));"
+    " sp_PolyArray_push(_t$u, sp_complex_im_box(_t$t)); _t$u; })" },
   { TY_COMPLEX, "-@",          0,   0, BF_ANY, TY_COMPLEX,    BOPE_TEMPLATE, "sp_complex_neg($r)" },
   { TY_COMPLEX, "-@",          0, 127, BF_ANY, TY_COMPLEX,    BOPE_NONE },
   { TY_COMPLEX, "+@",          0,   0, BF_ANY, TY_COMPLEX,    BOPE_TEMPLATE, "$r" },
@@ -787,10 +802,10 @@ static const BuiltinOp bop_rows[] = {
   { TY_COMPLEX, "**",  0, 127, BF_ANY, TY_COMPLEX, BOPE_NONE },
   /* Complex has no modulo: NoMethodError, not a compile abort (#2618) */
   { TY_COMPLEX, "%",      1, 1, BF_ANY, TY_COMPLEX, BOPE_TEMPLATE,
-    "((void)($r), (void)($e0), (sp_raise_cls(\"NoMethodError\", \"undefined method '%' for an instance of Complex\"), (sp_Complex){0,0,0}))" },
+    "((void)($r), (void)($e0), (sp_raise_cls(\"NoMethodError\", \"undefined method '%' for an instance of Complex\"), sp_complex_new(0, 0, 0)))" },
   { TY_COMPLEX, "%",      0, 127, BF_ANY, TY_COMPLEX, BOPE_NONE },
   { TY_COMPLEX, "modulo", 1, 1, BF_ANY, TY_COMPLEX, BOPE_TEMPLATE,
-    "((void)($r), (void)($e0), (sp_raise_cls(\"NoMethodError\", \"undefined method 'modulo' for an instance of Complex\"), (sp_Complex){0,0,0}))" },
+    "((void)($r), (void)($e0), (sp_raise_cls(\"NoMethodError\", \"undefined method 'modulo' for an instance of Complex\"), sp_complex_new(0, 0, 0)))" },
   { TY_COMPLEX, "modulo", 0, 127, BF_ANY, TY_COMPLEX, BOPE_NONE },
   /* to_i/to_f/to_r require a zero imaginary part (RangeError otherwise);
      numerator/denominator model the Integer-component case (den 1) */
@@ -807,26 +822,26 @@ static const BuiltinOp bop_rows[] = {
      its value (sp_complex_cmp_poly) */
   { TY_COMPLEX, "<=>",         1,   1, BF_ANY, TY_INT,        BOPE_TEMPLATE,
     "({ sp_Complex _t$t = $r; sp_RbVal _t$u = $b0; sp_complex_cmp_poly(_t$t, _t$u); })" },
-  { TY_COMPLEX, "zero?",       0,   0, BF_ANY, TY_BOOL,       BOPE_TEMPLATE, "({ sp_Complex _t$t = $r; (_t$t.re == 0.0 && _t$t.im == 0.0); })" },
+  { TY_COMPLEX, "zero?",       0,   0, BF_ANY, TY_BOOL,       BOPE_TEMPLATE, "({ sp_Complex _t$t = $r; (sp_complex_re_f(_t$t) == 0.0 && sp_complex_im_f(_t$t) == 0.0); })" },
   { TY_COMPLEX, "zero?",       0, 127, BF_ANY, TY_BOOL,       BOPE_NONE },
   { TY_COMPLEX, "nonzero?",    0,   0, BF_ANY, TY_POLY,       BOPE_TEMPLATE,
-    "({ sp_Complex _t$t = $r; (_t$t.re != 0.0 || _t$t.im != 0.0) ? sp_box_complex(_t$t) : sp_box_nil(); })" },
+    "({ sp_Complex _t$t = $r; (sp_complex_re_f(_t$t) != 0.0 || sp_complex_im_f(_t$t) != 0.0) ? sp_box_complex(_t$t) : sp_box_nil(); })" },
   { TY_COMPLEX, "nonzero?",    0, 127, BF_ANY, TY_POLY,       BOPE_NONE },
   { TY_COMPLEX, "real?",       0,   0, BF_ANY, TY_BOOL,       BOPE_TEMPLATE, "((void)($r), 0)" },
   { TY_COMPLEX, "real?",       0, 127, BF_ANY, TY_BOOL,       BOPE_NONE },
   { TY_COMPLEX, "integer?",    0,   0, BF_ANY, TY_BOOL,       BOPE_TEMPLATE, "((void)($r), 0)" },
   { TY_COMPLEX, "integer?",    0, 127, BF_ANY, TY_BOOL,       BOPE_NONE },
-  { TY_COMPLEX, "finite?",     0,   0, BF_ANY, TY_BOOL,       BOPE_TEMPLATE, "({ sp_Complex _t$t = $r; (isfinite(_t$t.re) && isfinite(_t$t.im)); })" },
+  { TY_COMPLEX, "finite?",     0,   0, BF_ANY, TY_BOOL,       BOPE_TEMPLATE, "({ sp_Complex _t$t = $r; (isfinite(sp_complex_re_f(_t$t)) && isfinite(sp_complex_im_f(_t$t))); })" },
   { TY_COMPLEX, "finite?",     0, 127, BF_ANY, TY_BOOL,       BOPE_NONE },
   { TY_COMPLEX, "infinite?",   0,   0, BF_ANY, TY_INT,        BOPE_TEMPLATE,
-    "({ sp_Complex _t$t = $r; (isinf(_t$t.re) || isinf(_t$t.im)) ? sp_oint_of(1) : sp_oint_nil(); })" },
+    "({ sp_Complex _t$t = $r; (isinf(sp_complex_re_f(_t$t)) || isinf(sp_complex_im_f(_t$t))) ? sp_oint_of(1) : sp_oint_nil(); })" },
   { TY_COMPLEX, "infinite?",   0, 127, BF_ANY, TY_INT,        BOPE_NONE },
   /* eql? / equal? on the unboxed value: component equality against a
      Complex (eql? also compares the component classes; the struct has no
      object identity, so a self-reference compares equal, matching the
      common x.equal?(x) probe), constant false against anything else */
   { TY_COMPLEX, "eql?",        1,   1, BF_ANY, TY_BOOL,       BOPE_TEMPLATE,
-    "({ sp_Complex _t$t = $r; sp_Complex _t$u = $e0; (_t$t.re == _t$u.re && _t$t.im == _t$u.im && _t$t.fl == _t$u.fl); })",
+    "({ sp_Complex _t$t = $r; sp_Complex _t$u = $e0; sp_complex_eql(&_t$t, &_t$u); })",
     BOP_K(TY_COMPLEX) },
   { TY_COMPLEX, "eql?",        1,   1, BF_ANY, TY_BOOL,       BOPE_TEMPLATE, "((void)($r), 0)" },
   { TY_COMPLEX, "eql?",        0, 127, BF_ANY, TY_BOOL,       BOPE_NONE },
@@ -969,9 +984,9 @@ static const BuiltinOp bop_rows[] = {
   { TY_RATIONAL, "abs2",        0, 127, BF_ANY, TY_RATIONAL,   BOPE_NONE },
   { TY_RATIONAL, "magnitude",   0,   0, BF_ANY, TY_RATIONAL,   BOPE_TEMPLATE, "sp_rational_abs($r)" },
   { TY_RATIONAL, "magnitude",   0, 127, BF_ANY, TY_RATIONAL,   BOPE_NONE },
-  { TY_RATIONAL, "to_c",        0,   0, BF_ANY, TY_COMPLEX,    BOPE_TEMPLATE, "((sp_Complex){sp_rational_to_f($r), 0, 1})" },
+  { TY_RATIONAL, "to_c",        0,   0, BF_ANY, TY_COMPLEX,    BOPE_TEMPLATE, "sp_complex_new(sp_rational_to_f($r), 0, 1)" },
   { TY_RATIONAL, "to_c",        0, 127, BF_ANY, TY_COMPLEX,    BOPE_NONE },
-  { TY_RATIONAL, "i",           0,   0, BF_ANY, TY_COMPLEX,    BOPE_TEMPLATE, "((sp_Complex){0.0, sp_rational_to_f($r), 2})" },
+  { TY_RATIONAL, "i",           0,   0, BF_ANY, TY_COMPLEX,    BOPE_TEMPLATE, "sp_complex_new(0.0, sp_rational_to_f($r), 2)" },
   { TY_RATIONAL, "rectangular", 0,   0, BF_ANY, TY_POLY_ARRAY, BOPE_TEMPLATE,
     "({ sp_Rational _t$t = $r; sp_PolyArray *_t$u = sp_PolyArray_new(); SP_GC_ROOT(_t$u);"
     " sp_PolyArray_push(_t$u, sp_box_rational(_t$t)); sp_PolyArray_push(_t$u, sp_box_int(0)); _t$u; })" },
@@ -1061,22 +1076,22 @@ static const BuiltinOp bop_rows[] = {
      against a Rational or an Integer exact; against a Float self converts
      to Float. A poly operand (a Rational out of a poly array, say) is not
      modeled and falls through to the generic path. */
-  { TY_RATIONAL, "+",   1, 1, BF_ANY, TY_COMPLEX, BOPE_TEMPLATE, "sp_complex_add(((sp_Complex){sp_rational_to_f($r), 0, 1}), $e0)", BOP_K(TY_COMPLEX) },
+  { TY_RATIONAL, "+",   1, 1, BF_ANY, TY_COMPLEX, BOPE_TEMPLATE, "sp_complex_add(sp_complex_new(sp_rational_to_f($r), 0, 1), $e0)", BOP_K(TY_COMPLEX) },
   { TY_RATIONAL, "+",   1, 1, BF_ANY, TY_FLOAT, BOPE_TEMPLATE, "(sp_rational_to_f($r) + $e0)", BOP_K(TY_FLOAT) },
   { TY_RATIONAL, "+",   1, 1, BF_ANY, TY_RATIONAL, BOPE_TEMPLATE, "sp_rational_add($r, $q0)", RAT_IR },
   { TY_RATIONAL, "+", 1, 1, BF_ANY, TY_POLY, BOPE_NONE, NULL, BOP_K(TY_POLY) },
   { TY_RATIONAL, "+", 1, 1, BF_ANY, TY_RATIONAL, BOPE_NONE, NULL, RAT_NOT_POLY },
-  { TY_RATIONAL, "-",   1, 1, BF_ANY, TY_COMPLEX, BOPE_TEMPLATE, "sp_complex_sub(((sp_Complex){sp_rational_to_f($r), 0, 1}), $e0)", BOP_K(TY_COMPLEX) },
+  { TY_RATIONAL, "-",   1, 1, BF_ANY, TY_COMPLEX, BOPE_TEMPLATE, "sp_complex_sub(sp_complex_new(sp_rational_to_f($r), 0, 1), $e0)", BOP_K(TY_COMPLEX) },
   { TY_RATIONAL, "-",   1, 1, BF_ANY, TY_FLOAT, BOPE_TEMPLATE, "(sp_rational_to_f($r) - $e0)", BOP_K(TY_FLOAT) },
   { TY_RATIONAL, "-",   1, 1, BF_ANY, TY_RATIONAL, BOPE_TEMPLATE, "sp_rational_sub($r, $q0)", RAT_IR },
   { TY_RATIONAL, "-", 1, 1, BF_ANY, TY_POLY, BOPE_NONE, NULL, BOP_K(TY_POLY) },
   { TY_RATIONAL, "-", 1, 1, BF_ANY, TY_RATIONAL, BOPE_NONE, NULL, RAT_NOT_POLY },
-  { TY_RATIONAL, "*",   1, 1, BF_ANY, TY_COMPLEX, BOPE_TEMPLATE, "sp_complex_mul(((sp_Complex){sp_rational_to_f($r), 0, 1}), $e0)", BOP_K(TY_COMPLEX) },
+  { TY_RATIONAL, "*",   1, 1, BF_ANY, TY_COMPLEX, BOPE_TEMPLATE, "sp_complex_mul(sp_complex_new(sp_rational_to_f($r), 0, 1), $e0)", BOP_K(TY_COMPLEX) },
   { TY_RATIONAL, "*",   1, 1, BF_ANY, TY_FLOAT, BOPE_TEMPLATE, "(sp_rational_to_f($r) * $e0)", BOP_K(TY_FLOAT) },
   { TY_RATIONAL, "*",   1, 1, BF_ANY, TY_RATIONAL, BOPE_TEMPLATE, "sp_rational_mul($r, $q0)", RAT_IR },
   { TY_RATIONAL, "*", 1, 1, BF_ANY, TY_POLY, BOPE_NONE, NULL, BOP_K(TY_POLY) },
   { TY_RATIONAL, "*", 1, 1, BF_ANY, TY_RATIONAL, BOPE_NONE, NULL, RAT_NOT_POLY },
-  { TY_RATIONAL, "/",   1, 1, BF_ANY, TY_COMPLEX, BOPE_TEMPLATE, "sp_complex_div(((sp_Complex){sp_rational_to_f($r), 0, 1}), $e0)", BOP_K(TY_COMPLEX) },
+  { TY_RATIONAL, "/",   1, 1, BF_ANY, TY_COMPLEX, BOPE_TEMPLATE, "sp_complex_div(sp_complex_new(sp_rational_to_f($r), 0, 1), $e0)", BOP_K(TY_COMPLEX) },
   { TY_RATIONAL, "/",   1, 1, BF_ANY, TY_FLOAT, BOPE_TEMPLATE, "(sp_rational_to_f($r) / $e0)", BOP_K(TY_FLOAT) },
   { TY_RATIONAL, "/",   1, 1, BF_ANY, TY_RATIONAL, BOPE_TEMPLATE, "sp_rational_div($r, $q0)", RAT_IR },
   { TY_RATIONAL, "/", 1, 1, BF_ANY, TY_POLY, BOPE_NONE, NULL, BOP_K(TY_POLY) },
@@ -1090,7 +1105,7 @@ static const BuiltinOp bop_rows[] = {
   /* fdiv(Complex) takes the quotient's Float, raising RangeError for a
      nonzero imaginary part. */
   { TY_RATIONAL, "fdiv",        1,   1, BF_ANY, TY_FLOAT,      BOPE_TEMPLATE,
-    "sp_complex_to_f(sp_complex_div(((sp_Complex){sp_rational_to_f($r), 0, 1}), $e0))", BOP_K(TY_COMPLEX) },
+    "sp_complex_to_f(sp_complex_div(sp_complex_new(sp_rational_to_f($r), 0, 1), $e0))", BOP_K(TY_COMPLEX) },
   { TY_RATIONAL, "fdiv",        1,   1, BF_ANY, TY_FLOAT,      BOPE_TEMPLATE, "(sp_rational_to_f($r) / sp_rational_to_f($e0))", BOP_K(TY_RATIONAL) },
   { TY_RATIONAL, "fdiv",        1,   1, BF_ANY, TY_FLOAT,      BOPE_TEMPLATE, "(sp_rational_to_f($r) / $f0)", BOP_K(TY_INT) | BOP_K(TY_FLOAT) },
   { TY_RATIONAL, "fdiv",        0, 127, BF_ANY, TY_FLOAT,      BOPE_NONE },
@@ -1267,7 +1282,7 @@ static const BuiltinOp bop_rows[] = {
   { TY_OBJ_RANGE, "step", 1, 1, BF_REQUIRED, TY_OBJ_RANGE, BOPE_NONE },  /* the receiver too; codegen_iter walks it by the begin's + */
   /* without a block: the members by the same walk, as an Enumerator */
   { TY_OBJ_RANGE, "step", 1, 1, BF_NONE, TY_POLY, BOPE_TEMPLATE, "({ sp_ObjRange *_t$T = $r; SP_GC_ROOT(_t$T); sp_RbVal _a$T = $b0; sp_orange_send(_t$T, \"step\", 1, _a$T); })", 0 },
-  { TY_OBJ_RANGE, "%", 1, 1, BF_NONE, TY_POLY, BOPE_TEMPLATE, "({ sp_ObjRange *_t$T = $r; SP_GC_ROOT(_t$T); sp_RbVal _a$T = $b0; sp_orange_send(_t$T, \"step\", 1, _a$T); })", 0 },
+  { TY_OBJ_RANGE, "%", 1, 1, BF_NONE, TY_POLY, BOPE_TEMPLATE, "({ sp_ObjRange *_t$T = $r; SP_GC_ROOT(_t$T); sp_RbVal _a$T = $b0; sp_orange_send(_t$T, \"%\", 1, _a$T); })", 0 },
   { TY_OBJ_RANGE, "first", 1, 1, BF_NONE, TY_POLY_ARRAY, BOPE_TEMPLATE, "({ sp_ObjRange *_t$T = $r; SP_GC_ROOT(_t$T); sp_orange_first_n(_t$T, $i0); })", 0 },
   { TY_OBJ_RANGE, "take", 1, 1, BF_NONE, TY_POLY_ARRAY, BOPE_TEMPLATE, "({ sp_ObjRange *_t$T = $r; SP_GC_ROOT(_t$T); sp_orange_take(_t$T, $i0); })", 0 },
   { TY_OBJ_RANGE, "to_a", 0, 0, BF_NONE, TY_POLY_ARRAY, BOPE_TEMPLATE, "sp_orange_to_a($r)", 0 },
@@ -2297,7 +2312,7 @@ static const BuiltinOp bop_rows[] = {
   { TY_INT,   "imag",        0,   0, BF_ANY,      TY_INT,         BOPE_TEMPLATE, "((void)($r), 0)" },
   { TY_INT,   "conj",        0,   0, BF_ANY,      TY_INT,         BOPE_TEMPLATE, "($r)" },
   { TY_INT,   "conjugate",   0,   0, BF_ANY,      TY_INT,         BOPE_TEMPLATE, "($r)" },
-  { TY_INT,   "i",           0,   0, BF_ANY,      TY_COMPLEX,     BOPE_TEMPLATE, "((sp_Complex){0.0, (sp_float)($r), 0})" },
+  { TY_INT,   "i",           0,   0, BF_ANY,      TY_COMPLEX,     BOPE_TEMPLATE, "sp_complex_new(0.0, (sp_float)($r), 0)" },
   { TY_INT,   "to_c",        0,   0, BF_ANY,      TY_COMPLEX,     BOPE_NONE },
   { TY_INT,   "arg",         0,   0, BF_ANY,      TY_POLY,        BOPE_TEMPLATE, "(($r) < 0 ? sp_box_float(3.141592653589793) : sp_box_int(0))" },  /* Integer 0 or Float PI */
   { TY_INT,   "angle",       0,   0, BF_ANY,      TY_POLY,        BOPE_TEMPLATE, "(($r) < 0 ? sp_box_float(3.141592653589793) : sp_box_int(0))" },
@@ -2350,7 +2365,7 @@ static const BuiltinOp bop_rows[] = {
   { TY_FLOAT, "angle",       0,   0, BF_ANY,      TY_POLY,        BOPE_TEMPLATE, "sp_float_arg($r)" },
   { TY_FLOAT, "phase",       0,   0, BF_ANY,      TY_POLY,        BOPE_TEMPLATE, "sp_float_arg($r)" },
   { TY_FLOAT, "to_c",        0,   0, BF_ANY,      TY_COMPLEX,     BOPE_NONE },
-  { TY_FLOAT, "i",           0, 127, BF_ANY,      TY_COMPLEX,     BOPE_TEMPLATE, "((sp_Complex){0.0, ($r), 2})" },
+  { TY_FLOAT, "i",           0, 127, BF_ANY,      TY_COMPLEX,     BOPE_TEMPLATE, "sp_complex_new(0.0, ($r), 2)" },
   { TY_FLOAT, "coerce",      1,   1, BF_ANY,      TY_FLOAT_ARRAY, BOPE_NONE },  /* [Float(other), self] */
   { TY_FLOAT, "divmod",      1,   1, BF_ANY,      TY_POLY_ARRAY,  BOPE_NONE },  /* [Integer, Float] */
   { TY_FLOAT, "infinite?",   0, 127, BF_ANY,      TY_INT,         BOPE_TEMPLATE, "({ sp_float _t$t = ($r); isinf(_t$t) ? sp_oint_of(_t$t > 0 ? 1LL : -1LL) : sp_oint_nil(); })", 0, 0, BOPF_NO_RAISE },  /* nil / 1 / -1 (an sp_oint) */
@@ -3317,12 +3332,17 @@ static const BuiltinOp bop_rows[] = {
 #undef BZ_ARG_SELF
 #undef BZ_ARG_NONE
 
-/* Row indices sorted by (receiver kind, name), plus an O(1) hash table from
-   (receiver kind, name) to the first matching position in bop_index[]. */
+/* Row indices sorted by (receiver kind, name), an O(1) hash table from
+   (receiver kind, name) to the first matching position in bop_index[], and an
+   O(1) name-only index chaining each name's rows in bop_rows[] table order. */
 static int bop_index[BOP_NROWS];
 static int *bop_ht;
 static unsigned bop_ht_mask;
+static int *bop_name_head;
+static unsigned bop_name_mask;
+static int bop_name_next[BOP_NROWS];
 static int bop_indexed;
+static int bop_key_first(TyKind rt, const char *name);
 
 static int bop_cmp_key(TyKind rt, const char *name, const BuiltinOp *r) {
 #ifdef SP_WORK_COUNT
@@ -3391,7 +3411,31 @@ static void bop_build_index(void) {
       bop_ht[h] = i;
     }
   }
+  size_t ncap = 16;
+  while (ncap < (size_t)BOP_NROWS * 2) ncap <<= 1;
+  bop_name_head = sp_xmalloc(ncap * sizeof(int));
+  if (bop_name_head) {
+    memset(bop_name_head, -1, ncap * sizeof(int));
+    bop_name_mask = (unsigned)(ncap - 1);
+    for (int i = BOP_NROWS - 1; i >= 0; i--) {
+      const char *nm = bop_rows[i].name;
+      unsigned h = sp_strhash(nm) & bop_name_mask;
+      while (bop_name_head[h] >= 0 && strcmp(bop_rows[bop_name_head[h]].name, nm) != 0)
+        h = (h + 1) & bop_name_mask;
+      bop_name_next[i] = bop_name_head[h];
+      bop_name_head[h] = i;
+    }
+  }
   bop_indexed = 1;
+}
+
+static int bop_name_first(const char *name) {
+  if (!bop_indexed) bop_build_index();
+  if (!bop_name_head) return -1;
+  unsigned h = sp_strhash(name) & bop_name_mask;
+  for (int i; (i = bop_name_head[h]) >= 0; h = (h + 1) & bop_name_mask)
+    if (sp_streq(bop_rows[i].name, name)) return i;
+  return -1;
 }
 
 static int bop_row_fits(const BuiltinOp *r, int argc, int has_block) {
@@ -3424,29 +3468,53 @@ static const BuiltinClassOp bop_class_rows[] = {
   { "IO", { TY_CLASS, "copy_stream", 0, 127, BF_ANY, TY_INT,        BOPE_NONE } },
   { "IO", { TY_CLASS, "sysopen",     1,   3, BF_ANY, TY_INT,        BOPE_IO_SYSOPEN } },
   { "IO", { TY_CLASS, "sysopen",     0, 127, BF_ANY, TY_INT,        BOPE_NONE } },
+  /* io/console's: the controlling terminal, or nil where there is none */
+  { "IO", { TY_CLASS, "console",     0,   0, BF_NONE, TY_IO,        BOPE_TEMPLATE, "sp_io_console()", 0, 0, BOPF_MAY_NIL, 0, "io/console" } },
+  { "IO", { TY_CLASS, "console",     0, 127, BF_ANY, TY_IO,         BOPE_NONE, NULL, 0, 0, BOPF_MAY_NIL, 0, "io/console" } },
   /* a Class.new or Module.new evaluated more than once, the desugar's
      lowering left with no argument and no block (cplan_class_new) */
   { "Class",  { TY_CLASS, "new", 0, 0, BF_NONE, TY_CLASS, BOPE_CLASS_NEW, NULL, 0, 0, BOPF_OWN_CLASS } },
   { "Module", { TY_CLASS, "new", 0, 0, BF_NONE, TY_CLASS, BOPE_CLASS_NEW, NULL, 0, 0, BOPF_OWN_CLASS } },
 };
 
+#define BOP_NCLASS ((int)(sizeof bop_class_rows / sizeof bop_class_rows[0]))
+enum { BOP_CLASS_BUCKETS = 32 };
+static int bop_class_head[BOP_CLASS_BUCKETS], bop_class_next[BOP_NCLASS];
+static int bop_class_built;
+static int bop_class_chain(const char *name) {
+  if (!bop_class_built) {
+    for (int b = 0; b < BOP_CLASS_BUCKETS; b++) bop_class_head[b] = -1;
+    for (int i = BOP_NCLASS - 1; i >= 0; i--) {
+      unsigned b = sp_strhash(bop_class_rows[i].op.name) & (BOP_CLASS_BUCKETS - 1);
+      bop_class_next[i] = bop_class_head[b];
+      bop_class_head[b] = i;
+    }
+    bop_class_built = 1;
+  }
+  return bop_class_head[sp_strhash(name) & (BOP_CLASS_BUCKETS - 1)];
+}
+
 const char *bop_class_owner(const char *cls, const char *name) {
   if (!cls || !name) return NULL;
+  int head = bop_class_chain(name);
+  if (head < 0) return NULL;
   const char *a;
   for (int i = 0; (a = builtin_ancestor_at(cls, i)); i++)
-    for (size_t k = 0; k < sizeof bop_class_rows / sizeof bop_class_rows[0]; k++)
+    for (int k = head; k >= 0; k = bop_class_next[k])
       if (sp_streq(bop_class_rows[k].cls, a) && sp_streq(bop_class_rows[k].op.name, name)) return bop_class_rows[k].cls;
   return NULL;
 }
 
 int bop_class_name_kwless(const char *name) {
-  for (size_t k = 0; name && k < sizeof bop_class_rows / sizeof bop_class_rows[0]; k++)
+  if (!name) return 0;
+  for (int k = bop_class_chain(name); k >= 0; k = bop_class_next[k])
     if (sp_streq(bop_class_rows[k].op.name, name) && !(bop_class_rows[k].op.flags & BOPF_KEYWORDS)) return 1;
   return 0;
 }
 int bop_class_keywords(const char *cls, const char *name) {
+  if (!cls || !name) return -1;
   int kw = -1;
-  for (size_t k = 0; cls && name && k < sizeof bop_class_rows / sizeof bop_class_rows[0]; k++)
+  for (int k = bop_class_chain(name); k >= 0; k = bop_class_next[k])
     if (sp_streq(bop_class_rows[k].cls, cls) && sp_streq(bop_class_rows[k].op.name, name))
       kw = kw > 0 || (bop_class_rows[k].op.flags & BOPF_KEYWORDS) ? 1 : 0;
   return kw;
@@ -3454,7 +3522,8 @@ int bop_class_keywords(const char *cls, const char *name) {
 
 const BuiltinClassOp *bop_class_find(const char *cls, const char *name, int argc, int has_block) {
   const char *own = bop_class_owner(cls, name);
-  for (size_t k = 0; own && k < sizeof bop_class_rows / sizeof bop_class_rows[0]; k++) {
+  if (!own) return NULL;
+  for (int k = bop_class_chain(name); k >= 0; k = bop_class_next[k]) {
     const BuiltinClassOp *r = &bop_class_rows[k];
     if (!sp_streq(r->cls, own) || !sp_streq(r->op.name, name)) continue;
     if ((sp_streq(own, cls) || !(r->op.flags & BOPF_OWN_CLASS)) && bop_row_fits(&r->op, argc, has_block)) return r;
@@ -3462,7 +3531,7 @@ const BuiltinClassOp *bop_class_find(const char *cls, const char *name, int argc
   return NULL;
 }
 
-int bop_class_row_count(void) { return (int)(sizeof bop_class_rows / sizeof bop_class_rows[0]); }
+int bop_class_row_count(void) { return BOP_NCLASS; }
 const BuiltinClassOp *bop_class_row(int i) { return i >= 0 && i < bop_class_row_count() ? &bop_class_rows[i] : NULL; }
 
 /* Kernel's hand-lowered functions, one row per name and arity form: CRuby's arity (from the tables above;
@@ -3523,10 +3592,26 @@ static const BuiltinOp bop_kernel_fn_rows[] = {
   { BOP_KERNEL, "require_relative",  1, 1,           BF_ANY,      TY_BOOL,       BOPE_KERNEL_REQUIRE, NULL, 0, 0, BOPF_PRIVATE | BOPF_ARM_COUNT, 4 },
 };
 #define BOP_NKFN ((int)(sizeof bop_kernel_fn_rows / sizeof bop_kernel_fn_rows[0]))
+enum { BOP_KFN_BUCKETS = 128 };
+static int bop_kfn_head[BOP_KFN_BUCKETS], bop_kfn_next[BOP_NKFN];
+static int bop_kfn_built;
+static int bop_kfn_chain(const char *name) {
+  if (!bop_kfn_built) {
+    for (int b = 0; b < BOP_KFN_BUCKETS; b++) bop_kfn_head[b] = -1;
+    for (int i = BOP_NKFN - 1; i >= 0; i--) {
+      unsigned b = sp_strhash(bop_kernel_fn_rows[i].name) & (BOP_KFN_BUCKETS - 1);
+      bop_kfn_next[i] = bop_kfn_head[b];
+      bop_kfn_head[b] = i;
+    }
+    bop_kfn_built = 1;
+  }
+  return bop_kfn_head[sp_strhash(name) & (BOP_KFN_BUCKETS - 1)];
+}
 
 const BuiltinOp *bop_kernel_fn(const char *name, int argc, int has_block, int stage) {
+  if (!name) return NULL;
   const BuiltinOp *arm = NULL;
-  for (int i = 0; name && i < BOP_NKFN; i++) {
+  for (int i = bop_kfn_chain(name); i >= 0; i = bop_kfn_next[i]) {
     const BuiltinOp *r = &bop_kernel_fn_rows[i];
     if (r->name[0] != name[0] || !sp_streq(r->name, name) || (stage >= 0 && r->stage != stage)) continue;
     if (bop_row_fits(r, argc, has_block)) return r;
@@ -3535,7 +3620,8 @@ const BuiltinOp *bop_kernel_fn(const char *name, int argc, int has_block, int st
   return arm;
 }
 const BuiltinOp *bop_kernel_fn_named(const char *name) {
-  for (int i = 0; name && i < BOP_NKFN; i++)
+  if (!name) return NULL;
+  for (int i = bop_kfn_chain(name); i >= 0; i = bop_kfn_next[i])
     if (bop_kernel_fn_rows[i].name[0] == name[0] && sp_streq(bop_kernel_fn_rows[i].name, name)) return &bop_kernel_fn_rows[i];
   return NULL;
 }
@@ -3553,16 +3639,20 @@ unsigned bop_flags(TyKind rt, const char *name) {
   return r ? r->flags : 0;
 }
 
-/* The rows are sorted by kind, so a name's rows lie apart: the scan is over
-   the table, with the first letter tested before the name. A library's row
-   says what CRuby's method takes only where its fact holds
-   (builtin_library_fact_holds). The next row of `name` after row *i (-1 to
-   start) whose library the program has, NULL past the last. */
+/* The rows of a name in bop_rows[] table order, through the name-keyed index
+   built in bop_build_index(). A library's row says what CRuby's method takes
+   only where its fact holds (builtin_library_fact_holds). The next row of
+   `name` after row *i (-1 to start) whose library the program has, NULL past
+   the last. */
 static const BuiltinOp *bop_name_row_next(const char *name, int *i) {
-  while (name && ++*i < BOP_NROWS) {
-    const BuiltinOp *r = &bop_rows[*i];
-    if (r->name[0] == name[0] && sp_streq(r->name, name) && builtin_library_fact_holds(r->feature)) return r;
+  if (!name) return NULL;
+  int k = *i < 0 ? bop_name_first(name) : (*i < BOP_NROWS ? bop_name_next[*i] : -1);
+  while (k >= 0) {
+    const BuiltinOp *r = &bop_rows[k];
+    if (builtin_library_fact_holds(r->feature)) { *i = k; return r; }
+    k = bop_name_next[k];
   }
+  *i = BOP_NROWS;
   return NULL;
 }
 
@@ -3570,9 +3660,12 @@ static const BuiltinOp *bop_name_row_next(const char *name, int *i) {
    answer for some argument kinds only, or a `gsub` with a block, which has
    no row of its own, reads the String as any other of its forms does. */
 int bop_walks_recv(TyKind rt, const char *name) {
-  int i = -1;
-  for (const BuiltinOp *r; (r = bop_name_row_next(name, &i)); )
-    if (r->recv == rt && (r->flags & BOPF_WALKS_RECV)) return 1;
+  if (!name) return 0;
+  for (int i = bop_key_first(rt, name); i < BOP_NROWS; i++) {
+    const BuiltinOp *r = &bop_rows[bop_index[i]];
+    if (bop_cmp_key(rt, name, r) != 0) break;
+    if ((r->flags & BOPF_WALKS_RECV) && builtin_library_fact_holds(r->feature)) return 1;
+  }
   return 0;
 }
 static int bop_name_rows(const char *name, int want_kw) {
@@ -3591,9 +3684,10 @@ int bop_kernel_answers(const char *name, int argc, int has_block) {
     const BuiltinOp *r = bop_find(BOP_KERNEL, name, argc, has_block);
     return r && !(r->flags & BOPF_INTERNAL);
   }
-  for (int i = 0; i < BOP_NROWS; i++) {
-    const BuiltinOp *r = &bop_rows[i];
-    if (r->recv == BOP_KERNEL && r->name[0] == name[0] && !(r->flags & BOPF_INTERNAL) && sp_streq(r->name, name)) return 1;
+  for (int i = bop_key_first(BOP_KERNEL, name); i < BOP_NROWS; i++) {
+    const BuiltinOp *r = &bop_rows[bop_index[i]];
+    if (bop_cmp_key(BOP_KERNEL, name, r) != 0) break;
+    if (!(r->flags & BOPF_INTERNAL)) return 1;
   }
   return 0;
 }
@@ -3987,14 +4081,9 @@ static const BopShareRow bop_share_rows[] = {
   { BOP_ANY_ARRAY, "find_index", BSH_QUERY },
   { BOP_ANY_ARRAY, "bsearch_index", BSH_QUERY },   /* an index, or without a block an Enumerator over the receiver */
   { BOP_ANY_ARRAY, "rindex",    BSH_QUERY },
-  { BOP_ANY_ARRAY, "count",     BSH_PURE },
   { BOP_ANY_ARRAY, "size",      BSH_PURE },
   { BOP_ANY_ARRAY, "length",    BSH_PURE },
   { BOP_ANY_ARRAY, "empty?",    BSH_PURE },
-  { BOP_ANY_ARRAY, "any?",      BSH_PURE },
-  { BOP_ANY_ARRAY, "all?",      BSH_PURE },
-  { BOP_ANY_ARRAY, "none?",     BSH_PURE },
-  { BOP_ANY_ARRAY, "one?",      BSH_PURE },
   { BOP_ANY_ARRAY, "==",        BSH_PURE },
   { BOP_ANY_ARRAY, "!=",        BSH_PURE },
   { BOP_ANY_ARRAY, "eql?",      BSH_PURE },
@@ -4039,13 +4128,9 @@ static const BopShareRow bop_share_rows[] = {
   { BOP_ANY_HASH, "member?",    BSH_PURE },
   { BOP_ANY_HASH, "value?",     BSH_PURE },
   { BOP_ANY_HASH, "has_value?", BSH_PURE },
-  { BOP_ANY_HASH, "count",      BSH_PURE },
   { BOP_ANY_HASH, "size",       BSH_PURE },
   { BOP_ANY_HASH, "length",     BSH_PURE },
   { BOP_ANY_HASH, "empty?",     BSH_PURE },
-  { BOP_ANY_HASH, "any?",       BSH_PURE },
-  { BOP_ANY_HASH, "all?",       BSH_PURE },
-  { BOP_ANY_HASH, "none?",      BSH_PURE },
   { BOP_ANY_HASH, "to_s",       BSH_PURE },
   { BOP_ANY_HASH, "inspect",    BSH_PURE },
   { BOP_ANY_HASH, "==",         BSH_PURE },
@@ -4663,7 +4748,7 @@ static const IterRow iter_rows[] = {
    (entry BOP_NSHARE + i), built on first use: the analysis asks for every
    call node, every round of the fixpoint it runs in. A chain lists its
    entries in table order, the share rows first. */
-enum { BOP_SHARE_BUCKETS = 512 };
+enum { BOP_SHARE_BUCKETS = 2048 };
 static int bop_share_head[BOP_SHARE_BUCKETS], bop_share_next[BOP_NSHARE + ITER_NROWS];
 static int bop_share_built;
 static unsigned bop_share_hash(TyKind fam, const char *name) {
@@ -4719,9 +4804,27 @@ IterRuns iter_row_runs(TyKind rt, const char *name, int argc) {
   return elems == 1 ? IR_ELEMS : IR_MANY;
 }
 
+#define ITER_NAME_CAP 512
+_Static_assert(ITER_NROWS * 2 <= ITER_NAME_CAP, "iter_name_ht load factor <= 50%");
+static const char *iter_name_ht[ITER_NAME_CAP];
+static int iter_name_built;
+
 int iter_row_named(const char *name) {
-  for (int i = 0; name && i < ITER_NROWS; i++)
-    if (sp_streq(iter_rows[i].name, name)) return 1;
+  if (!name) return 0;
+  if (!iter_name_built) {
+    for (int i = 0; i < ITER_NROWS; i++) {
+      unsigned h = sp_strhash(iter_rows[i].name) & (ITER_NAME_CAP - 1);
+      while (iter_name_ht[h] && strcmp(iter_name_ht[h], iter_rows[i].name) != 0)
+        h = (h + 1) & (ITER_NAME_CAP - 1);
+      iter_name_ht[h] = iter_rows[i].name;
+    }
+    iter_name_built = 1;
+  }
+  unsigned h = sp_strhash(name) & (ITER_NAME_CAP - 1);
+  while (iter_name_ht[h]) {
+    if (sp_streq(iter_name_ht[h], name)) return 1;
+    h = (h + 1) & (ITER_NAME_CAP - 1);
+  }
   return 0;
 }
 
@@ -4928,14 +5031,6 @@ static int iter_share_family(TyKind fam) {
          fam == BOP_ANY_RECV || fam == TY_RANGE || fam == TY_FLOAT_RANGE || fam == TY_INT || fam == TY_FLOAT;
 }
 
-/* the hand row's answer for the name, or 0 */
-static int bop_share_hand(TyKind fam, const char *name) {
-  for (int i = bop_share_chain(fam, name); i >= 0 && i < BOP_NSHARE; i = bop_share_next[i])
-    if (bop_share_rows[i].fam == fam && sp_streq(bop_share_rows[i].name, name))
-      return bop_share_rows[i].share;
-  return 0;
-}
-
 /* The share answer of the iterator row the analysis reads for the name,
    or 0: the first one (the analysis reads the argument count itself). */
 static int iter_share(TyKind fam, const char *name) {
@@ -4944,10 +5039,21 @@ static int iter_share(TyKind fam, const char *name) {
   return r ? iter_row_share(r) : 0;
 }
 
-/* a name's hand row, else its iterator row's answer */
+/* a name's hand row, else its iterator row's answer (one chain walk: hand rows precede iterator rows) */
 static int bop_share_find(TyKind fam, const char *name) {
-  int s = bop_share_hand(fam, name);
-  return s ? s : iter_share(fam, name);
+  int iter_ok = iter_share_family(fam);
+  for (int i = bop_share_chain(fam, name); i >= 0; i = bop_share_next[i]) {
+    if (i < BOP_NSHARE) {
+      if (bop_share_rows[i].fam == fam && sp_streq(bop_share_rows[i].name, name))
+        return bop_share_rows[i].share;
+    } else {
+      if (!iter_ok) break;
+      const IterRow *r = &iter_rows[i - BOP_NSHARE];
+      if (r->fam == fam && !(r->flags & IRF_GAP_SHARE) && sp_streq(r->name, name))
+        return iter_row_share(r);
+    }
+  }
+  return 0;
 }
 
 int bop_share_named(TyKind fam, const char *name) {
@@ -5024,13 +5130,28 @@ static int bop_share_pure_family(TyKind fam) {
 }
 /* ...except the reflective names, which run any method, or code, on the
    receiver: what those hand on is unknown */
+enum { BOP_REFL_CAP = 64 };
+static const char *bop_refl_ht[BOP_REFL_CAP];
+static int bop_refl_built;
 static int bop_share_reflective(const char *name) {
-  static const char *const names[] = {
-    "send", "__send__", "public_send", "instance_eval", "instance_exec", "extend",
-    "instance_variable_get", "instance_variable_set", "remove_instance_variable",
-    "method", "public_method", "singleton_method", "define_singleton_method",
-    "tap", "then", "yield_self", NULL };
-  for (int i = 0; names[i]; i++) if (sp_streq(name, names[i])) return 1;
+  if (!bop_refl_built) {
+    static const char *const names[] = {
+      "send", "__send__", "public_send", "instance_eval", "instance_exec", "extend",
+      "instance_variable_get", "instance_variable_set", "remove_instance_variable",
+      "method", "public_method", "singleton_method", "define_singleton_method",
+      "tap", "then", "yield_self", NULL };
+    for (int i = 0; names[i]; i++) {
+      unsigned h = sp_strhash(names[i]) & (BOP_REFL_CAP - 1);
+      while (bop_refl_ht[h]) h = (h + 1) & (BOP_REFL_CAP - 1);
+      bop_refl_ht[h] = names[i];
+    }
+    bop_refl_built = 1;
+  }
+  unsigned h = sp_strhash(name) & (BOP_REFL_CAP - 1);
+  while (bop_refl_ht[h]) {
+    if (sp_streq(bop_refl_ht[h], name)) return 1;
+    h = (h + 1) & (BOP_REFL_CAP - 1);
+  }
   return 0;
 }
 
@@ -5135,12 +5256,17 @@ void iter_rows_check(void) {
      hand rows rather than overriding iterator rows. */
   for (int i = 0; i < BOP_NSHARE; i++) {
     const BopShareRow *h = &bop_share_rows[i];
-    if (!iter_share_family(h->fam) || h->share < BSH_ITER || h->share > BSH_ITER_THEN) continue;
-    const char *why = !iter_row(h->fam, h->name, -1, IRF_GAP_SHARE) ? "names no iterator row"
-                    : h->share == iter_share(h->fam, h->name) ? "repeats the answer its iterator row derives"
-                    : NULL;
-    if (why) fprintf(stderr, "plan-check: iter-row-error: %s (family %d): its hand share row %s\n",
-                     h->name, (int)h->fam, why);
+    if (!iter_share_family(h->fam)) continue;
+    if (h->share >= BSH_ITER && h->share <= BSH_ITER_THEN) {
+      const char *why = !iter_row(h->fam, h->name, -1, IRF_GAP_SHARE) ? "names no iterator row"
+                      : h->share == iter_share(h->fam, h->name) ? "repeats the answer its iterator row derives"
+                      : NULL;
+      if (why) fprintf(stderr, "plan-check: iter-row-error: %s (family %d): its hand share row %s\n",
+                       h->name, (int)h->fam, why);
+    } else if (!h->generated && h->share == BSH_PURE && iter_share(h->fam, h->name) == BSH_PURE) {
+      fprintf(stderr, "plan-check: iter-row-error: %s (family %d): its hand share row repeats the answer its iterator row derives\n",
+              h->name, (int)h->fam);
+    }
   }
 }
 

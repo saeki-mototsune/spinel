@@ -67,10 +67,11 @@ typedef struct {
                                   does sp_sock_write set O_NONBLOCK on it, as an
                                   inherited descriptor shares its flags with
                                   other processes and descriptors (2>&1) */
-  unsigned char wstream;       /* SOCK_STREAM, asked once: 0 not yet, 1 yes,
-                                  2 no. Only a byte stream may have a write
-                                  split at the send buffer's free space; on a
-                                  datagram socket each send IS one message */
+  unsigned char wstream;       /* SO_TYPE, asked once: 0 not yet, 1 SOCK_STREAM,
+                                  2 SOCK_DGRAM, 3 other (SOCK_SEQPACKET, ...).
+                                  Only a byte stream may have a write split at
+                                  the send buffer's free space; only STREAM and
+                                  DGRAM match send(MSG_DONTWAIT) on Linux */
   unsigned char park;          /* readiness-park kind, computed on the first
                                   read: 0 not yet asked, 1 never (a regular
                                   file is always ready), 2 park before a read
@@ -205,6 +206,9 @@ int sp_io_rbuf_getc(sp_File *f);
 void sp_io_rbuf_ungetc(sp_File *f, int c);
 size_t sp_io_rbuf_read(sp_File *f, void *buf, size_t n);
 ssize_t sp_io_rbuf_getline(sp_File *f, char **buf, size_t *cap);
+char *sp_io_rbuf_getdelim_str(sp_File *f, int delim, int chomp);
+char *sp_io_rbuf_getsep_str(sp_File *f, const char *sep, size_t sl, int bin, int chomp, int *ended_out);
+size_t sp_io_rbuf_take_until(sp_File *f, char *buf, size_t len, size_t max_take, const char *sep, size_t sl, int bin, int *ended_out);
 char *sp_io_rbuf_fgets(sp_File *f, char *buf, int size);
 size_t sp_io_rbuf_read_into(sp_File *f, char *buf, size_t n);
 size_t sp_io_rbuf_take(sp_File *f, void *buf, size_t n);
@@ -257,10 +261,9 @@ static inline size_t sp_io_fread(sp_File *f, void *buf, size_t n) {
   if (e) sp_io_raise_read_error(f, e, 0);
   return got;
 }
-static inline ssize_t sp_io_getline(sp_File *f, char **buf, size_t *cap) {
-  if (f->own_buf) return sp_io_rbuf_getline(f, buf, cap);
+static inline ssize_t sp_io_getdelim(sp_File *f, char **buf, size_t *cap, int delim) {
   sp_io_clear_stale(f->fp);
-  ssize_t got = SP_SIG_BLOCKING(getline(buf, cap, f->fp));
+  ssize_t got = SP_SIG_BLOCKING(getdelim(buf, cap, delim, f->fp));
   /* glibc returns a partial line with the error set */
   int e = sp_io_read_errno(f);
   if (e) {   /* the raise does not come back to free the caller's buffer */
@@ -268,6 +271,10 @@ static inline ssize_t sp_io_getline(sp_File *f, char **buf, size_t *cap) {
     sp_io_raise_read_error(f, e, 1);
   }
   return got;
+}
+static inline ssize_t sp_io_getline(sp_File *f, char **buf, size_t *cap) {
+  if (f->own_buf) return sp_io_rbuf_getline(f, buf, cap);
+  return sp_io_getdelim(f, buf, cap, '\n');
 }
 /* Up to n of the bytes the handle already holds (sp_io_pending), never a
    read: another thread may have taken some of them since they were
@@ -479,6 +486,7 @@ sp_IntArray *sp_File_set_winsize(sp_File *f, sp_IntArray *size); /* #winsize= [r
 sp_File *sp_io_stdout(void);
 sp_File *sp_io_stderr(void);
 sp_File *sp_io_stdin(void);
+sp_File *sp_io_console(void);   /* IO.console: the controlling terminal, or NULL */
 
 /* File metadata predicates (libc/WinAPI only; defined in sp_io.c). */
 sp_bool sp_file_directory(const char *path);

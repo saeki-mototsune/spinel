@@ -272,6 +272,10 @@ spinel: 1 refusal, nothing written
 spinel: test/reject/bare_const_unreachable_const_missing.rb:9: uninitialized constant B::X (NameError): the program defines it only as A::X, which CRuby's lookup from B (its lexical scope, then its ancestors) does not reach; CRuby then calls const_missing (or raises NameError), which spinel does not follow here
 == test/reject/bare_const_unreachable_const_missing.rb [promote] rc=1
 spinel: test/reject/bare_const_unreachable_const_missing.rb:9: uninitialized constant B::X (NameError): the program defines it only as A::X, which CRuby's lookup from B (its lexical scope, then its ancestors) does not reach; CRuby then calls const_missing (or raises NameError), which spinel does not follow here
+== test/reject/basic_object_method_missing_super.rb [default] rc=1
+spinel: test/reject/basic_object_method_missing_super.rb:13: a super in the program's own BasicObject#method_missing is not supported: no method stands above it, so CRuby calls method_missing again for the name and, where no hook answers it, recurses until SystemStackError
+== test/reject/basic_object_method_missing_super.rb [promote] rc=1
+spinel: test/reject/basic_object_method_missing_super.rb:13: a super in the program's own BasicObject#method_missing is not supported: no method stands above it, so CRuby calls method_missing again for the name and, where no hook answers it, recurses until SystemStackError
 == test/reject/bind_call_class_value_block_target.rb [default] rc=1
 spinel: test/reject/bind_call_class_value_block_target.rb:12: unsupported call: node N (CallNode `bind_call`) recv=CallNode/ty0 argc=1 arg0ty1001
 spinel: 1 refusal, nothing written
@@ -302,6 +306,14 @@ spinel: 1 refusal, nothing written
 == test/reject/body_definer_object_frame_sclass_def.rb [promote] rc=1
 spinel: test/reject/body_definer_object_frame_sclass_def.rb:17: unsupported call: node N (CallNode `private_class_method`) recv=-/ty-1 argc=1 arg0ty7
 spinel: 1 refusal, nothing written
+== test/reject/body_extend_removed_attr.rb [default] rc=1
+spinel: test/reject/body_extend_removed_attr.rb:11: Object#extend is not supported by AOT compilation: mixing a module into a live object needs a per-object method table. Use `include`/`prepend` in the class body instead (see docs/limitations.md)
+spinel: test/reject/body_extend_removed_attr.rb:17: undefined method 'x' for a Class: no class in the program defines a class method 'x' (NoMethodError)
+spinel: 2 refusals, nothing written
+== test/reject/body_extend_removed_attr.rb [promote] rc=1
+spinel: test/reject/body_extend_removed_attr.rb:11: Object#extend is not supported by AOT compilation: mixing a module into a live object needs a per-object method table. Use `include`/`prepend` in the class body instead (see docs/limitations.md)
+spinel: test/reject/body_extend_removed_attr.rb:17: undefined method 'x' for a Class: no class in the program defines a class method 'x' (NoMethodError)
+spinel: 2 refusals, nothing written
 == test/reject/body_word_unrecorded_include_reach.rb [default] rc=1
 spinel: test/reject/body_word_unrecorded_include_reach.rb:29: undefined method 'nm' for a Class: no class in the program defines a class method 'nm' (NoMethodError)
 spinel: 1 refusal, nothing written
@@ -834,6 +846,12 @@ spinel: 1 refusal, nothing written
 == test/reject/class_macro_residual_array_holding_a_string.rb [promote] rc=1
 spinel: test/reject/class_macro_residual_array_holding_a_string.rb:14: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_array_holding_string_decides_a_branch.rb [default] rc=1
+spinel: test/reject/class_macro_residual_array_holding_string_decides_a_branch.rb:15: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_array_holding_string_decides_a_branch.rb [promote] rc=1
+spinel: test/reject/class_macro_residual_array_holding_string_decides_a_branch.rb:15: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
 == test/reject/class_macro_residual_constant_a_nested_module_of_its_name.rb [default] rc=1
 spinel: test/reject/class_macro_residual_constant_a_nested_module_of_its_name.rb:12: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
@@ -878,6 +896,12 @@ spinel: 1 refusal, nothing written
 == test/reject/class_macro_residual_hash_holding_a_string.rb [promote] rc=1
 spinel: test/reject/class_macro_residual_hash_holding_a_string.rb:14: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_splat_of_string_decides_a_branch.rb [default] rc=1
+spinel: test/reject/class_macro_residual_splat_of_string_decides_a_branch.rb:15: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_splat_of_string_decides_a_branch.rb [promote] rc=1
+spinel: test/reject/class_macro_residual_splat_of_string_decides_a_branch.rb:15: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
 == test/reject/class_macro_residual_string_guard_with_a_const_set_not_implemented_error.rb [default] rc=1
 spinel: test/reject/class_macro_residual_string_guard_with_a_const_set_not_implemented_error.rb:15: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
@@ -908,11 +932,59 @@ spinel: 1 refusal, nothing written
 == test/reject/class_macro_residual_string_in_an_array.rb [promote] rc=1
 spinel: test/reject/class_macro_residual_string_in_an_array.rb:14: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_string_in_array_decides_a_branch.rb [default] rc=1
+spinel: test/reject/class_macro_residual_string_in_array_decides_a_branch.rb:11: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_string_in_array_decides_a_branch.rb [promote] rc=1
+spinel: test/reject/class_macro_residual_string_in_array_decides_a_branch.rb:11: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_string_local_decides_a_branch.rb [default] rc=1
+spinel: test/reject/class_macro_residual_string_local_decides_a_branch.rb:14: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_string_local_decides_a_branch.rb [promote] rc=1
+spinel: test/reject/class_macro_residual_string_local_decides_a_branch.rb:14: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_string_parameter_decides_a_branch.rb [default] rc=1
+spinel: test/reject/class_macro_residual_string_parameter_decides_a_branch.rb:10: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_string_parameter_decides_a_branch.rb [promote] rc=1
+spinel: test/reject/class_macro_residual_string_parameter_decides_a_branch.rb:10: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_string_parameter_the_caller_holds.rb [default] rc=1
+spinel: test/reject/class_macro_residual_string_parameter_the_caller_holds.rb:14: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_string_parameter_the_caller_holds.rb [promote] rc=1
+spinel: test/reject/class_macro_residual_string_parameter_the_caller_holds.rb:14: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_string_parameter_true_to_s.rb [default] rc=1
+spinel: test/reject/class_macro_residual_string_parameter_true_to_s.rb:12: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_string_parameter_true_to_s.rb [promote] rc=1
+spinel: test/reject/class_macro_residual_string_parameter_true_to_s.rb:12: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_string_parameter_with_a_nul.rb [default] rc=1
+spinel: test/reject/class_macro_residual_string_parameter_with_a_nul.rb:12: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_residual_string_parameter_with_a_nul.rb [promote] rc=1
+spinel: test/reject/class_macro_residual_string_parameter_with_a_nul.rb:12: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
 == test/reject/class_macro_residual_string_through_an_alias.rb [default] rc=1
 spinel: test/reject/class_macro_residual_string_through_an_alias.rb:13: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
 == test/reject/class_macro_residual_string_through_an_alias.rb [promote] rc=1
 spinel: test/reject/class_macro_residual_string_through_an_alias.rb:13: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_string_parameter_a_default_holds.rb [default] rc=1
+spinel: test/reject/class_macro_string_parameter_a_default_holds.rb:8: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_string_parameter_a_default_holds.rb [promote] rc=1
+spinel: test/reject/class_macro_string_parameter_a_default_holds.rb:8: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_string_parameter_a_keyword_default_holds.rb [default] rc=1
+spinel: test/reject/class_macro_string_parameter_a_keyword_default_holds.rb:8: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_string_parameter_a_keyword_default_holds.rb [promote] rc=1
+spinel: test/reject/class_macro_string_parameter_a_keyword_default_holds.rb:8: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
 == test/reject/class_method_self_direct_word_barred.rb [default] rc=1
 spinel: test/reject/class_method_self_direct_word_barred.rb:8: undefined method 'private' for a Class: no class in the program defines a class method 'private' (NoMethodError)
@@ -1520,18 +1592,10 @@ spinel: test/reject/def_delegators_splat.rb:10: def_delegators with arguments ot
 spinel: test/reject/define_method_body_alias_of_capturing.rb:7: Module#define_method in a method body with a block that reads or writes that method's locals where the program aliases the name it defines (the alias would keep the environment of one run) is not supported (see docs/limitations.md)
 == test/reject/define_method_body_alias_of_capturing.rb [promote] rc=1
 spinel: test/reject/define_method_body_alias_of_capturing.rb:7: Module#define_method in a method body with a block that reads or writes that method's locals where the program aliases the name it defines (the alias would keep the environment of one run) is not supported (see docs/limitations.md)
-== test/reject/define_method_body_named_capture_write.rb [default] rc=1
-spinel: test/reject/define_method_body_named_capture_write.rb:7: Module#define_method in a method body with a block that writes a local of that method through a regex's named capture is not supported (see docs/limitations.md)
-== test/reject/define_method_body_named_capture_write.rb [promote] rc=1
-spinel: test/reject/define_method_body_named_capture_write.rb:7: Module#define_method in a method body with a block that writes a local of that method through a regex's named capture is not supported (see docs/limitations.md)
 == test/reject/define_method_body_nested_definer_captures.rb [default] rc=1
 spinel: test/reject/define_method_body_nested_definer_captures.rb:7: Module#define_method in a method body with a block that reads or writes a local from outside it, where the definer is inside another definer's block is not supported (see docs/limitations.md)
 == test/reject/define_method_body_nested_definer_captures.rb [promote] rc=1
 spinel: test/reject/define_method_body_nested_definer_captures.rb:7: Module#define_method in a method body with a block that reads or writes a local from outside it, where the definer is inside another definer's block is not supported (see docs/limitations.md)
-== test/reject/define_method_body_owner_not_fixed.rb [default] rc=1
-spinel: test/reject/define_method_body_owner_not_fixed.rb:8: Module#define_singleton_method in a method body with a block that reads or writes that method's locals where a run may define it on another class or object than the one it is registered on is not supported (see docs/limitations.md)
-== test/reject/define_method_body_owner_not_fixed.rb [promote] rc=1
-spinel: test/reject/define_method_body_owner_not_fixed.rb:8: Module#define_singleton_method in a method body with a block that reads or writes that method's locals where a run may define it on another class or object than the one it is registered on is not supported (see docs/limitations.md)
 == test/reject/define_method_body_yields.rb [default] rc=1
 spinel: test/reject/define_method_body_yields.rb:6: Module#define_method in a method body with a block that yields to that method's block is not supported (see docs/limitations.md)
 == test/reject/define_method_body_yields.rb [promote] rc=1
@@ -1559,17 +1623,15 @@ spinel: 1 refusal, nothing written
 spinel: test/reject/define_method_handed_block.rb:7: Module#define_method with `&` of a block or Proc that is not a literal (`&block`, a parameter, a constant, a call's result), or with a Proc or Method passed as its body, is not supported: the defined method's body is known only at run time. Pass a block literal to define_method instead
 spinel: 1 refusal, nothing written
 == test/reject/define_method_implicit_rescue_captured_values.rb [default] rc=1
-spinel: test/reject/define_method_implicit_rescue_captured_values.rb:9: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
-spinel: test/reject/define_method_implicit_rescue_captured_values.rb:46: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
-spinel: test/reject/define_method_implicit_rescue_captured_values.rb:24: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
-spinel: test/reject/define_method_implicit_rescue_captured_values.rb:63: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
-spinel: 4 refusals, nothing written
+spinel: test/reject/define_method_implicit_rescue_captured_values.rb:33: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: test/reject/define_method_implicit_rescue_captured_values.rb:11: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: test/reject/define_method_implicit_rescue_captured_values.rb:50: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 3 refusals, nothing written
 == test/reject/define_method_implicit_rescue_captured_values.rb [promote] rc=1
-spinel: test/reject/define_method_implicit_rescue_captured_values.rb:9: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
-spinel: test/reject/define_method_implicit_rescue_captured_values.rb:46: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
-spinel: test/reject/define_method_implicit_rescue_captured_values.rb:24: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
-spinel: test/reject/define_method_implicit_rescue_captured_values.rb:63: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
-spinel: 4 refusals, nothing written
+spinel: test/reject/define_method_implicit_rescue_captured_values.rb:33: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: test/reject/define_method_implicit_rescue_captured_values.rb:11: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: test/reject/define_method_implicit_rescue_captured_values.rb:50: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 3 refusals, nothing written
 == test/reject/define_method_implicit_rescue_scope_queries.rb [default] rc=1
 spinel: test/reject/define_method_implicit_rescue_scope_queries.rb:9: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
@@ -1658,6 +1720,10 @@ spinel: test/reject/define_singleton_method_extended_memo.rb:9: Module#define_si
 spinel: test/reject/define_singleton_method_extended_replaces_itself.rb:8: Module#define_singleton_method in a method body is supported only for a method the class does not answer yet, where the load record does not order it against the calls: it is defined from the start, not when that method runs (see docs/limitations.md)
 == test/reject/define_singleton_method_extended_replaces_itself.rb [promote] rc=1
 spinel: test/reject/define_singleton_method_extended_replaces_itself.rb:8: Module#define_singleton_method in a method body is supported only for a method the class does not answer yet, where the load record does not order it against the calls: it is defined from the start, not when that method runs (see docs/limitations.md)
+== test/reject/define_singleton_method_inherited_env_removed.rb [default] rc=1
+spinel: test/reject/define_singleton_method_inherited_env_removed.rb:7: Module#define_singleton_method in a method body with a block that reads or writes that method's locals where a run may define it on another class or object than the one it is registered on is not supported (see docs/limitations.md)
+== test/reject/define_singleton_method_inherited_env_removed.rb [promote] rc=1
+spinel: test/reject/define_singleton_method_inherited_env_removed.rb:7: Module#define_singleton_method in a method body with a block that reads or writes that method's locals where a run may define it on another class or object than the one it is registered on is not supported (see docs/limitations.md)
 == test/reject/defined_super_builtin_singleton.rb [default] rc=1
 spinel: test/reject/defined_super_builtin_singleton.rb:6: unsupported defined?(super) where the method super reaches is not known at compile time: node N (DefinedNode)
 spinel: 1 refusal, nothing written
@@ -2260,6 +2326,10 @@ spinel: 1 refusal, nothing written
 == test/reject/own_include_class_method_super.rb [promote] rc=1
 spinel: test/reject/own_include_class_method_super.rb:15: a class method `include` of the program that may call super or a builtin mixin is not supported by AOT compilation: the builtin mixin would add a module as the program runs, and a class's ancestors are fixed at compile time. Mix the module in with the builtin form, or define the method without it (see docs/limitations.md)
 spinel: 1 refusal, nothing written
+== test/reject/path_header_namespace_held_value.rb [default] rc=1
+spinel: test/reject/path_header_namespace_held_value.rb:13: `module Holder::HMAC`: the compiler does not resolve the value Holder holds (written at line 12) to a class or module, and line 19 reads HMAC through another namespace; write the namespace's own name
+== test/reject/path_header_namespace_held_value.rb [promote] rc=1
+spinel: test/reject/path_header_namespace_held_value.rb:13: `module Holder::HMAC`: the compiler does not resolve the value Holder holds (written at line 12) to a class or module, and line 19 reads HMAC through another namespace; write the namespace's own name
 == test/reject/pattern_value_const_range.rb [default] rc=1
 spinel: test/reject/pattern_value_const_range.rb:7: unsupported value constant pattern other than an Integer, Float, String or Symbol: node N (ConstantPathNode)
 spinel: 1 refusal, nothing written
@@ -2417,6 +2487,20 @@ spinel: test/reject/ruby_engine_guard_alias_export.rb:8: unsupported call: node 
 spinel: 1 refusal, nothing written
 == test/reject/ruby_engine_guard_alias_export.rb [promote] rc=1
 spinel: test/reject/ruby_engine_guard_alias_export.rb:8: unsupported call: node N (CallNode `class_eval`) recv=ConstantReadNode/ty48 argc=0
+spinel: 1 refusal, nothing written
+== test/reject/ruby_engine_guard_extend_call.rb [default] rc=1
+spinel: test/reject/ruby_engine_guard_extend_call.rb:5: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: test/reject/ruby_engine_guard_extend_call.rb:9: Object#extend is not supported by AOT compilation: mixing a module into a live object needs a per-object method table. Use `include`/`prepend` in the class body instead (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/ruby_engine_guard_extend_call.rb [promote] rc=1
+spinel: test/reject/ruby_engine_guard_extend_call.rb:5: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: test/reject/ruby_engine_guard_extend_call.rb:9: Object#extend is not supported by AOT compilation: mixing a module into a live object needs a per-object method table. Use `include`/`prepend` in the class body instead (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/ruby_engine_guard_extend_macro.rb [default] rc=1
+spinel: test/reject/ruby_engine_guard_extend_macro.rb:6: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/ruby_engine_guard_extend_macro.rb [promote] rc=1
+spinel: test/reject/ruby_engine_guard_extend_macro.rb:6: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
 == test/reject/ruby_engine_guard_instance_exec.rb [default] rc=1
 spinel: test/reject/ruby_engine_guard_instance_exec.rb:3: unsupported call: node N (CallNode `define_method`) recv=SelfNode/ty48 argc=1 arg0ty7
@@ -2675,12 +2759,6 @@ spinel: test/reject/stdout_reassigned_pp.rb:6: unsupported pp while the program 
 spinel: 1 refusal, nothing written
 == test/reject/stdout_reassigned_pp.rb [promote] rc=1
 spinel: test/reject/stdout_reassigned_pp.rb:6: unsupported pp while the program reassigns $stdout (puts, print, printf and p without a splat or block argument write through it): node N (CallNode `pp`) recv=-/ty-1 argc=1 arg0ty18
-spinel: 1 refusal, nothing written
-== test/reject/string_encode_newline_option.rb [default] rc=1
-spinel: test/reject/string_encode_newline_option.rb:5: String#encode with the crlf_newline: option
-spinel: 1 refusal, nothing written
-== test/reject/string_encode_newline_option.rb [promote] rc=1
-spinel: test/reject/string_encode_newline_option.rb:5: String#encode with the crlf_newline: option
 spinel: 1 refusal, nothing written
 == test/reject/string_encode_option_hash.rb [default] rc=1
 spinel: test/reject/string_encode_option_hash.rb:6: String#encode with an option hash known only at run time
@@ -3026,6 +3104,154 @@ spinel: test/reject/time_parse_no_require.rb:7: Time.parse is not supported with
 spinel: test/reject/time_strptime_no_require.rb:7: Time.strptime is not supported without `require "time"`, which defines it in CRuby (see docs/limitations.md)
 == test/reject/time_strptime_no_require.rb [promote] rc=1
 spinel: test/reject/time_strptime_no_require.rb:7: Time.strptime is not supported without `require "time"`, which defines it in CRuby (see docs/limitations.md)
+== test/reject/to_str_hook_array_plus.rb [default] rc=1
+spinel: test/reject/to_str_hook_array_plus.rb:9: an implicit conversion through to_str of a value whose class only the run time knows, where the program redefines Integer#to_str, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_array_plus.rb [promote] rc=1
+spinel: test/reject/to_str_hook_array_plus.rb:9: an implicit conversion through to_str of a value whose class only the run time knows, where the program redefines Integer#to_str, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_basename.rb [default] rc=1
+spinel: test/reject/to_str_hook_basename.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_basename.rb [promote] rc=1
+spinel: test/reject/to_str_hook_basename.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_casecmp.rb [default] rc=1
+spinel: test/reject/to_str_hook_casecmp.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_casecmp.rb [promote] rc=1
+spinel: test/reject/to_str_hook_casecmp.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_center.rb [default] rc=1
+spinel: test/reject/to_str_hook_center.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_center.rb [promote] rc=1
+spinel: test/reject/to_str_hook_center.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_chomp.rb [default] rc=1
+spinel: test/reject/to_str_hook_chomp.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_chomp.rb [promote] rc=1
+spinel: test/reject/to_str_hook_chomp.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_cmp.rb [default] rc=1
+spinel: test/reject/to_str_hook_cmp.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_cmp.rb [promote] rc=1
+spinel: test/reject/to_str_hook_cmp.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_concat.rb [default] rc=1
+spinel: test/reject/to_str_hook_concat.rb:9: an implicit conversion of a value of class Symbol through Symbol#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_concat.rb [promote] rc=1
+spinel: test/reject/to_str_hook_concat.rb:9: an implicit conversion of a value of class Symbol through Symbol#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_count.rb [default] rc=1
+spinel: test/reject/to_str_hook_count.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_count.rb [promote] rc=1
+spinel: test/reject/to_str_hook_count.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_crypt.rb [default] rc=1
+spinel: test/reject/to_str_hook_crypt.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_crypt.rb [promote] rc=1
+spinel: test/reject/to_str_hook_crypt.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_delete.rb [default] rc=1
+spinel: test/reject/to_str_hook_delete.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_delete.rb [promote] rc=1
+spinel: test/reject/to_str_hook_delete.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_delete_prefix.rb [default] rc=1
+spinel: test/reject/to_str_hook_delete_prefix.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_delete_prefix.rb [promote] rc=1
+spinel: test/reject/to_str_hook_delete_prefix.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_delete_suffix.rb [default] rc=1
+spinel: test/reject/to_str_hook_delete_suffix.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_delete_suffix.rb [promote] rc=1
+spinel: test/reject/to_str_hook_delete_suffix.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_each_line.rb [default] rc=1
+spinel: test/reject/to_str_hook_each_line.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_each_line.rb [promote] rc=1
+spinel: test/reject/to_str_hook_each_line.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_encode.rb [default] rc=1
+spinel: test/reject/to_str_hook_encode.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_encode.rb [promote] rc=1
+spinel: test/reject/to_str_hook_encode.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_end_with.rb [default] rc=1
+spinel: test/reject/to_str_hook_end_with.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_end_with.rb [promote] rc=1
+spinel: test/reject/to_str_hook_end_with.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_eq.rb [default] rc=1
+spinel: test/reject/to_str_hook_eq.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_eq.rb [promote] rc=1
+spinel: test/reject/to_str_hook_eq.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_gsub.rb [default] rc=1
+spinel: test/reject/to_str_hook_gsub.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_gsub.rb [promote] rc=1
+spinel: test/reject/to_str_hook_gsub.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_include.rb [default] rc=1
+spinel: test/reject/to_str_hook_include.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_include.rb [promote] rc=1
+spinel: test/reject/to_str_hook_include.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_index.rb [default] rc=1
+spinel: test/reject/to_str_hook_index.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_index.rb [promote] rc=1
+spinel: test/reject/to_str_hook_index.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_insert.rb [default] rc=1
+spinel: test/reject/to_str_hook_insert.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_insert.rb [promote] rc=1
+spinel: test/reject/to_str_hook_insert.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_join_array.rb [default] rc=1
+spinel: test/reject/to_str_hook_join_array.rb:9: an implicit conversion through to_str of a value whose class only the run time knows, where the program redefines Integer#to_str, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_join_array.rb [promote] rc=1
+spinel: test/reject/to_str_hook_join_array.rb:9: an implicit conversion through to_str of a value whose class only the run time knows, where the program redefines Integer#to_str, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_join_file.rb [default] rc=1
+spinel: test/reject/to_str_hook_join_file.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_join_file.rb [promote] rc=1
+spinel: test/reject/to_str_hook_join_file.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_kernel_string.rb [default] rc=1
+spinel: test/reject/to_str_hook_kernel_string.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_kernel_string.rb [promote] rc=1
+spinel: test/reject/to_str_hook_kernel_string.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_ljust.rb [default] rc=1
+spinel: test/reject/to_str_hook_ljust.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_ljust.rb [promote] rc=1
+spinel: test/reject/to_str_hook_ljust.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_partition.rb [default] rc=1
+spinel: test/reject/to_str_hook_partition.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_partition.rb [promote] rc=1
+spinel: test/reject/to_str_hook_partition.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_prepend.rb [default] rc=1
+spinel: test/reject/to_str_hook_prepend.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_prepend.rb [promote] rc=1
+spinel: test/reject/to_str_hook_prepend.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_regexp_escape.rb [default] rc=1
+spinel: test/reject/to_str_hook_regexp_escape.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_regexp_escape.rb [promote] rc=1
+spinel: test/reject/to_str_hook_regexp_escape.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_regexp_union.rb [default] rc=1
+spinel: test/reject/to_str_hook_regexp_union.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_regexp_union.rb [promote] rc=1
+spinel: test/reject/to_str_hook_regexp_union.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_replace.rb [default] rc=1
+spinel: test/reject/to_str_hook_replace.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_replace.rb [promote] rc=1
+spinel: test/reject/to_str_hook_replace.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_shovel.rb [default] rc=1
+spinel: test/reject/to_str_hook_shovel.rb:9: an implicit conversion of a value of class Symbol through Symbol#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_shovel.rb [promote] rc=1
+spinel: test/reject/to_str_hook_shovel.rb:9: an implicit conversion of a value of class Symbol through Symbol#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_split.rb [default] rc=1
+spinel: test/reject/to_str_hook_split.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_split.rb [promote] rc=1
+spinel: test/reject/to_str_hook_split.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_squeeze.rb [default] rc=1
+spinel: test/reject/to_str_hook_squeeze.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_squeeze.rb [promote] rc=1
+spinel: test/reject/to_str_hook_squeeze.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_start_with.rb [default] rc=1
+spinel: test/reject/to_str_hook_start_with.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_start_with.rb [promote] rc=1
+spinel: test/reject/to_str_hook_start_with.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_string_new.rb [default] rc=1
+spinel: test/reject/to_str_hook_string_new.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_string_new.rb [promote] rc=1
+spinel: test/reject/to_str_hook_string_new.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_sub.rb [default] rc=1
+spinel: test/reject/to_str_hook_sub.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_sub.rb [promote] rc=1
+spinel: test/reject/to_str_hook_sub.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_tr.rb [default] rc=1
+spinel: test/reject/to_str_hook_tr.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_tr.rb [promote] rc=1
+spinel: test/reject/to_str_hook_tr.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_unpack.rb [default] rc=1
+spinel: test/reject/to_str_hook_unpack.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
+== test/reject/to_str_hook_unpack.rb [promote] rc=1
+spinel: test/reject/to_str_hook_unpack.rb:9: an implicit conversion of a value of class Integer through Integer#to_str, which the program redefines, is not supported: the conversion would not call it; call to_str explicitly here (see docs/limitations.md)
 == test/reject/top_def_calls_main_singleton_class_self.rb [default] rc=1
 spinel: test/reject/top_def_calls_main_singleton_class_self.rb:6: a top-level method's self is not modelled: this call finds main's singleton method when the method runs on main and Object's when it runs on another object
 == test/reject/top_def_calls_main_singleton_class_self.rb [promote] rc=1

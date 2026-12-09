@@ -15,7 +15,8 @@
 #       The fingerprint of a configuration: the content of each FILE (a
 #       missing one counts as missing), every header under lib/ and packages/,
 #       the C compiler's identity ($RC_CC --version and -dumpmachine), the
-#       loader paths, and each STRING. Computed once per run.
+#       loader paths, the environment the bundled packages read (RC_ENV),
+#       and each STRING. Computed once per run.
 #   key SRC CFILE IDENT [SIDECAR...]
 #       Print the cache key of one program, or print nothing and exit 1 when
 #       the program must not be cached (GATE_CACHE=0, nocache below, or an
@@ -73,12 +74,21 @@ rc_sha_paths() {
 NC_WORDS='Time|Process|Benchmark|Timeout|Date|DateTime|clock_gettime|sleep|ENV|Etc|getenv|isatty|tty|console|winsize|rand|srand|Random|SecureRandom|shuffle|sample|Thread|Queue|SizedQueue|Mutex|Monitor|ConditionVariable|Ractor|fork|spawn|system|exec|popen|Open3|Signal|trap|wait_readable|wait_writable|io_wait|scheduler|File|IO|Dir|FileUtils|Pathname|__dir__|Tempfile|Tmpdir|ARGF|DATA|GC|ObjectSpace|WeakRef|WeakMap|define_finalizer|Socket|TCPServer|TCPSocket|UDPSocket|UNIXSocket|UNIXServer|Addrinfo|Net|OpenSSL|Resolv'
 NC_OTHER='(^|[^.[:alnum:]_])(load|open)[ (]|\$\$|`|%x|_nonblock'
 
+# Environment variables that bundled packages read on a program's behalf. A
+# program that names ENV is never cached (NC_WORDS), but one that only
+# requires a package does not name it, so each variable's value, or its
+# absence, is part of the fingerprint instead: optparse's and getoptlong's
+# POSIXLY_CORRECT turns permutation into in-order parsing, and pp's COLUMNS
+# sets its line width.
+RC_ENV='POSIXLY_CORRECT COLUMNS'
+
 # nocache_one FILE: 0 when FILE itself opts out
 nocache_one() {
   grep -q '^# spinel: no-cache' "$1" && return 0
   # Drain the pipe so the comment filter can finish writing large sources.
-  grep -v '^[[:space:]]*#' "$1" | grep -wE "$NC_WORDS" >/dev/null && return 0
-  grep -v '^[[:space:]]*#' "$1" | grep -E "$NC_OTHER" >/dev/null && return 0
+  # -a: a source with a NUL byte (data after __END__) is still read as lines.
+  grep -av '^[[:space:]]*#' "$1" | grep -awE "$NC_WORDS" >/dev/null && return 0
+  grep -av '^[[:space:]]*#' "$1" | grep -aE "$NC_OTHER" >/dev/null && return 0
   return 1
 }
 
@@ -206,6 +216,9 @@ fp)
     $cc -dumpmachine 2>&1 || exit 1
     uname -sm || exit 1
     echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-} LIBRARY_PATH=${LIBRARY_PATH:-}" || exit 1
+    for v in $RC_ENV; do
+      if val=$(printenv "$v"); then echo "$v=$val"; else echo "$v unset"; fi || exit 1
+    done
     echo "$strs"
   } > "$fp_dir/input" || exit 1
   fp_sum=$(rc_sha < "$fp_dir/input") || exit 1

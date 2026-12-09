@@ -510,8 +510,8 @@ const char *sp_float_to_s(sp_float f);
    two apart by address. A payload freed by the program (a grow, a rehash)
    goes into the thread's batched free list like a sweep's would. */
 static inline void *sp_pl_alloc(size_t n) { return sp_slab_alloc_raw(n); }
-static inline void *sp_pl_zalloc(size_t n) { void *p = sp_slab_alloc_raw(n); memset(p, 0, n); return p; }
-static inline void sp_pl_free(void *p) { if (p) sp_slab_free(p); }
+static inline void *sp_pl_zalloc(size_t n) { return sp_slab_zalloc_raw(n); }
+static inline void sp_pl_free(void *p) { if (p) sp_slab_free_raw(p); }
 void *sp_pl_realloc(void *p, size_t newn);   /* lib/sp_slab.c: a slab block knows its size class, a malloc block is realloc'd */
 
 /* ---- object construction (shared so lib C files can build values) ----
@@ -767,6 +767,22 @@ static inline void *sp_gc_alloc_sized(size_t sz, void (*scn)(void *)) {
 void *sp_gc_alloc_nogc(size_t sz, void (*fin)(void *), void (*scn)(void *));
 
 SP_NORETURN void sp_raise_cls(const char *cls, const char *msg);  /* lib/sp_core.c */
+/* The frame a release build names for a raise: the file, the line and the
+   label (`Object#foo`, `block in <main>`, `Integer#/`) of the raise point,
+   as static data. The raise point stores it just before it raises, and the
+   raise takes it (sp_raise_last_site, lib/sp_exc.c), so nothing is kept
+   for a call that does not raise. SP_RS makes one at the point it is
+   written. A rescued exception keeps the pointer (sp_Exception.raise_site)
+   and formats its backtrace only when it is read (sp_exc_backtrace). */
+typedef struct sp_raise_site_s { const char *file; int line; const char *label; } sp_raise_site_t;
+extern SP_TLS const sp_raise_site_t *sp_raise_site;
+extern SP_TLS const sp_raise_site_t *sp_raise_last_site;
+/* the site of a raise whose point stored none: its backtrace is [] */
+extern const sp_raise_site_t sp_raise_site_none;
+#define SP_RS(file, line, label) ({ static const sp_raise_site_t _sp_rs = { file, line, label }; &_sp_rs; })
+/* ZeroDivisionError "divided by 0" from the raise point s: one call out of
+   line, so a division whose divisor may be 0 adds no more to its own code */
+SP_NORETURN SP_COLD void sp_raise_zerodiv_at(const sp_raise_site_t *s);   /* lib/sp_exc.c */
 /* ...with the line and column its #line / #column answer (lib/sp_exc.c) */
 SP_NORETURN void sp_raise_parse_error(const char *cls, const char *msg, sp_int line, sp_int column);
 SP_NORETURN void sp_raise_frozen_str(const char *s);              /* lib/sp_str.c */
@@ -837,8 +853,17 @@ static inline void sp_PolyArray_init_embedded(sp_PolyArray *a) {
 }
 static inline sp_PolyArray *sp_PolyArray_new(void) {
   if (sp_slab_on > 0) {
-    sp_PolyArray *a = (sp_PolyArray *)sp_gc_alloc(sizeof(sp_PolyArray), NULL, sp_PolyArray_scan);
-    a->data = a->inl; a->cap = SP_POLYARR_INLINE; a->len = 0;
+    sp_PolyArray *a;
+    /* Skip zeroing the 128-byte inl[8] payload: every scanner/reader bounds
+       strictly by a->len. Keep sp_gc_alloc when alloc reporting is active so
+       PolyArray attributes to sp_PolyArray_scan ("Array"). */
+    if (SP_EXPECT(!sp_alloc_report_on, 1)) {
+      a = (sp_PolyArray *)sp_gc_alloc_born(sizeof(sp_PolyArray));
+      ((sp_gc_hdr *)((char *)a - sizeof(sp_gc_hdr)))->scan = sp_PolyArray_scan;
+    } else {
+      a = (sp_PolyArray *)sp_gc_alloc(sizeof(sp_PolyArray), NULL, sp_PolyArray_scan);
+    }
+    a->data = a->inl; a->len = 0; a->cap = SP_POLYARR_INLINE; a->frozen = 0; a->head = 0;
     return a;
   }
   sp_gc_hdr *ph = sp_polyarr_pool_head;
@@ -973,6 +998,9 @@ static inline sp_bool sp_int_mul_overflow_p(sp_int a, sp_int b, sp_int *r) {
    chr/digits/bit_length/bit_range/to_s_base/opt variants/pow. ---- */
 const char *sp_int_chr(sp_int n);
 const char *sp_int_chr_utf8(sp_int n);
+const char *sp_int_chr_ascii(sp_int n);
+const char *sp_int_chr_binary(sp_int n);
+const char *sp_int_chr_enc(sp_int n, sp_RbVal enc);
 const char *sp_int_codepoint_to_str(sp_int n);
 const char *sp_int_codepoint_to_str_in(const char *recv, sp_int n);
 sp_IntArray *sp_int_digits(sp_int n, sp_int base);
@@ -1091,6 +1119,9 @@ static inline sp_RbVal sp_box_bigint_or_nil(sp_Bigint *b) { return b ? sp_box_bi
    it does not (a checksum, an unpacked quad, a parsed literal on a 32-bit
    sp_int). What a package answers as :any for a value that may be wide. */
 sp_RbVal sp_box_i64(int64_t v);
+/* The same for an unsigned one: past 2**63-1 it is a Bignum on every
+   target, where its bits read as int64 were a negative number. */
+sp_RbVal sp_box_u64(uint64_t v);
 /* A proven Integer: its own box. A nil is out of band (sp_oint), so no word
    of an sp_int is reserved for it and the minimum word boxes as any other. */
 static inline sp_RbVal sp_box_int_nn(sp_int v) { return sp_box_int(v); }

@@ -71,7 +71,8 @@ typedef enum {
   CRF_CAPTURE,     /* a record class's class method captured where its def may not have run, or a module's absent one where its NameError's class is not told, or a public_method's whose visibility is not told, or an instance_method's of a name a module the class mixes in brings by a mixin that may not have run (emit_call_method_obj_arms) */
   CRF_RECORD_NEW,  /* a record class's own `new` or `[]` called where its def may not have run (emit_new_call_arms, the bare new) */
   CRF_MAIN_CHAIN,  /* a bare call of a name a conditional or may-not-have-run mixin of main or Object defines (reject_main_chain) */
-  CRF_DEFINER      /* a define_method in a method body the plan answers as no version (reject_body_definers) */
+  CRF_DEFINER,     /* a define_method in a method body the plan answers as no version (reject_body_definers) */
+  CRF_POLY_SPLAT   /* a splat into a parameter list that cannot gather it, on a poly receiver (emit_poly_user_arms_n) */
 } CplanRefuseFrom;
 
 /* CallPlan.absent: the side a `method(:sym)` that finds no method names in
@@ -95,6 +96,7 @@ typedef enum {
   BSUP_NONE,
   BSUP_OBJ_TEXT,      /* Kernel#inspect / #to_s: the default #<Name:0x...> */
   BSUP_STRUCT_TEXT,   /* Struct#inspect / #to_s: the default #<struct ...> */
+  BSUP_JSON_TEXT,     /* json's Object#to_json: the JSON string of the object's to_s */
   /* a class method's */
   BSUP_CLASS_NEW,     /* Class#new (comp_super_is_class_new) */
   BSUP_ALLOCATE,      /* Class#allocate (allocate_super_reaches_class) */
@@ -677,6 +679,27 @@ CvCtor cplan_cv_ctor(Compiler *c, int id);
    judged by its writes, class_recv_may_be_dynamic), and a `[]` it answers
    CVC_AREF is one whose receiver may hold a Class value, which
    cplan_cv_ctor then asks the receiver's type to settle */
+/* Does class k define instance_eval / instance_exec (call id's name) itself,
+   in a class of the program's (not a reopened builtin)? A boxed receiver
+   that may be one of its instances calls that method, not the builtin's
+   splice. */
+int cplan_ie_own_class(Compiler *c, int id, int k);
+/* The classes that can be such a class for a method name, ascending: the
+   classes with a method or an alias of the name and the classes under
+   them, or every class where a module has one. Made once while the
+   classes and the scope index stand still; the callers ask
+   cplan_ie_own_class of these only. */
+const int *cplan_ie_own_cands(Compiler *c, const char *name, int *n);
+/* ...is there any such class (takes_block: bit 1 where one's method takes
+   the call's block, by a block parameter or a yield; bit 2 where one's
+   method forwards all its arguments or calls super and has no block
+   parameter to be handed the block through)? */
+int cplan_ie_own_any(Compiler *c, int id, int *takes_block);
+/* ...and is the call split by class (emit_ie_own_split)? Not where the
+   block cannot be handed to the class's method as a Proc reading its self
+   at run time (ie_own_split 2, build_ie_map): the builtin's splice then
+   runs for every value. */
+int cplan_ie_poly_own(Compiler *c, int id);
 CvCtor cplan_cv_ctor_shape(Compiler *c, int id);
 /* ...whether a call of form f builds an instance of class k when its
    receiver holds k: a subclass of Array or Hash that runs no constructor of
@@ -1290,6 +1313,10 @@ int cplan_exc_object_method(Compiler *c, int call, const char *name);
    refusal where it meets it; --plan-check holds the plan against the
    refusals codegen reports (refuse_observe, codegen_util.c). */
 CallPlan cplan_refuse(Compiler *c, int id);
+/* Does emit_call_object_arms resolve this extend / define_singleton_method
+   call onto a compile-time singleton subclass (sg_activates / sg_resolved)? */
+int cplan_singleton_edit_resolved(Compiler *c, int id);
+
 /* the documented-limit family: the node's message or NULL; *stop 0 when
    a limit down the receiver chain is the one to report */
 const char *cplan_feature_why(Compiler *c, int id, int *stop, char *buf, size_t cap);
@@ -1545,6 +1572,7 @@ typedef struct PolyPlan_s {
                            the receiver's type and the candidates' fields,
                            which change with the tables, not with the node */
   unsigned flags;       /* PPF_* */
+  unsigned char splat_refuse; /* a splat cannot be gathered by a reachable user arm (CRF_POLY_SPLAT) */
   int native_block;     /* a block plan contains a native Ruby user arm */
   int full;             /* every arm, not only the class arms (cplan_poly_arms) */
   int n;
@@ -1673,6 +1701,11 @@ int cplan_protected_owner_open(Compiler *c, int caller, int singleton, int owner
    (cplan_block_self_untold) */
 enum { CPLAN_SELF_UNKNOWN = -2 };
 int cplan_protected_caller(Compiler *c, int id, int caller);
+extern int g_prot_declared;
+/* Is OWNER, a protected method's class, a proper descendant of call id's caller (a method of an instance, an explicit
+   receiver): the caller's self may be an instance of OWNER at run time. RCV is the receiver's class (-1: not
+   told), whose method_missing takes the refused call. */
+int cplan_protected_self_below(Compiler *c, int id, int owner, int rcv);
 /* The facts of the tree alone cplan_block_self_untold asks of its caller:
    takes, may the program define a method nm (or a method_missing);
    subclassed, may a class of the program's have the class whose class
@@ -1939,6 +1972,10 @@ int cplan_block_arg_builtin_binds(Compiler *c, int id);
    NoMethodError names that object, as the run time describes it (self_text
    empty). Pure. */
 typedef enum { CM_NONE, CM_NAMEERROR, CM_NOMETHOD, CM_NOMETHOD_SELF, CM_PRIVATE_SELF, CM_PROTECTED_SELF } CplanMissing;
+/* Does an undef stand on class ci's class side where call id runs, the version of name the call meets there
+   (elab_call_meet): an undef of a module ci extends, made after the extend, among them? The tables keep the
+   module's method for the calls before it. */
+int cplan_cmethod_undef_at(Compiler *c, int id, int ci, const char *name);
 int cplan_missing(Compiler *c, int id, char *self_text, size_t cap, int *anon);
 /* Does an undef of `name` on class cls's chain stop call id, an instance
    call on a cls receiver (comp_is_undeffed_in_chain), with no version entry

@@ -175,6 +175,25 @@ The version has four commands. They are one binary:
 | `xpin status` | Show the progress of a build in the background. |
 | `xpin console [-- ARGS]` | Open IRB with the native part loaded. `ARGS` are options of IRB. |
 | `xpin doctor` | Check the C compiler and the files that a build needs. |
+| `xpin compile FILE [-o OUT]` | Make one binary from a Ruby file. It needs no `spin.toml`. |
+
+`xpin compile` gives the file to spinel first. A program that spinel
+compiles is a binary of spinel, with no interpreter. When spinel refuses a
+place of the program, the binary is the interpreter with the files of the
+program inside:
+
+```console
+$ xpin compile bin/calc.rb -o calc
+xpin: lib/formula.rb:2: unsupported eval of a runtime string is not supported by AOT compilation (define the code statically)
+xpin: spinel does not compile that place, so the interpreter goes in the binary
+xpin: built calc with the interpreter in 27.4 s
+$ ./calc Ruby "1 + 2"
+```
+
+The binary takes no option of `ruby`: each argument goes to `ARGV`. It
+reads no file of the program and no file of Fluxpinel when it runs, so a
+copy of the binary runs in each directory. The interpreter runs all of
+the program in such a binary.
 
 Fluxpinel has no RubyGems and no Bundler. A library comes as a package of
 spin, so that one line of `spin.toml` serves the interpreter and the
@@ -361,6 +380,11 @@ build/fluxpinel -v
 
 - The runtime of spinel runs inside. A builtin method calls the runtime
   function of spinel where one exists.
+- A plain String literal is frozen, as in the code that spinel compiles.
+  A change of such a String raises a FrozenError. Two literals of the same
+  text are one object. A `# frozen_string_literal: false` comment changes
+  nothing, as in spinel. `--disable=frozen-string-literal` gives the
+  mutable literals of `ruby`.
 - An Integer that overflows becomes a Bignum, as in CRuby (the promote
   mode of spinel). `make INT_OVERFLOW=RAISE` builds an interpreter that
   raises a RangeError on an overflow. A host build (`make host`) raises by
@@ -380,8 +404,8 @@ The command line takes a part of the options of `ruby`:
 - `--enable=list` and `--disable=list` (or `--enable-name`), for the
   features `gems` (`Gem` and `RbConfig` before the program; a `require` of
   `rubygems` or `rbconfig` defines them when they are off) and
-  `frozen_string_literal`; the other features of `ruby` are accepted and
-  change nothing, as Fluxpinel has none of them
+  `frozen_string_literal`, which are on by default; the other features of
+  `ruby` are accepted and change nothing, as Fluxpinel has none of them
 
 With no script and no `-e`, Fluxpinel reads the program from stdin. `-v`
 prints the version of Fluxpinel (one integer in `VERSION`), the commit of
@@ -562,6 +586,21 @@ Fluxpinel is a directory of the repository of spinel. It links against the
 runtime of spinel (`libspinel_rt`) and builds on the spinel of the same
 commit. The build of spinel and `make gate` do not read the directory of
 Fluxpinel.
+
+The command `spinel` starts the interpreter:
+
+```sh
+make fluxpinel               # in the root of the repository
+bin/spinel run script.rb arg1 arg2
+bin/spinel irb
+```
+
+- `make fluxpinel` builds the interpreter and the libraries of `--irb`. It
+  puts the link `bin/fluxpinel` beside the compiler.
+- `spinel run` takes the command line of the `ruby` command.
+- `spinel irb` starts IRB. The arguments are the options of IRB.
+- With no `bin/fluxpinel`, the two commands print a line that names
+  `make fluxpinel`. The exit status is 4.
 
 ## License
 

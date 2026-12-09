@@ -926,11 +926,8 @@ static int sp_guard_operand(pm_node_t *node, int wrapped) {
   }
   if (wrapped || PM_NODE_TYPE(node) != PM_CALL_NODE) return 0;
   pm_call_node_t *c = (pm_call_node_t *)node;
-  if (!c->receiver || PM_NODE_TYPE(c->receiver) != PM_CONSTANT_READ_NODE || c->block) return 0;
-  if (!c->arguments || c->arguments->arguments.size != 1) return 0;
-  int ok = sp_pm_name_is(g_parser, ((pm_constant_read_node_t *)c->receiver)->name, "File") &&
-           sp_pm_name_is(g_parser, c->name, "expand_path");
-  return ok ? sp_guard_operand(c->arguments->arguments.nodes[0], 1) : 0;
+  return sp_pm_path_call(g_parser, c) == SP_PM_PATH_EXPAND && c->arguments->arguments.size == 1
+    ? sp_guard_operand(c->arguments->arguments.nodes[0], 1) : 0;
 }
 
 /* `__FILE__ == $0` and its spellings (either order, `$PROGRAM_NAME`, both
@@ -1201,9 +1198,11 @@ static int sp_pre_pm_const_name(const pm_parser_t *p, const pm_node_t *node,
   return 1;
 }
 
-static int sp_pre_pm_is_basic_object(const pm_parser_t *p, const pm_node_t *node) {
+static int sp_pm_enters_basic_object(const pm_parser_t *p, const pm_node_t *node) {
+  if (!node || PM_NODE_TYPE(node) != PM_CLASS_NODE) return 0;
   const char *nm = NULL; size_t len = 0;
-  return sp_pre_pm_const_name(p, node, &nm, &len, 1) && len == 11 && memcmp(nm, "BasicObject", 11) == 0;
+  return sp_pre_pm_const_name(p, ((const pm_class_node_t *)node)->superclass, &nm, &len, 1) &&
+         len == 11 && memcmp(nm, "BasicObject", 11) == 0;
 }
 
 static int sp_pre_pm_is_core_op_owner(const pm_parser_t *p, const pm_node_t *cpath) {
@@ -1278,40 +1277,15 @@ typedef struct {
   int used_const;
 } SpPrePev;
 
-static Mv sp_pre_to_mv(const SpPreVal *v) {
-  Mv m = mv_nil();
-  switch (v->kind) {
-    case SP_PRE_BOOL: m.k = v->b ? MV_TRUE : MV_FALSE; break;
-    case SP_PRE_NIL:  m.k = MV_NIL; break;
-    case SP_PRE_INT:  m.k = MV_INT; m.i = v->i; break;
-    case SP_PRE_STR:  m.k = MV_STR; m.s = (char *)v->s; m.slen = v->slen; break;
-    default:          m.k = MV_UNDEF; break;
-  }
-  return m;
-}
-
-static int sp_pre_from_mv(const Mv *m, SpPreVal *out) {
-  switch (m->k) {
-    case MV_TRUE:  *out = (SpPreVal){ .kind = SP_PRE_BOOL, .b = 1 }; return 1;
-    case MV_FALSE: *out = (SpPreVal){ .kind = SP_PRE_BOOL, .b = 0 }; return 1;
-    case MV_NIL:   *out = (SpPreVal){ .kind = SP_PRE_NIL }; return 1;
-    case MV_INT:   *out = (SpPreVal){ .kind = SP_PRE_INT, .i = m->i }; return 1;
-    case MV_STR:   *out = (SpPreVal){ .kind = SP_PRE_STR, .s = m->s, .slen = m->slen }; return 1;
-    default:       return 0;
-  }
-}
-
 static int sp_pre_pev_node(PevCtx *ev, pm_node_t *node, Mv *out) {
   SpPrePev *st = ev->user;
   pm_node_type_t t = PM_NODE_TYPE(node);
   const char *nm = NULL; size_t len = 0;
   if (t == PM_CONSTANT_READ_NODE || t == PM_CONSTANT_PATH_NODE) {
-    SpPreVal pv;
     if (sp_pre_pm_const_name(st->p, node, &nm, &len, st->allow_bare) &&
         sp_pre_lookup_const(nm, len, st->ctx->allow_engine, st->ctx->allow_platform,
-                            st->ctx->allow_version, st->ctx->def_shadowed, &pv)) {
+                            st->ctx->allow_version, st->ctx->def_shadowed, out)) {
       st->used_const = 1;
-      *out = sp_pre_to_mv(&pv);
       return 1;
     }
     return 0;
@@ -1321,8 +1295,7 @@ static int sp_pre_pev_node(PevCtx *ev, pm_node_t *node, Mv *out) {
         (!st->ctx->cli_defined_only || sp_pre_define_index(nm, len) >= 0) &&
         sp_pre_defined_const_fixed(nm, len, st->ctx->has_remove_const) == 1) {
       st->used_const = 1;
-      SpPreVal pv = { .kind = SP_PRE_STR, .s = "constant", .slen = 8 };
-      *out = sp_pre_to_mv(&pv);
+      *out = (Mv){ .k = MV_STR, .s = (char *)"constant", .slen = 8 };
       return 1;
     }
     return 0;
@@ -1368,8 +1341,7 @@ static int sp_pre_pev_call(PevCtx *ev, pm_call_node_t *c, Mv *out) {
     const char *v = sp_pre_rbconfig_value((const char *)pm_string_source(u), pm_string_length(u));
     if (!v) return 0;
     st->used_const = 1;
-    SpPreVal pv = { .kind = SP_PRE_STR, .s = v, .slen = strlen(v) };
-    *out = sp_pre_to_mv(&pv);
+    *out = (Mv){ .k = MV_STR, .s = (char *)v, .slen = strlen(v) };
     return 1;
   }
   /* `RUBY_PLATFORM =~ /mswin|mingw/`, `!~`, `match?`, the regexp on either side */
@@ -1378,13 +1350,11 @@ static int sp_pre_pev_call(PevCtx *ev, pm_call_node_t *c, Mv *out) {
                         : PM_NODE_TYPE(c->receiver) == PM_REGULAR_EXPRESSION_NODE ? c->receiver : NULL;
     if (!re) return 0;
     if (strcmp(op, "match?") != 0 && sp_pre_pm_match_hot(st->ctx, st->p, (const pm_node_t *)c)) return 0;
-    Mv sm; SpPreVal sv, res;
-    if (!pev_eval(ev, re == av[0] ? c->receiver : av[0], &sm) || !sp_pre_from_mv(&sm, &sv)) return 0;
+    Mv sv;
+    if (!pev_eval(ev, re == av[0] ? c->receiver : av[0], &sv)) return 0;
     const pm_string_t *u = &((const pm_regular_expression_node_t *)re)->unescaped;
-    if (!sp_pre_eval_regexp_match(&sv, (const char *)pm_string_source(u), pm_string_length(u),
-                                  PM_NODE_FLAG_P(re, PM_REGULAR_EXPRESSION_FLAGS_IGNORE_CASE) != 0, op, &res)) return 0;
-    *out = sp_pre_to_mv(&res);
-    return 1;
+    return sp_pre_eval_regexp_match(&sv, (const char *)pm_string_source(u), pm_string_length(u),
+                                    PM_NODE_FLAG_P(re, PM_REGULAR_EXPRESSION_FLAGS_IGNORE_CASE) != 0, op, out);
   }
   if (!snav && st->ctx->allow_object && strcmp(op, "const_defined?") == 0 && ac == 1) {
     const char *rn = NULL; size_t rl = 0;
@@ -1394,67 +1364,38 @@ static int sp_pre_pev_call(PevCtx *ev, pm_call_node_t *c, Mv *out) {
         (!st->ctx->cli_defined_only || sp_pre_define_index((const char *)pm_string_source(arg_s), pm_string_length(arg_s)) >= 0) &&
         sp_pre_defined_const_fixed((const char *)pm_string_source(arg_s), pm_string_length(arg_s), st->ctx->has_remove_const) == 1) {
       st->used_const = 1;
-      *out = mv_nil(); out->k = MV_TRUE;
+      *out = (Mv){ .k = MV_TRUE };
       return 1;
     }
     return 0;
   }
-  Mv rm; SpPreVal rv, res;
-  if (!pev_eval(ev, c->receiver, &rm) || !sp_pre_from_mv(&rm, &rv)) return 0;
-  if (snav && rv.kind == SP_PRE_NIL) return 0;
-  if (ac == 0) {
-    if (!sp_pre_eval_unary(&rv, op, &res)) return 0;
-    *out = sp_pre_to_mv(&res);
-    return 1;
-  }
+  Mv rv;
+  if (!pev_eval(ev, c->receiver, &rv)) return 0;
+  if (snav && rv.k == MV_NIL) return 0;
+  if (ac == 0)
+    return sp_pre_is_folded_op(op) && mv_call(op, rv, 0, mv_undef(), out);
   if (strcmp(op, "start_with?") == 0 || strcmp(op, "end_with?") == 0) {
     if (ac > 16) return 0;
-    SpPreVal avals[16];
-    for (size_t i = 0; i < ac; i++) {
-      Mv am;
-      if (!pev_eval(ev, av[i], &am) || !sp_pre_from_mv(&am, &avals[i])) return 0;
-    }
-    if (!sp_pre_eval_str_affix(&rv, strcmp(op, "start_with?") == 0, avals, (int)ac, &res)) return 0;
-    *out = sp_pre_to_mv(&res);
-    return 1;
+    Mv avals[16];
+    for (size_t i = 0; i < ac; i++)
+      if (!pev_eval(ev, av[i], &avals[i])) return 0;
+    return sp_pre_eval_str_affix(&rv, strcmp(op, "start_with?") == 0, avals, (int)ac, out);
   }
   if (ac == 1) {
-    Mv am; SpPreVal av0;
-    if (!pev_eval(ev, av[0], &am) || !sp_pre_from_mv(&am, &av0)) return 0;
-    if (!sp_pre_eval_binary(&rv, op, &av0, &res)) return 0;
-    *out = sp_pre_to_mv(&res);
-    return 1;
+    if (!sp_pre_is_folded_op(op)) return 0;
+    Mv av0;
+    if (!pev_eval(ev, av[0], &av0)) return 0;
+    return mv_call(op, rv, 1, av0, out);
   }
   return 0;
 }
 
 static const PevHooks sp_pre_pev_hooks = { sp_pre_pev_node, sp_pre_pev_call };
 
-/* 1 if provably truthy, 0 if provably falsy, -1 otherwise.
- * When allow_pure_lit == 0, only predicates that depend on a provably fixed
- * compile-time constant (RUBY_ENGINE, RUBY_PLATFORM, RUBY_VERSION, -D NAME,
- * or target-fixed defined?) are folded. */
-static int sp_pre_pm_truth(const pm_parser_t *p, const pm_node_t *node, const SpPreFileCtx *ctx,
-                           int allow_bare, int allow_pure_lit) {
-  if (!node || !ctx) return -1;
-  SpPrePev st = { p, ctx, allow_bare, 0 };
-  PevCtx ev;
-  memset(&ev, 0, sizeof ev);
-  ev.parser = p;
-  ev.hooks = &sp_pre_pev_hooks;
-  ev.user = &st;
-  ev.borrow_str = 1;
-  ev.pre_mode = 1;
-  Mv v;
-  if (!pev_eval(&ev, (pm_node_t *)node, &v)) return -1;
-  if (!allow_pure_lit && !st.used_const) return -1;
-  return mv_truthy(v) ? 1 : 0;
-}
-
-/* The value the facts fix for `node`, read as sp_pre_pm_truth reads one;
-   0 when none. `*used` says whether a fixed constant decided it. */
+/* The value the facts fix for `node`; 0 when none. `*used` says whether a
+   fixed constant decided it. */
 static int sp_pre_pm_value(const pm_parser_t *p, const pm_node_t *node, const SpPreFileCtx *ctx, int allow_bare,
-                           SpPreVal *out, int *used) {
+                           Mv *out, int *used) {
   if (!node || !ctx) return 0;
   SpPrePev st = { p, ctx, allow_bare, 0 };
   PevCtx ev;
@@ -1464,10 +1405,21 @@ static int sp_pre_pm_value(const pm_parser_t *p, const pm_node_t *node, const Sp
   ev.user = &st;
   ev.borrow_str = 1;
   ev.pre_mode = 1;
-  Mv v;
-  if (!pev_eval(&ev, (pm_node_t *)node, &v) || !sp_pre_from_mv(&v, out)) return 0;
+  if (!pev_eval(&ev, (pm_node_t *)node, out)) return 0;
   *used = st.used_const;
   return 1;
+}
+
+/* 1 if provably truthy, 0 if provably falsy, -1 otherwise.
+ * When allow_pure_lit == 0, only predicates that depend on a provably fixed
+ * compile-time constant (RUBY_ENGINE, RUBY_PLATFORM, RUBY_VERSION, -D NAME,
+ * or target-fixed defined?) are folded. */
+static int sp_pre_pm_truth(const pm_parser_t *p, const pm_node_t *node, const SpPreFileCtx *ctx,
+                           int allow_bare, int allow_pure_lit) {
+  Mv v; int used = 0;
+  if (!sp_pre_pm_value(p, node, ctx, allow_bare, &v, &used)) return -1;
+  if (!allow_pure_lit && !used) return -1;
+  return mv_truthy(v) ? 1 : 0;
 }
 /* A `case` whose predicate the facts fix, with `when` conditions that are
    regexps of plain alternatives or values the facts fix (`case
@@ -1481,25 +1433,27 @@ static int sp_pre_pm_value(const pm_parser_t *p, const pm_node_t *node, const Sp
 static int sp_pre_pm_case_live(const pm_parser_t *p, const pm_case_node_t *n, const SpPreFileCtx *ctx, int allow_bare,
                                const pm_node_t **live, int *is_else) {
   if (!n->predicate || !ctx || ctx->core_ops_reopened) return 0;
-  int used = 0; SpPreVal pv;
+  int used = 0; Mv pv;
   if (!sp_pre_pm_value(p, n->predicate, ctx, allow_bare, &pv, &used) || !used) return 0;
   for (size_t i = 0; i < n->conditions.size; i++) {
     const pm_when_node_t *w = (const pm_when_node_t *)n->conditions.nodes[i];
     for (size_t k = 0; k < w->conditions.size; k++) {
       const pm_node_t *cn = w->conditions.nodes[k];
-      SpPreVal r;
+      int hit;
       if (PM_NODE_TYPE(cn) == PM_REGULAR_EXPRESSION_NODE) {
         if (sp_pre_pm_match_hot(ctx, p, cn)) return 0;
         const pm_string_t *u = &((const pm_regular_expression_node_t *)cn)->unescaped;
+        Mv r;
         if (!sp_pre_eval_regexp_match(&pv, (const char *)pm_string_source(u), pm_string_length(u),
                                       PM_NODE_FLAG_P(cn, PM_REGULAR_EXPRESSION_FLAGS_IGNORE_CASE) != 0, "===", &r)) return 0;
+        hit = mv_truthy(r);
       }
       else {
-        int cu = 0; SpPreVal cv;
-        if (PM_NODE_TYPE(cn) == PM_SPLAT_NODE || !sp_pre_pm_value(p, cn, ctx, allow_bare, &cv, &cu) ||
-            !sp_pre_eval_binary(&cv, "==", &pv, &r)) return 0;
+        int cu = 0; Mv cv;
+        if (PM_NODE_TYPE(cn) == PM_SPLAT_NODE || !sp_pre_pm_value(p, cn, ctx, allow_bare, &cv, &cu)) return 0;
+        hit = mv_eq(cv, pv);
       }
-      if (sp_pre_val_truthy(&r)) {
+      if (hit) {
         *live = (const pm_node_t *)w->statements;
         *is_else = 0;
         return 1;
@@ -1511,36 +1465,93 @@ static int sp_pre_pm_case_live(const pm_parser_t *p, const pm_case_node_t *n, co
   return 1;
 }
 
+typedef struct {
+  const pm_node_t *pred, *body, *other;
+  int is_unless;
+} SpPmCond;
+
+static int sp_pm_cond_parts(const pm_node_t *node, SpPmCond *out) {
+  if (PM_NODE_TYPE(node) == PM_UNLESS_NODE) {
+    const pm_unless_node_t *n = (const pm_unless_node_t *)node;
+    out->pred = n->predicate; out->body = (const pm_node_t *)n->statements;
+    out->other = (const pm_node_t *)n->else_clause; out->is_unless = 1;
+    return 1;
+  }
+  if (PM_NODE_TYPE(node) == PM_IF_NODE) {
+    const pm_if_node_t *n = (const pm_if_node_t *)node;
+    out->pred = n->predicate; out->body = (const pm_node_t *)n->statements;
+    out->other = n->subsequent; out->is_unless = 0;
+    return 1;
+  }
+  return 0;
+}
+
+/* Constant-guard branch pruning shared by the Prism walkers: tracks
+ * `*in_pattern` across `PM_IN_NODE` / `PM_PINNED_EXPRESSION_NODE` (mirroring
+ * `flat_in` / `flatten_pattern_node` / `flat_cond` so `in pat if guard` is not
+ * folded while expressions inside `^(expr)` and guard predicates still prune)
+ * and walks only the live arm of a statically decided `case` / `if` / `unless`.
+ * Returns 1 if `node` was handled. */
+static int sp_pm_visit_branch(const pm_parser_t *p, const pm_node_t *node,
+                              const SpPreFileCtx *pre, int *in_pattern,
+                              int allow_bare, int allow_pure_lit, int *had_pre_fold,
+                              bool (*visit)(const pm_node_t *, void *), void *data) {
+  pm_node_type_t t = PM_NODE_TYPE(node);
+  if (t == PM_IN_NODE) {
+    const pm_in_node_t *in = (const pm_in_node_t *)node;
+    int prev = *in_pattern;
+    *in_pattern = 1;
+    if (in->pattern) pm_visit_node(in->pattern, visit, data);
+    *in_pattern = prev;
+    if (in->statements) pm_visit_node((const pm_node_t *)in->statements, visit, data);
+    return 1;
+  }
+  if (t == PM_PINNED_EXPRESSION_NODE) {
+    const pm_pinned_expression_node_t *pe = (const pm_pinned_expression_node_t *)node;
+    int prev = *in_pattern;
+    *in_pattern = 0;
+    if (pe->expression) pm_visit_node(pe->expression, visit, data);
+    *in_pattern = prev;
+    return 1;
+  }
+  if (*in_pattern) {
+    SpPmCond c;
+    if (!sp_pm_cond_parts(node, &c)) return 0;
+    int prev = *in_pattern;
+    *in_pattern = 0;
+    if (c.pred) pm_visit_node(c.pred, visit, data);
+    *in_pattern = prev;
+    if (c.body) pm_visit_node(c.body, visit, data);
+    *in_pattern = 0;
+    if (c.other) pm_visit_node(c.other, visit, data);
+    *in_pattern = prev;
+    return 1;
+  }
+  if (!pre) return 0;
+  const pm_node_t *live = NULL;
+  if (t == PM_CASE_NODE) {
+    int is_else = 0;
+    if (!sp_pre_pm_case_live(p, (const pm_case_node_t *)node, pre, allow_bare, &live, &is_else)) return 0;
+  }
+  else {
+    SpPmCond c;
+    if (!sp_pm_cond_parts(node, &c)) return 0;
+    int tr = sp_pre_pm_truth(p, c.pred, pre, allow_bare, allow_pure_lit);
+    if (tr < 0) return 0;
+    live = (tr != c.is_unless) ? c.body : c.other;
+  }
+  if (had_pre_fold) *had_pre_fold = 1;
+  if (live) pm_visit_node(live, visit, data);
+  return 1;
+}
+
 /* `pre` is the file's constant-guard facts (sp_pre_pm_truth): an alias in a
    branch a fixed guard rules out (`if RUBY_ENGINE == "jruby"`) never runs,
    so it is not collected, as a dead branch's require is skipped */
-typedef struct { const pm_parser_t *p; const SpPreFileCtx *pre; } SpGaCollect;
+typedef struct { const pm_parser_t *p; const SpPreFileCtx *pre; int in_pattern; } SpGaCollect;
 static bool sp_gvar_alias_visit(const pm_node_t *node, void *data) {
-  const SpGaCollect *cx = data;
-  if (cx->pre && PM_NODE_TYPE(node) == PM_CASE_NODE) {
-    const pm_node_t *live = NULL; int is_else = 0;
-    if (sp_pre_pm_case_live(cx->p, (const pm_case_node_t *)node, cx->pre, 1, &live, &is_else)) {
-      if (live) pm_visit_node(live, sp_gvar_alias_visit, data);
-      return false;
-    }
-  }
-  if (cx->pre && (PM_NODE_TYPE(node) == PM_IF_NODE || PM_NODE_TYPE(node) == PM_UNLESS_NODE)) {
-    const pm_node_t *predicate, *body, *other;
-    int unless = PM_NODE_TYPE(node) == PM_UNLESS_NODE;
-    if (unless) {
-      const pm_unless_node_t *n = (const pm_unless_node_t *)node;
-      predicate = n->predicate; body = (const pm_node_t *)n->statements; other = (const pm_node_t *)n->else_clause;
-    } else {
-      const pm_if_node_t *n = (const pm_if_node_t *)node;
-      predicate = n->predicate; body = (const pm_node_t *)n->statements; other = n->subsequent;
-    }
-    int truth = sp_pre_pm_truth(cx->p, predicate, cx->pre, 1, 1);
-    if (truth >= 0) {
-      const pm_node_t *live = (truth != unless) ? body : other;
-      if (live) pm_visit_node(live, sp_gvar_alias_visit, data);
-      return false;
-    }
-  }
+  SpGaCollect *cx = data;
+  if (sp_pm_visit_branch(cx->p, node, cx->pre, &cx->in_pattern, 1, 1, NULL, sp_gvar_alias_visit, data)) return false;
   if (PM_NODE_TYPE(node) != PM_ALIAS_GLOBAL_VARIABLE_NODE) return true;
   const pm_alias_global_variable_node_t *n = (const pm_alias_global_variable_node_t *)node;
   if (PM_NODE_TYPE(n->new_name) != PM_GLOBAL_VARIABLE_READ_NODE) return false;
@@ -1573,7 +1584,7 @@ static bool sp_gvar_alias_visit(const pm_node_t *node, void *data) {
 }
 static void sp_gvar_alias_collect(const pm_parser_t *p, const pm_node_t *root, const SpPreFileCtx *pre) {
   if (!root) return;
-  SpGaCollect cx = { p, pre };
+  SpGaCollect cx = { p, pre, 0 };
   pm_visit_node(root, sp_gvar_alias_visit, &cx);
 }
 
@@ -1684,36 +1695,20 @@ static bool sp_pre_scan_visit(const pm_node_t *node, void *data) {
   SpPreScan *s = data;
   pm_node_type_t t = PM_NODE_TYPE(node);
   if (t == PM_DEF_NODE || t == PM_CLASS_NODE || t == PM_MODULE_NODE || t == PM_SINGLETON_CLASS_NODE) sp_pre_note_frame(s->p, s->ctx, node);
-  if (t == PM_IN_NODE) {
-    const pm_in_node_t *n = (const pm_in_node_t *)node;
-    int prev = s->in_pattern;
-    s->in_pattern = 1;
-    if (n->pattern) pm_visit_node(n->pattern, sp_pre_scan_visit, s);
-    s->in_pattern = prev;
-    if (n->statements) pm_visit_node((const pm_node_t *)n->statements, sp_pre_scan_visit, s);
+  if (sp_pm_visit_branch(s->p, node, NULL, &s->in_pattern, !s->in_bo, 0, NULL, sp_pre_scan_visit, s))
     return false;
-  }
-  if (!s->in_pattern && s->ctx->ndefs > 0 && s->all_shad && (t == PM_IF_NODE || t == PM_UNLESS_NODE)) {
-    int is_unless = t == PM_UNLESS_NODE;
-    const pm_node_t *pred = is_unless ? ((const pm_unless_node_t *)node)->predicate : ((const pm_if_node_t *)node)->predicate;
-    const pm_node_t *body = is_unless ? (const pm_node_t *)((const pm_unless_node_t *)node)->statements
-                                      : (const pm_node_t *)((const pm_if_node_t *)node)->statements;
-    const pm_node_t *other = is_unless ? (const pm_node_t *)((const pm_unless_node_t *)node)->else_clause
-                                       : ((const pm_if_node_t *)node)->subsequent;
+  SpPmCond cond;
+  if (!s->in_pattern && s->ctx->ndefs > 0 && s->all_shad && sp_pm_cond_parts(node, &cond)) {
     /* Evaluate ONLY `defined?(NAME)` / `Object.const_defined?(:NAME)` for CLI -D
        defines (all -D values shadowed) so `NAME = "default" unless defined?(NAME)`
        marks its dead default write as guarded rather than shadowing NAME. */
     SpPreFileCtx dctx = { 1, 0, 0, 0, s->ctx->allow_object, 0, 0, 1, s->all_shad, s->ctx->ndefs };
-    int tr = sp_pre_pm_truth(s->p, pred, &dctx, !s->in_bo, 0);
+    int tr = sp_pre_pm_truth(s->p, cond.pred, &dctx, !s->in_bo, 0);
     if (tr >= 0) {
-      int take_body = is_unless ? !tr : tr;
-      pm_visit_node(pred, sp_pre_scan_visit, s);
-      s->in_cli_def_dead += take_body ? 0 : 1;
-      if (body) pm_visit_node(body, sp_pre_scan_visit, s);
-      s->in_cli_def_dead -= take_body ? 0 : 1;
-      s->in_cli_def_dead += take_body ? 1 : 0;
-      if (other) pm_visit_node(other, sp_pre_scan_visit, s);
-      s->in_cli_def_dead -= take_body ? 1 : 0;
+      int take_body = tr != cond.is_unless;
+      pm_visit_node(cond.pred, sp_pre_scan_visit, s);
+      if (cond.body) { s->in_cli_def_dead += !take_body; pm_visit_node(cond.body, sp_pre_scan_visit, s); s->in_cli_def_dead -= !take_body; }
+      if (cond.other) { s->in_cli_def_dead += take_body; pm_visit_node(cond.other, sp_pre_scan_visit, s); s->in_cli_def_dead -= take_body; }
       return false;
     }
   }
@@ -1782,7 +1777,7 @@ static bool sp_pre_scan_visit(const pm_node_t *node, void *data) {
       }
       if (cp) pm_visit_node(cp, sp_pre_scan_visit, s);
       if (sup) pm_visit_node(sup, sp_pre_scan_visit, s);
-      int is_bo = is_cls && sp_pre_pm_is_basic_object(s->p, sup);
+      int is_bo = sp_pm_enters_basic_object(s->p, node);
       int is_top_obj = is_cls && opens_top && top_len == 6 && memcmp(top_nm, "Object", 6) == 0;
       s->in_bo += is_bo;
       if (!is_top_obj) s->nest_depth++;
@@ -1988,15 +1983,15 @@ static void sp_pre_emit_cli_defines(int root_id, int after_boot) {
   if (!cids) { fprintf(stderr, "spinel_parse: out of memory\n"); exit(1); }
   for (int i = 0; i < nd; i++) {
     const char *nm = sp_pre_define_name(i);
-    const SpPreVal *v = sp_pre_define_val(i);
+    const Mv *v = sp_pre_define_val(i);
     int vid = node_counter++;
-    if (v->kind == SP_PRE_BOOL) {
-      nt_put_kind(out_nt, vid, v->b ? NK_TrueNode : NK_FalseNode);
+    if (v->k == MV_TRUE || v->k == MV_FALSE) {
+      nt_put_kind(out_nt, vid, v->k == MV_TRUE ? NK_TrueNode : NK_FalseNode);
     }
-    else if (v->kind == SP_PRE_NIL) {
+    else if (v->k == MV_NIL) {
       nt_put_kind(out_nt, vid, NK_NilNode);
     }
-    else if (v->kind == SP_PRE_INT) {
+    else if (v->k == MV_INT) {
       nt_put_kind(out_nt, vid, NK_IntegerNode);
       emit_int(vid, "value", v->i);
       if (sp_target_int_bits == 32 && (v->i < INT32_MIN || v->i > INT32_MAX)) {
@@ -2065,32 +2060,28 @@ static int flat_case_fixed(int id, pm_case_node_t *n) {
 }
 
 static void flat_cond(int id, const pm_node_t *node, int is_unless) {
-  const pm_node_t *pred = is_unless ? ((const pm_unless_node_t *)node)->predicate : ((const pm_if_node_t *)node)->predicate;
-  const pm_node_t *body = is_unless ? (const pm_node_t *)((const pm_unless_node_t *)node)->statements
-                                    : (const pm_node_t *)((const pm_if_node_t *)node)->statements;
-  const pm_node_t *other = is_unless ? (const pm_node_t *)((const pm_unless_node_t *)node)->else_clause
-                                     : ((const pm_if_node_t *)node)->subsequent;
+  SpPmCond cond;
+  sp_pm_cond_parts(node, &cond);
   const char *other_k = is_unless ? "else_clause" : "subsequent";
   nt_put_kind(out_nt, id, is_unless ? NK_UnlessNode : NK_IfNode);
   if (!g_in_pattern && g_flat_pre) {
-    int truth = sp_pre_pm_truth(g_parser, pred, g_flat_pre, !g_in_basic_object, 0);
+    int truth = sp_pre_pm_truth(g_parser, cond.pred, g_flat_pre, !g_in_basic_object, 0);
     if (truth >= 0) {
       int pid = node_counter++;
       nt_put_kind(out_nt, pid, truth ? NK_TrueNode : NK_FalseNode);
       nt_pass_flag_set(out_nt, pid, NT_PF_ENGINE_CHECK);
-      emit_int(pid, "node_line", (int)pm_newline_list_line(&g_parser->newline_list, pred->location.start, g_parser->start_line));
+      emit_int(pid, "node_line", (int)pm_newline_list_line(&g_parser->newline_list, cond.pred->location.start, g_parser->start_line));
       nt_put_ref(out_nt, id, "predicate", pid);
-      sp_pre_pm_dead_locals(g_parser, pred, id);
-      int take_body = is_unless ? !truth : truth;
-      if (take_body) {
-        emit_ref(id, "statements", body);
+      sp_pre_pm_dead_locals(g_parser, cond.pred, id);
+      if (truth != is_unless) {
+        emit_ref(id, "statements", cond.body);
         nt_put_ref(out_nt, id, other_k, -1);
-        if (other) sp_pre_pm_dead_locals(g_parser, other, id);
+        if (cond.other) sp_pre_pm_dead_locals(g_parser, cond.other, id);
       }
       else {
         nt_put_ref(out_nt, id, "statements", -1);
-        emit_ref(id, other_k, other);
-        if (body) sp_pre_pm_dead_locals(g_parser, body, id);
+        emit_ref(id, other_k, cond.other);
+        if (cond.body) sp_pre_pm_dead_locals(g_parser, cond.body, id);
       }
       return;
     }
@@ -2100,17 +2091,17 @@ static void flat_cond(int id, const pm_node_t *node, int is_unless) {
        single-statement body holds the arm's pattern (unwrap parens read-only). */
     int prev = g_in_pattern;
     g_in_pattern = 0;
-    emit_ref(id, "predicate", pred);
+    emit_ref(id, "predicate", cond.pred);
     g_in_pattern = prev;
-    emit_ref(id, "statements", body);
+    emit_ref(id, "statements", cond.body);
     g_in_pattern = 0;
-    emit_ref(id, other_k, other);
+    emit_ref(id, other_k, cond.other);
     g_in_pattern = prev;
     return;
   }
-  emit_ref(id, "predicate", pred);
-  emit_ref(id, "statements", body);
-  emit_ref(id, other_k, other);
+  emit_ref(id, "predicate", cond.pred);
+  emit_ref(id, "statements", cond.body);
+  emit_ref(id, other_k, cond.other);
 }
 
 static void flat_in(int id, const pm_in_node_t *n) {
@@ -2127,56 +2118,11 @@ static void flat_class(int id, const pm_class_node_t *n) {
   out_scope_locals(id, &n->locals);
   emit_ref(id, "constant_path", n->constant_path);
   emit_ref(id, "superclass", flat_superclass(n->superclass));
-  int is_bo = sp_pre_pm_is_basic_object(g_parser, n->superclass);
+  int is_bo = sp_pm_enters_basic_object(g_parser, (const pm_node_t *)n);
   g_in_basic_object += is_bo;
   flat_scoped(id, "body", n->body);
   g_in_basic_object -= is_bo;
 }
-
-static int flatten_node(const pm_node_t *node) {
-  if (!node) return -1;
-
-  int id = node_counter++;
-  pm_node_type_t t = PM_NODE_TYPE(node);
-  if (!g_flat_builtin && g_flat_sites.g && !g_require_unread)
-    sp_note_load_site(t, node);
-  /* Every node of a builtins/ file except its ProgramNode and top-level
-     StatementsNode is stamped with the builtin node it counts from (+1). */
-  int in_bi = g_flat_builtin && t != PM_PROGRAM_NODE && node != g_flat.top_stmts;
-  if (in_bi) {
-    if (g_bi_base < 0 || t == PM_DEF_NODE) g_bi_base = id;
-    emit_int(id, "node_bi", g_bi_base + 1);
-  }
-
-  /* Stamp every node with its source file, line, and column (from Prism's
-     per-file parse, adjusted only for `#<SPINEL_SOURCE>` display markers). */
-  pm_line_column_t lc = pm_newline_list_line_column(&g_parser->newline_list,
-                                                    node->location.start,
-                                                    g_parser->start_line);
-  int orig = (int)lc.line;
-  int fid = g_flat_file;
-  const SpDispSpan *disp = sp_disp_lookup(orig);
-  if (disp) {
-    /* The file the node is written in, kept apart from the marker's:
-       the load graph places a node by the file that holds it */
-    if (disp->file != fid) emit_int(id, "node_src_file", (long long)fid);
-    orig = disp->line; fid = disp->file;
-  }
-  emit_int(id, "node_line", (long long)orig);
-  emit_int(id, "node_file", (long long)fid);
-  emit_int(id, "node_col", (long long)lc.column);
-  if (g_emit_end) {
-    /* Prism's end is exclusive; the display map is line-based, so the end
-       line goes through it the way the start line does */
-    pm_line_column_t le = pm_newline_list_line_column(&g_parser->newline_list,
-                                                      node->location.end,
-                                                      g_parser->start_line);
-    int eorig = (int)le.line;
-    const SpDispSpan *edisp = sp_disp_lookup(eorig);
-    if (edisp) eorig = edisp->line;
-    emit_int(id, "node_end_line", (long long)eorig);
-    emit_int(id, "node_end_col", (long long)le.column);
-  }
 
 #define N(kind) nt_put_kind(out_nt, id, NK_##kind)
 #define S(field, val) emit_str(id, field, val)
@@ -2185,90 +2131,9 @@ static int flatten_node(const pm_node_t *node) {
 #define A(field, list) emit_node_array(id, field, list)
 #define NAME(field, cid) emit_const_name(id, field, cid)
 
+/* Variable, constant, index, and call-assign node flattening (called from flatten_node). */
+static int flatten_var_node(pm_node_type_t t, const pm_node_t *node, int id) {
   switch (t) {
-  case PM_PROGRAM_NODE: {
-    pm_program_node_t *n = (pm_program_node_t *)node;
-    N(ProgramNode);
-    const pm_node_t *prev_top = g_flat.top_stmts;
-    g_flat.top_stmts = (const pm_node_t *)n->statements;
-    flat_scoped(id, "statements", (pm_node_t *)n->statements);
-    g_flat.top_stmts = prev_top;
-    break;
-  }
-  case PM_STATEMENTS_NODE:
-    N(StatementsNode);
-    if (g_in_pattern && ((pm_statements_node_t *)node)->body.size == 1)
-      emit_pattern_array(id, "body", &((pm_statements_node_t *)node)->body);
-    else
-      flatten_statements(id, &((pm_statements_node_t *)node)->body);
-    break;
-  case PM_CLASS_NODE:
-    flat_class(id, (pm_class_node_t *)node);
-    break;
-  case PM_MODULE_NODE: {
-    pm_module_node_t *n = (pm_module_node_t *)node;
-    N(ModuleNode);
-    out_scope_locals(id, &n->locals);
-    R("constant_path", n->constant_path);
-    flat_scoped(id, "body", n->body);
-    break;
-  }
-  case PM_SINGLETON_CLASS_NODE: {
-    /* `class << self; ...; end` -- the singleton class block. We
-       only support `expression == SelfNode` today (i.e. the
-       enclosing class/module's singleton). The body is flattened
-       up one level so codegen sees `attr_accessor :x` / `def foo`
-       inside the parent ClassNode/ModuleNode body, and the
-       SingletonClassNode marker survives so dispatch can route
-       methods/accessors to the class-method path. */
-    pm_singleton_class_node_t *n = (pm_singleton_class_node_t *)node;
-    N(SingletonClassNode);
-    R("expression", n->expression);
-    flat_scoped(id, "body", n->body);
-    break;
-  }
-  case PM_DEF_NODE:
-    N(DefNode);
-    flat_def(id, (const pm_def_node_t *)node);
-    break;
-  case PM_CALL_NODE: {
-    pm_call_node_t *n = (pm_call_node_t *)node;
-    if (sp_flatten_call_as(id, n)) break;
-    /* A require / require_relative call that did not resolve to a LoadNode
-       (e.g. receiver other than Kernel/self, splat, or bad arity) may load an
-       unread file at run time. */
-    if (!g_flat_builtin && g_flat_sites.g && !g_require_unread &&
-        (sp_pm_name_is(g_parser, n->name, "require") || sp_pm_name_is(g_parser, n->name, "require_relative")))
-      g_require_unread = 1;
-    N(CallNode);
-    NAME("name", n->name);
-    /* a bare `warn`: the line and file it was written in, which `uplevel: 0`
-       prints ahead of the message -- stamped as __LINE__ and __FILE__ are,
-       since node positions exist only under the line map. `Kernel.warn` is
-       the same call. */
-    if ((!n->receiver || PM_NODE_TYPE(n->receiver) == PM_CONSTANT_READ_NODE) &&
-        sp_pm_name_is(g_parser, n->name, "warn")) {
-      int32_t wl = pm_newline_list_line(&g_parser->newline_list, node->location.start, g_parser->start_line);
-      I("warn_line", (long long)wl);
-      char *owned = NULL;
-      const char *ap = sp_flat_required_path(&owned);
-      emit_str(id, "warn_path", ap ? ap : g_source_file);
-      free(owned);
-    }
-    R("receiver", n->receiver);
-    R("arguments", n->arguments);
-    R("block", n->block);
-    emit_call_flags(id, node);
-    /* `__dir__` in a required file is that file's directory: carry the file
-       for the compile-time folds, which otherwise see only the entry script */
-    if (!n->receiver && !n->arguments && sp_pm_name_is(g_parser, n->name, "__dir__")) {
-      char *owned = NULL;
-      const char *ap = sp_flat_required_path(&owned);
-      if (ap) emit_str(id, "src_file", ap);
-      free(owned);
-    }
-    break;
-  }
   case PM_CONSTANT_WRITE_NODE: {
     pm_constant_write_node_t *n = (pm_constant_write_node_t *)node;
     N(ConstantWriteNode);
@@ -2598,6 +2463,269 @@ static int flatten_node(const pm_node_t *node) {
     { const SpGvarAlias *ga = sp_gvar_alias_of(n->name);   /* a write of `alias $NEW $special`'s $NEW */
       if (ga && ga->kind == SP_GA_GVAR) emit_str(id, "name", ga->to);
       else NAME("name", n->name); }
+    break;
+  }
+  default:
+    return 0;
+  }
+  return 1;
+}
+
+/* Pattern-matching node flattening (called from flatten_node). */
+static int flatten_pattern_node(pm_node_type_t t, const pm_node_t *node, int id) {
+  switch (t) {
+  case PM_MATCH_REQUIRED_NODE: {
+    /* Rightward assignment: `expr => var` (Ruby 3.0+). When the
+       pattern is a single LocalVariableTargetNode, this is just
+       `var = expr` and we lower it to a LocalVariableWriteNode so
+       the codegen reuses the regular assignment path. Full pattern
+       matching (array / hash patterns, pinned vars) is out of scope
+       and falls through to the unknown-node passthrough. */
+    const pm_match_required_node_t *n = (const pm_match_required_node_t *)node;
+    const pm_node_t *pat = sp_unwrap_pattern(n->pattern);
+    if (pat && PM_NODE_TYPE_P(pat, PM_LOCAL_VARIABLE_TARGET_NODE)) {
+      const pm_local_variable_target_node_t *t = (const pm_local_variable_target_node_t *)pat;
+      N(LocalVariableWriteNode);
+      emit_local(id, t->name, t->depth);
+      R("value", n->value);
+    }
+else {
+      N(MatchRequiredNode);
+      R("value", n->value);
+      int prev = g_in_pattern;
+      g_in_pattern = 1;
+      emit_ref(id, "pattern", pat);
+      g_in_pattern = prev;
+    }
+    break;
+  }
+  case PM_MATCH_PREDICATE_NODE: {
+    /* `expr in pattern`: a boolean one-line pattern test (Ruby 3.0+). */
+    const pm_match_predicate_node_t *n = (const pm_match_predicate_node_t *)node;
+    N(MatchPredicateNode);
+    R("value", n->value);
+    int prev = g_in_pattern;
+    g_in_pattern = 1;
+    emit_pattern_ref(id, "pattern", n->pattern);
+    g_in_pattern = prev;
+    break;
+  }
+  case PM_ALTERNATION_PATTERN_NODE: {
+    const pm_alternation_pattern_node_t *n = (const pm_alternation_pattern_node_t *)node;
+    N(AlternationPatternNode);
+    emit_pattern_ref(id, "left", n->left);
+    emit_pattern_ref(id, "right", n->right);
+    break;
+  }
+  case PM_ARRAY_PATTERN_NODE: {
+    /* `case x in [a, b, c]`. requireds is the list of fixed-position
+       sub-patterns. rest / posts cover `[a, *, c]`. constant covers
+       `Foo[a, b]` (Foo() destructuring). Minimal initial support:
+       emit requireds as a node-id array; rest / posts / constant
+       handled later when the codegen path catches up. Issue #669. */
+    const pm_array_pattern_node_t *n = (const pm_array_pattern_node_t *)node;
+    N(ArrayPatternNode);
+    R("constant", n->constant);
+    emit_pattern_array(id, "requireds", &n->requireds);
+    R("rest", n->rest);
+    emit_pattern_array(id, "posts", &n->posts);
+    break;
+  }
+  case PM_HASH_PATTERN_NODE: {
+    /* `case x in {a:, b: 2}`. elements is a list of AssocNodes
+       (key + sub-pattern); a `:b:` shorthand binds the key's symbol
+       as a same-named LV. Constant covers `Foo[a:]` destructuring
+       (not yet handled by codegen). Rest covers `**rest` (also not
+       yet handled). Issue #805. */
+    const pm_hash_pattern_node_t *n = (const pm_hash_pattern_node_t *)node;
+    N(HashPatternNode);
+    R("constant", n->constant);
+    A("elements", &n->elements);
+    R("rest", n->rest);
+    break;
+  }
+  case PM_FIND_PATTERN_NODE: {
+    /* `case x in [*a, b, *c]` -- find-anywhere pattern with leading
+       and trailing wildcards plus required middle elements.
+       Currently surfaces all three slots so the codegen can match
+       on length + extract requireds; the find-anywhere semantics
+       (variable-position match) are not yet implemented but the
+       shape no longer drops to UnsupportedNode. Issue #805. */
+    const pm_find_pattern_node_t *n = (const pm_find_pattern_node_t *)node;
+    N(FindPatternNode);
+    R("constant", n->constant);
+    R("left", (const pm_node_t *)n->left);
+    emit_pattern_array(id, "requireds", &n->requireds);
+    R("right", n->right);
+    break;
+  }
+  case PM_CAPTURE_PATTERN_NODE: {
+    /* `case x in pat => var` -- match `pat`, bind matched value to
+       `var` (LocalVariableTargetNode). Issue #884. */
+    const pm_capture_pattern_node_t *n = (const pm_capture_pattern_node_t *)node;
+    N(CapturePatternNode);
+    emit_pattern_ref(id, "value", (const pm_node_t *)n->value);
+    R("target", n->target);
+    break;
+  }
+  case PM_PINNED_EXPRESSION_NODE: {
+    /* `case x in ^(expr)`. The pinned expression is evaluated at
+       match time and compared by `==` against the scrutinee. */
+    const pm_pinned_expression_node_t *n = (const pm_pinned_expression_node_t *)node;
+    N(PinnedExpressionNode);
+    int prev = g_in_pattern;
+    g_in_pattern = 0;
+    R("expression", n->expression);
+    g_in_pattern = prev;
+    break;
+  }
+  case PM_PINNED_VARIABLE_NODE: {
+    /* `case x in ^var`. The wrapped variable can be any read-shape
+       node prism emits for `^var` -- LocalVariableReadNode,
+       InstanceVariableReadNode, ClassVariableReadNode,
+       GlobalVariableReadNode, ConstantReadNode,
+       NumberedReferenceReadNode, BackReferenceReadNode. Routed to
+       the same `@nd_expression` slot as PinnedExpressionNode so the
+       codegen treats them uniformly -- both are "match the scrutinee
+       by `==` against this expression". */
+    pm_pinned_variable_node_t *n = (pm_pinned_variable_node_t *)node;
+    N(PinnedVariableNode);
+    R("expression", n->variable);
+    break;
+  }
+  default:
+    return 0;
+  }
+  return 1;
+}
+
+static int flatten_node(const pm_node_t *node) {
+  if (!node) return -1;
+
+  int id = node_counter++;
+  pm_node_type_t t = PM_NODE_TYPE(node);
+  if (!g_flat_builtin && g_flat_sites.g && !g_require_unread)
+    sp_note_load_site(t, node);
+  /* Every node of a builtins/ file except its ProgramNode and top-level
+     StatementsNode is stamped with the builtin node it counts from (+1). */
+  int in_bi = g_flat_builtin && t != PM_PROGRAM_NODE && node != g_flat.top_stmts;
+  if (in_bi) {
+    if (g_bi_base < 0 || t == PM_DEF_NODE) g_bi_base = id;
+    emit_int(id, "node_bi", g_bi_base + 1);
+  }
+
+  /* Stamp every node with its source file, line, and column (from Prism's
+     per-file parse, adjusted only for `#<SPINEL_SOURCE>` display markers). */
+  pm_line_column_t lc = pm_newline_list_line_column(&g_parser->newline_list,
+                                                    node->location.start,
+                                                    g_parser->start_line);
+  int orig = (int)lc.line;
+  int fid = g_flat_file;
+  const SpDispSpan *disp = sp_disp_lookup(orig);
+  if (disp) {
+    /* The file the node is written in, kept apart from the marker's:
+       the load graph places a node by the file that holds it */
+    if (disp->file != fid) emit_int(id, "node_src_file", (long long)fid);
+    orig = disp->line; fid = disp->file;
+  }
+  emit_int(id, "node_line", (long long)orig);
+  emit_int(id, "node_file", (long long)fid);
+  emit_int(id, "node_col", (long long)lc.column);
+  if (g_emit_end) {
+    /* Prism's end is exclusive; the display map is line-based, so the end
+       line goes through it the way the start line does */
+    pm_line_column_t le = pm_newline_list_line_column(&g_parser->newline_list,
+                                                      node->location.end,
+                                                      g_parser->start_line);
+    int eorig = (int)le.line;
+    const SpDispSpan *edisp = sp_disp_lookup(eorig);
+    if (edisp) eorig = edisp->line;
+    emit_int(id, "node_end_line", (long long)eorig);
+    emit_int(id, "node_end_col", (long long)le.column);
+  }
+
+  switch (t) {
+  case PM_PROGRAM_NODE: {
+    pm_program_node_t *n = (pm_program_node_t *)node;
+    N(ProgramNode);
+    const pm_node_t *prev_top = g_flat.top_stmts;
+    g_flat.top_stmts = (const pm_node_t *)n->statements;
+    flat_scoped(id, "statements", (pm_node_t *)n->statements);
+    g_flat.top_stmts = prev_top;
+    break;
+  }
+  case PM_STATEMENTS_NODE:
+    N(StatementsNode);
+    if (g_in_pattern && ((pm_statements_node_t *)node)->body.size == 1)
+      emit_pattern_array(id, "body", &((pm_statements_node_t *)node)->body);
+    else
+      flatten_statements(id, &((pm_statements_node_t *)node)->body);
+    break;
+  case PM_CLASS_NODE:
+    flat_class(id, (pm_class_node_t *)node);
+    break;
+  case PM_MODULE_NODE: {
+    pm_module_node_t *n = (pm_module_node_t *)node;
+    N(ModuleNode);
+    out_scope_locals(id, &n->locals);
+    R("constant_path", n->constant_path);
+    flat_scoped(id, "body", n->body);
+    break;
+  }
+  case PM_SINGLETON_CLASS_NODE: {
+    /* `class << self; ...; end` -- the singleton class block. We
+       only support `expression == SelfNode` today (i.e. the
+       enclosing class/module's singleton). The body is flattened
+       up one level so codegen sees `attr_accessor :x` / `def foo`
+       inside the parent ClassNode/ModuleNode body, and the
+       SingletonClassNode marker survives so dispatch can route
+       methods/accessors to the class-method path. */
+    pm_singleton_class_node_t *n = (pm_singleton_class_node_t *)node;
+    N(SingletonClassNode);
+    R("expression", n->expression);
+    flat_scoped(id, "body", n->body);
+    break;
+  }
+  case PM_DEF_NODE:
+    N(DefNode);
+    flat_def(id, (const pm_def_node_t *)node);
+    break;
+  case PM_CALL_NODE: {
+    pm_call_node_t *n = (pm_call_node_t *)node;
+    if (sp_flatten_call_as(id, n)) break;
+    /* A require / require_relative call that did not resolve to a LoadNode
+       (e.g. receiver other than Kernel/self, splat, or bad arity) may load an
+       unread file at run time. */
+    if (!g_flat_builtin && g_flat_sites.g && !g_require_unread &&
+        (sp_pm_name_is(g_parser, n->name, "require") || sp_pm_name_is(g_parser, n->name, "require_relative")))
+      g_require_unread = 1;
+    N(CallNode);
+    NAME("name", n->name);
+    /* a bare `warn`: the line and file it was written in, which `uplevel: 0`
+       prints ahead of the message -- stamped as __LINE__ and __FILE__ are,
+       since node positions exist only under the line map. `Kernel.warn` is
+       the same call. */
+    if ((!n->receiver || PM_NODE_TYPE(n->receiver) == PM_CONSTANT_READ_NODE) &&
+        sp_pm_name_is(g_parser, n->name, "warn")) {
+      int32_t wl = pm_newline_list_line(&g_parser->newline_list, node->location.start, g_parser->start_line);
+      I("warn_line", (long long)wl);
+      char *owned = NULL;
+      const char *ap = sp_flat_required_path(&owned);
+      emit_str(id, "warn_path", ap ? ap : g_source_file);
+      free(owned);
+    }
+    R("receiver", n->receiver);
+    R("arguments", n->arguments);
+    R("block", n->block);
+    emit_call_flags(id, node);
+    /* `__dir__` in a required file is that file's directory: carry the file
+       for the compile-time folds, which otherwise see only the entry script */
+    if (!n->receiver && !n->arguments && sp_pm_name_is(g_parser, n->name, "__dir__")) {
+      char *owned = NULL;
+      const char *ap = sp_flat_required_path(&owned);
+      if (ap) emit_str(id, "src_file", ap);
+      free(owned);
+    }
     break;
   }
   case PM_NO_KEYWORDS_PARAMETER_NODE: {
@@ -3153,125 +3281,6 @@ else if (PM_NODE_TYPE(n->parameters) != PM_NUMBERED_PARAMETERS_NODE && PM_NODE_T
     A("targets", &n->targets);  /* LocalVariableTargetNode per named group */
     break;
   }
-  case PM_MATCH_REQUIRED_NODE: {
-    /* Rightward assignment: `expr => var` (Ruby 3.0+). When the
-       pattern is a single LocalVariableTargetNode, this is just
-       `var = expr` and we lower it to a LocalVariableWriteNode so
-       the codegen reuses the regular assignment path. Full pattern
-       matching (array / hash patterns, pinned vars) is out of scope
-       and falls through to the unknown-node passthrough. */
-    const pm_match_required_node_t *n = (const pm_match_required_node_t *)node;
-    const pm_node_t *pat = sp_unwrap_pattern(n->pattern);
-    if (pat && PM_NODE_TYPE_P(pat, PM_LOCAL_VARIABLE_TARGET_NODE)) {
-      const pm_local_variable_target_node_t *t = (const pm_local_variable_target_node_t *)pat;
-      N(LocalVariableWriteNode);
-      emit_local(id, t->name, t->depth);
-      R("value", n->value);
-    }
-else {
-      N(MatchRequiredNode);
-      R("value", n->value);
-      int prev = g_in_pattern;
-      g_in_pattern = 1;
-      emit_ref(id, "pattern", pat);
-      g_in_pattern = prev;
-    }
-    break;
-  }
-  case PM_MATCH_PREDICATE_NODE: {
-    /* `expr in pattern`: a boolean one-line pattern test (Ruby 3.0+). */
-    const pm_match_predicate_node_t *n = (const pm_match_predicate_node_t *)node;
-    N(MatchPredicateNode);
-    R("value", n->value);
-    int prev = g_in_pattern;
-    g_in_pattern = 1;
-    emit_pattern_ref(id, "pattern", n->pattern);
-    g_in_pattern = prev;
-    break;
-  }
-  case PM_ALTERNATION_PATTERN_NODE: {
-    const pm_alternation_pattern_node_t *n = (const pm_alternation_pattern_node_t *)node;
-    N(AlternationPatternNode);
-    emit_pattern_ref(id, "left", n->left);
-    emit_pattern_ref(id, "right", n->right);
-    break;
-  }
-  case PM_ARRAY_PATTERN_NODE: {
-    /* `case x in [a, b, c]`. requireds is the list of fixed-position
-       sub-patterns. rest / posts cover `[a, *, c]`. constant covers
-       `Foo[a, b]` (Foo() destructuring). Minimal initial support:
-       emit requireds as a node-id array; rest / posts / constant
-       handled later when the codegen path catches up. Issue #669. */
-    const pm_array_pattern_node_t *n = (const pm_array_pattern_node_t *)node;
-    N(ArrayPatternNode);
-    R("constant", n->constant);
-    emit_pattern_array(id, "requireds", &n->requireds);
-    R("rest", n->rest);
-    emit_pattern_array(id, "posts", &n->posts);
-    break;
-  }
-  case PM_HASH_PATTERN_NODE: {
-    /* `case x in {a:, b: 2}`. elements is a list of AssocNodes
-       (key + sub-pattern); a `:b:` shorthand binds the key's symbol
-       as a same-named LV. Constant covers `Foo[a:]` destructuring
-       (not yet handled by codegen). Rest covers `**rest` (also not
-       yet handled). Issue #805. */
-    const pm_hash_pattern_node_t *n = (const pm_hash_pattern_node_t *)node;
-    N(HashPatternNode);
-    R("constant", n->constant);
-    A("elements", &n->elements);
-    R("rest", n->rest);
-    break;
-  }
-  case PM_FIND_PATTERN_NODE: {
-    /* `case x in [*a, b, *c]` -- find-anywhere pattern with leading
-       and trailing wildcards plus required middle elements.
-       Currently surfaces all three slots so the codegen can match
-       on length + extract requireds; the find-anywhere semantics
-       (variable-position match) are not yet implemented but the
-       shape no longer drops to UnsupportedNode. Issue #805. */
-    const pm_find_pattern_node_t *n = (const pm_find_pattern_node_t *)node;
-    N(FindPatternNode);
-    R("constant", n->constant);
-    R("left", (const pm_node_t *)n->left);
-    emit_pattern_array(id, "requireds", &n->requireds);
-    R("right", n->right);
-    break;
-  }
-  case PM_CAPTURE_PATTERN_NODE: {
-    /* `case x in pat => var` -- match `pat`, bind matched value to
-       `var` (LocalVariableTargetNode). Issue #884. */
-    const pm_capture_pattern_node_t *n = (const pm_capture_pattern_node_t *)node;
-    N(CapturePatternNode);
-    emit_pattern_ref(id, "value", (const pm_node_t *)n->value);
-    R("target", n->target);
-    break;
-  }
-  case PM_PINNED_EXPRESSION_NODE: {
-    /* `case x in ^(expr)`. The pinned expression is evaluated at
-       match time and compared by `==` against the scrutinee. */
-    const pm_pinned_expression_node_t *n = (const pm_pinned_expression_node_t *)node;
-    N(PinnedExpressionNode);
-    int prev = g_in_pattern;
-    g_in_pattern = 0;
-    R("expression", n->expression);
-    g_in_pattern = prev;
-    break;
-  }
-  case PM_PINNED_VARIABLE_NODE: {
-    /* `case x in ^var`. The wrapped variable can be any read-shape
-       node prism emits for `^var` -- LocalVariableReadNode,
-       InstanceVariableReadNode, ClassVariableReadNode,
-       GlobalVariableReadNode, ConstantReadNode,
-       NumberedReferenceReadNode, BackReferenceReadNode. Routed to
-       the same `@nd_expression` slot as PinnedExpressionNode so the
-       codegen treats them uniformly -- both are "match the scrutinee
-       by `==` against this expression". */
-    pm_pinned_variable_node_t *n = (pm_pinned_variable_node_t *)node;
-    N(PinnedVariableNode);
-    R("expression", n->variable);
-    break;
-  }
   case PM_NUMBERED_PARAMETERS_NODE: {
     pm_numbered_parameters_node_t *n = (pm_numbered_parameters_node_t *)node;
     N(NumberedParametersNode);
@@ -3436,6 +3445,7 @@ else {
     break;
   }
   default: {
+    if (flatten_var_node(t, node, id) || flatten_pattern_node(t, node, id)) break;
     /* Previously emitted UnknownNode_<n> which silently degraded to
        "0" in codegen. Now emit a hard-error sentinel carrying the
        Prism node kind name (in human-friendly Ruby vocabulary) + the
@@ -4043,19 +4053,7 @@ typedef struct {
   const char *var, *val;     /* a loop's block parameter and the word it stands for */
   char *out; size_t o, cap;
   int n, bad;
-  int up;                    /* `File.expand_path(lit, __FILE__)`: lit's first `..` is the file's own dir */
 } SpJoin;
-
-/* `File.dirname(__FILE__)`: the requiring file's directory, as `__dir__` is. */
-static int sp_join_is_file_dir(const pm_parser_t *pp, const pm_node_t *n) {
-  if (PM_NODE_TYPE(n) != PM_CALL_NODE) return 0;
-  const pm_call_node_t *c = (const pm_call_node_t *)n;
-  return sp_pm_name_is(pp, c->name, "dirname") && c->receiver &&
-         PM_NODE_TYPE(c->receiver) == PM_CONSTANT_READ_NODE &&
-         sp_pm_name_is(pp, ((const pm_constant_read_node_t *)c->receiver)->name, "File") &&
-         c->arguments && c->arguments->arguments.size == 1 &&
-         PM_NODE_TYPE(c->arguments->arguments.nodes[0]) == PM_SOURCE_FILE_NODE;
-}
 
 static bool sp_join_visit(const pm_node_t *node, void *data);
 
@@ -4068,12 +4066,11 @@ static bool sp_join_visit(const pm_node_t *node, void *data) {
   const char *piece = NULL; size_t plen = 0;
   switch (PM_NODE_TYPE(node)) {
   case PM_CALL_NODE: {
-    if (sp_join_is_file_dir(j->parser, node)) return false;
     const pm_call_node_t *c = (const pm_call_node_t *)node;
-    if (sp_pm_name_is(j->parser, c->name, "expand_path") && c->arguments && c->arguments->arguments.size == 2 &&
-        PM_NODE_TYPE(c->arguments->arguments.nodes[1]) == PM_SOURCE_FILE_NODE) {
+    SpPmPathCall pk = sp_pm_path_call(j->parser, c);
+    if (pk == SP_PM_PATH_DIR) return false;
+    if (pk == SP_PM_PATH_EXPAND_FILE) {
       if (j->n) { j->bad = 1; return false; }
-      j->up = 1;
       pm_visit_node(c->arguments->arguments.nodes[0], sp_join_visit, j);
       return false;
     }
@@ -4784,6 +4781,7 @@ typedef struct {
   pm_constant_id_t def;       /* the def the walk is in, 0 outside one */
   const pm_node_t *defined;   /* the operand of the defined? the walk is at: it does not run */
   const SpPreFileCtx *pre;    /* skip provably dead constant-guard branches */
+  int in_pattern;             /* inside a pattern-matching InNode */
   int in_bo;                  /* inside a BasicObject subclass */
   int *has_gvar_alias;        /* set to 1 if any live AliasGlobalVariableNode is seen */
   int *had_pre_fold;          /* set to 1 if any constant guard folded a branch */
@@ -4879,18 +4877,6 @@ static int sp_pm_args_fit(const pm_call_node_t *c, int lo, int hi, unsigned flag
   if ((flags & LR_KWHASH) && !kwh) return 0;
   if ((flags & LR_BREAKS) && !sp_pm_block_breaks(((const pm_block_node_t *)blk)->body)) return 0;
   return 1;
-}
-
-/* Is `n` the constant read `name` (bare or top-level rooted `::name`)? */
-static int sp_pm_const_is(const pm_parser_t *p, const pm_node_t *n, const char *name) {
-  if (!n) return 0;
-  if (PM_NODE_TYPE(n) == PM_CONSTANT_READ_NODE)
-    return sp_pm_name_is(p, ((const pm_constant_read_node_t *)n)->name, name);
-  if (PM_NODE_TYPE(n) == PM_CONSTANT_PATH_NODE) {
-    const pm_constant_path_node_t *cp = (const pm_constant_path_node_t *)n;
-    return !cp->parent && sp_pm_name_is(p, cp->name, name);
-  }
-  return 0;
 }
 
 /* Does call `c` (named `name`, parsed by `p`) have the shape of lowering row
@@ -5112,44 +5098,9 @@ static void sp_names_subclassed(SpNamesWalk *w, const pm_node_t *sup) {
 static bool sp_names_visit(const pm_node_t *n, void *data) {
   SpNamesWalk *w = data;
   switch (PM_NODE_TYPE(n)) {
-    case PM_IN_NODE: {
-      const pm_in_node_t *in = (const pm_in_node_t *)n;
-      const SpPreFileCtx *saved = w->pre;
-      w->pre = NULL;
-      if (in->pattern) pm_visit_node(in->pattern, sp_names_visit, w);
-      w->pre = saved;
-      if (in->statements) pm_visit_node((const pm_node_t *)in->statements, sp_names_visit, w);
-      return false;
-    }
-    case PM_CASE_NODE: {
-      if (w->pre) {
-        const pm_node_t *live = NULL; int is_else = 0;
-        if (sp_pre_pm_case_live(w->p, (const pm_case_node_t *)n, w->pre, !w->in_bo, &live, &is_else)) {
-          if (w->had_pre_fold) *w->had_pre_fold = 1;
-          if (live) pm_visit_node(live, sp_names_visit, w);
-          return false;
-        }
-      }
+    case PM_IN_NODE: case PM_PINNED_EXPRESSION_NODE: case PM_CASE_NODE: case PM_IF_NODE: case PM_UNLESS_NODE:
+      if (sp_pm_visit_branch(w->p, n, w->pre, &w->in_pattern, !w->in_bo, 0, w->had_pre_fold, sp_names_visit, w)) return false;
       break;
-    }
-    case PM_IF_NODE: case PM_UNLESS_NODE: {
-      if (w->pre) {
-        int is_unless = PM_NODE_TYPE(n) == PM_UNLESS_NODE;
-        const pm_node_t *pred = is_unless ? ((const pm_unless_node_t *)n)->predicate : ((const pm_if_node_t *)n)->predicate;
-        const pm_node_t *body = is_unless ? (const pm_node_t *)((const pm_unless_node_t *)n)->statements
-                                          : (const pm_node_t *)((const pm_if_node_t *)n)->statements;
-        const pm_node_t *other = is_unless ? (const pm_node_t *)((const pm_unless_node_t *)n)->else_clause
-                                           : ((const pm_if_node_t *)n)->subsequent;
-        int tr = sp_pre_pm_truth(w->p, pred, w->pre, !w->in_bo, 0);
-        if (tr >= 0) {
-          if (w->had_pre_fold) *w->had_pre_fold = 1;
-          const pm_node_t *live = (is_unless ? !tr : tr) ? body : other;
-          if (live) pm_visit_node(live, sp_names_visit, w);
-          return false;
-        }
-      }
-      break;
-    }
     case PM_CALL_NODE: {
       /* `Class.new(Numeric)` subclasses as `class X < Numeric` does */
       const pm_call_node_t *cn = (const pm_call_node_t *)n;
@@ -5213,7 +5164,7 @@ static bool sp_names_visit(const pm_node_t *n, void *data) {
       }
       const pm_node_t *body = is_class ? ((const pm_class_node_t *)n)->body : ((const pm_module_node_t *)n)->body;
       int was = w->nested;
-      int is_bo = is_class && sp_pre_pm_is_basic_object(w->p, ((const pm_class_node_t *)n)->superclass);
+      int is_bo = sp_pm_enters_basic_object(w->p, n);
       w->nested = 1;
       w->in_bo += is_bo;
       if (body) pm_visit_node(body, sp_names_visit, w);
@@ -5241,7 +5192,7 @@ static void sp_names_of(SpNames *s, const pm_parser_t *p, const pm_node_t *root,
   size_t seen_cap = p ? p->constant_pool.size + 1 : 0;
   unsigned char *seen_cid = seen_cap > 1 ? calloc(seen_cap, 1) : NULL;
   if (seen_cap > 1 && !seen_cid) { fprintf(stderr, "spinel_parse: out of memory\n"); exit(1); }
-  SpNamesWalk w = { s, p, 0, 0, NULL, pre, 0, has_gvar_alias, had_pre_fold, seen_cid, seen_cap, 0, 0 };
+  SpNamesWalk w = { s, p, 0, 0, NULL, pre, 0, 0, has_gvar_alias, had_pre_fold, seen_cid, seen_cap, 0, 0 };
   pm_visit_node(root, sp_names_visit, &w);
   free(seen_cid);
 }
@@ -5810,7 +5761,7 @@ static char *sp_seed_dirs(const SpLoadGraph *g) {
    kept with its call node, which flatten's LoadNode looks it up by
    (sp_graph_site_take). `stack` holds the nodes above the one visited,
    from the file's root. */
-typedef struct { SpLoadGraph *g; int f, stmt; const pm_node_t *top; const pm_node_t **stack; int depth, cap; SpFileReturn ret; const SpPreFileCtx *pre; int in_bo; } SpSiteWalk;
+typedef struct { SpLoadGraph *g; int f, stmt; const pm_node_t *top; const pm_node_t **stack; int depth, cap; SpFileReturn ret; const SpPreFileCtx *pre; int in_pattern; int in_bo; } SpSiteWalk;
 
 /* The edge of a require whose path is no literal: the one file a known path
    names, as that literal does; the files a known set or the files beside
@@ -5953,9 +5904,7 @@ static void sp_req_join_pattern(const pm_call_node_t *c, SpLoadEdge *e) {
 static void sp_req_pattern(const pm_node_t *arg, const char *from, SpLoadEdge *e) {
   if (!from && PM_NODE_TYPE(arg) == PM_CALL_NODE) {
     const pm_call_node_t *c = (const pm_call_node_t *)arg;
-    if (c->receiver && sp_pm_const_is(g_parser, c->receiver, "File") && sp_pm_name_is(g_parser, c->name, "join") &&
-        c->arguments && !c->block)
-      sp_req_join_pattern(c, e);
+    if (sp_pm_path_call(g_parser, c) == SP_PM_PATH_JOIN) sp_req_join_pattern(c, e);
     return;
   }
   if (PM_NODE_TYPE(arg) != PM_INTERPOLATED_STRING_NODE) return;
@@ -6103,50 +6052,21 @@ static bool sp_graph_site_visit(const pm_node_t *node, void *data) {
     sp_site_walk_push(w, node);
     if (n->constant_path) pm_visit_node(n->constant_path, sp_graph_site_visit, w);
     if (n->superclass) pm_visit_node(n->superclass, sp_graph_site_visit, w);
-    int is_bo = sp_pre_pm_is_basic_object(g_parser, n->superclass);
+    int is_bo = sp_pm_enters_basic_object(g_parser, node);
     w->in_bo += is_bo;
     if (n->body) pm_visit_node(n->body, sp_graph_site_visit, w);
     w->in_bo -= is_bo;
     w->depth--;
     return false;
   }
-  if (PM_NODE_TYPE(node) == PM_IN_NODE) {
-    const pm_in_node_t *n = (const pm_in_node_t *)node;
+  pm_node_type_t nt = PM_NODE_TYPE(node);
+  if (nt == PM_IN_NODE || nt == PM_PINNED_EXPRESSION_NODE || nt == PM_CASE_NODE || nt == PM_IF_NODE || nt == PM_UNLESS_NODE) {
+    int folded = 0;
     sp_site_walk_push(w, node);
-    const SpPreFileCtx *saved = w->pre;
-    w->pre = NULL;
-    if (n->pattern) pm_visit_node(n->pattern, sp_graph_site_visit, w);
-    w->pre = saved;
-    if (n->statements) pm_visit_node((const pm_node_t *)n->statements, sp_graph_site_visit, w);
+    int handled = sp_pm_visit_branch(g_parser, node, w->pre, &w->in_pattern, !w->in_bo, 0, &folded, sp_graph_site_visit, w);
     w->depth--;
-    return false;
-  }
-  if (w->pre && PM_NODE_TYPE(node) == PM_CASE_NODE) {
-    const pm_node_t *live = NULL; int is_else = 0;
-    if (sp_pre_pm_case_live(g_parser, (const pm_case_node_t *)node, w->pre, !w->in_bo, &live, &is_else)) {
-      sp_graph_rec(w->g, w->f)->had_pre_fold = 1;
-      sp_site_walk_push(w, node);
-      if (live) pm_visit_node(live, sp_graph_site_visit, w);
-      w->depth--;
-      return false;
-    }
-  }
-  if (w->pre && (PM_NODE_TYPE(node) == PM_IF_NODE || PM_NODE_TYPE(node) == PM_UNLESS_NODE)) {
-    int is_unless = PM_NODE_TYPE(node) == PM_UNLESS_NODE;
-    const pm_node_t *pred = is_unless ? ((const pm_unless_node_t *)node)->predicate : ((const pm_if_node_t *)node)->predicate;
-    const pm_node_t *body = is_unless ? (const pm_node_t *)((const pm_unless_node_t *)node)->statements
-                                      : (const pm_node_t *)((const pm_if_node_t *)node)->statements;
-    const pm_node_t *other = is_unless ? (const pm_node_t *)((const pm_unless_node_t *)node)->else_clause
-                                       : ((const pm_if_node_t *)node)->subsequent;
-    int tr = sp_pre_pm_truth(g_parser, pred, w->pre, !w->in_bo, 0);
-    if (tr >= 0) {
-      sp_graph_rec(w->g, w->f)->had_pre_fold = 1;
-      sp_site_walk_push(w, node);
-      const pm_node_t *live = (is_unless ? !tr : tr) ? body : other;
-      if (live) pm_visit_node(live, sp_graph_site_visit, w);
-      w->depth--;
-      return false;
-    }
+    if (folded) sp_graph_rec(w->g, w->f)->had_pre_fold = 1;
+    if (handled) return false;
   }
   if (PM_NODE_TYPE(node) == PM_CALL_NODE && sp_load_call((const pm_call_node_t *)node)) {
     SpGraphFile *rf = sp_graph_rec(w->g, w->f);
@@ -6279,7 +6199,7 @@ static void sp_graph_scan_sites(SpLoadGraph *g, int f, const char *path, SpNames
     g_parser = &r->data_src.parser;
     const pm_node_t *droot = r->data_src.root;
     const pm_statements_node_t *dst = PM_NODE_TYPE_P(droot, PM_PROGRAM_NODE) ? ((const pm_program_node_t *)droot)->statements : NULL;
-    SpSiteWalk dw = { g, f, 0, NULL, NULL, 0, 0, { NULL, 0 }, pre, 0 };
+    SpSiteWalk dw = { g, f, 0, NULL, NULL, 0, 0, { NULL, 0 }, pre, 0, 0 };
     if (dst) {
       dw.stack = malloc(sizeof *dw.stack * (size_t)(dw.cap = 8));
       if (!dw.stack) { fprintf(stderr, "spinel_parse: out of memory\n"); exit(1); }
@@ -6295,7 +6215,7 @@ static void sp_graph_scan_sites(SpLoadGraph *g, int f, const char *path, SpNames
   g_parser = &r->src.parser;
   const pm_node_t *root = r->src.root;
   const pm_statements_node_t *st = PM_NODE_TYPE_P(root, PM_PROGRAM_NODE) ? ((const pm_program_node_t *)root)->statements : NULL;
-  SpSiteWalk w = { g, f, 0, NULL, NULL, 0, 0, { NULL, 0 }, pre, 0 };
+  SpSiteWalk w = { g, f, 0, NULL, NULL, 0, 0, { NULL, 0 }, pre, 0, 0 };
   if (st) {
     w.stack = malloc(sizeof *w.stack * (size_t)(w.cap = 32));
     if (!w.stack) { fprintf(stderr, "spinel_parse: out of memory\n"); exit(1); }

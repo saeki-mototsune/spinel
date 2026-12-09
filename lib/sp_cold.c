@@ -86,7 +86,9 @@ else{/* result didn't fit the stack temp; re-render at full width (sp_str_alloc 
    or the "..", the '#' prefix and the width. `digits` is the body: for a
    two's-complement value (`twos`) the digits that differ from the infinite
    run of sign digits plus one leading sign digit, else the magnitude (empty
-   for 0). It writes at most osz bytes and answers how many it wrote. */
+   for 0). It writes at most osz bytes and answers how many it wrote, or a
+   negative error code on overflow/allocation failure (-1 for width overflow,
+   -2 for precision/body-size overflow). */
 static int fmt_binary_emit(const char *spec, size_t sl, char conv, int neg, int nonzero,
                            const char *digits0, int dn0, char *out, size_t osz) {
   int base = (conv == 'o') ? 8 : (conv == 'x' || conv == 'X') ? 16 : 2;
@@ -104,11 +106,19 @@ static int fmt_binary_emit(const char *spec, size_t sl, char conv, int neg, int 
     else break;
   }
   int width = 0;
-  for (; i < sl && spec[i] >= '0' && spec[i] <= '9'; i++) width = (width * 10) + (spec[i] - '0');
+  for (; i < sl && spec[i] >= '0' && spec[i] <= '9'; i++) {
+    int d = spec[i] - '0';
+    if (width > (INT_MAX - d) / 10) return -1;
+    width = (width * 10) + d;
+  }
   int prec = -1;
   if (i < sl && spec[i] == '.') {
     i++; prec = 0;
-    for (; i < sl && spec[i] >= '0' && spec[i] <= '9'; i++) prec = (prec * 10) + (spec[i] - '0');
+    for (; i < sl && spec[i] >= '0' && spec[i] <= '9'; i++) {
+      int d = spec[i] - '0';
+      if (prec > (INT_MAX - d) / 10) return -2;
+      prec = (prec * 10) + d;
+    }
   }
   int twos = neg && !f_plus && !f_space;
   /* precision: minimum digit count. The ".." body counts as 2 toward it and pads
@@ -117,7 +127,7 @@ static int fmt_binary_emit(const char *spec, size_t sl, char conv, int neg, int 
   char padc = twos ? topd : '0';
   if (prec >= 0) {
     int target = twos ? (prec - 2) : prec;
-    if (target - dn0 > 0) t2 = target - dn0;
+    if (target > dn0) t2 = target - dn0;
     f_zero = 0;  /* precision disables 0-flag for integer conversions */
   }
   /* octal's alternate form has no letter: it just guarantees a leading 0, so
@@ -128,7 +138,7 @@ static int fmt_binary_emit(const char *spec, size_t sl, char conv, int neg, int 
   char prefix0 = 0, prefix1 = 0;
   if (f_hash && base == 8) {
     if (!twos) {
-      if (dn0 + t2 == 0) oct_zero = 1;
+      if (dn0 == 0 && t2 == 0) oct_zero = 1;
       else if ((t2 ? padc : digits0[0]) != '0') prefix0 = '0';
     }
   }
@@ -137,41 +147,58 @@ static int fmt_binary_emit(const char *spec, size_t sl, char conv, int neg, int 
     prefix1 = (base == 2) ? (upper ? 'B' : 'b') : (upper ? 'X' : 'x');
   }
   int head = (sign ? 1 : 0) + (prefix0 ? (prefix1 ? 2 : 1) : 0) + (twos ? 2 : 0);
-  int bn = head + t2 + dn0 + oct_zero;
-  char *body = (char *)malloc((size_t)bn + 1);
-  if (!body) return 0;
+  size_t bn_u = (size_t)head + (size_t)t2 + (size_t)dn0 + (size_t)oct_zero;
+  if (bn_u > (size_t)INT_MAX) return -2;
+  int bn = (int)bn_u;
+  char body_sb[128];
+  char *body = (bn_u < sizeof(body_sb)) ? body_sb : (char *)malloc(bn_u + 1);
+  if (!body) return -2;
   int b = 0;
   if (sign) body[b++] = sign;
   if (prefix0) { body[b++] = prefix0; if (prefix1) body[b++] = prefix1; }
   if (twos) { body[b++] = '.'; body[b++] = '.'; }
-  for (int k = 0; k < t2; k++) body[b++] = padc;
-  for (int k = 0; k < dn0; k++) body[b++] = digits0[k];
+  if (t2 > 0) { memset(body + b, padc, (size_t)t2); b += t2; }
+  if (dn0 > 0) { memcpy(body + b, digits0, (size_t)dn0); b += dn0; }
   if (oct_zero) body[b++] = '0';
 
   int o = 0;
   int pad = width - bn;
+  int cap = (osz > (size_t)INT_MAX) ? INT_MAX : (int)osz;
   if (pad > 0 && !f_minus && f_zero) {
     /* zero-pad: emit sign/prefix/".." first, then fill, then the rest. A two's-
        complement body fills with the sign digit; signed magnitude with 0. */
     char fillc = twos ? topd : '0';
-    for (int k = 0; k < head && o < (int)osz; k++) out[o++] = body[k];
-    for (int k = 0; k < pad && o < (int)osz; k++) out[o++] = fillc;
-    for (int k = head; k < bn && o < (int)osz; k++) out[o++] = body[k];
+    int n1 = head < cap - o ? head : cap - o;
+    if (n1 > 0) { memcpy(out + o, body, (size_t)n1); o += n1; }
+    int n2 = pad < cap - o ? pad : cap - o;
+    if (n2 > 0) { memset(out + o, fillc, (size_t)n2); o += n2; }
+    int rem = bn - head;
+    int n3 = rem < cap - o ? rem : cap - o;
+    if (n3 > 0) { memcpy(out + o, body + head, (size_t)n3); o += n3; }
   }
   else {
-    if (pad > 0 && !f_minus) for (int k = 0; k < pad && o < (int)osz; k++) out[o++] = ' ';
-    for (int k = 0; k < bn && o < (int)osz; k++) out[o++] = body[k];
-    if (pad > 0 && f_minus) for (int k = 0; k < pad && o < (int)osz; k++) out[o++] = ' ';
+    if (pad > 0 && !f_minus) {
+      int np = pad < cap - o ? pad : cap - o;
+      if (np > 0) { memset(out + o, ' ', (size_t)np); o += np; }
+    }
+    int nb = bn < cap - o ? bn : cap - o;
+    if (nb > 0) { memcpy(out + o, body, (size_t)nb); o += nb; }
+    if (pad > 0 && f_minus) {
+      int np = pad < cap - o ? pad : cap - o;
+      if (np > 0) { memset(out + o, ' ', (size_t)np); o += np; }
+    }
   }
-  free(body);
+  if (body != body_sb) free(body);
   return o;
 }
 
 int sp_fmt_binary(const char *spec, size_t sl, char conv, long long val,
                   char *out, size_t osz) {
-  int base = (conv == 'o') ? 8 : (conv == 'x' || conv == 'X') ? 16 : 2;
+  unsigned shift = (conv == 'o') ? 3u : (conv == 'x' || conv == 'X') ? 4u : 1u;
+  unsigned mask = (1u << shift) - 1u;
   int upper = (conv == 'X' || conv == 'B');
-  char topd = (char)(base == 8 ? '7' : base == 2 ? '1' : (upper ? 'F' : 'f'));
+  const char *dtab = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+  char topd = dtab[mask];
   int f_plus = 0, f_space = 0;
   for (size_t i = 1; i < sl; i++) {
     if (spec[i] == '+') f_plus = 1;
@@ -187,12 +214,11 @@ int sp_fmt_binary(const char *spec, size_t sl, char conv, long long val,
     /* the digits that differ from the infinite run of sign digits, plus one
        leading sign digit: -255 in base 16 is "..f01" */
     char t[72]; int tn = 0;
-    long long w = val;
-    while (w != -1 && tn < (int)sizeof t) {
-      long long d = w % base;
-      if (d < 0) d += base;
-      t[tn++] = (char)(d < 10 ? '0' + d : (upper ? 'A' : 'a') + (d - 10));
-      w = (w - d) / base;
+    unsigned long long u = (unsigned long long)val;
+    unsigned long long hi_ones = ~0ULL << ((sizeof(unsigned long long) * 8) - shift);
+    while (u != ~0ULL && tn < (int)sizeof t) {
+      t[tn++] = dtab[u & mask];
+      u = (u >> shift) | hi_ones;
     }
     digits[dn++] = topd;
     while (tn) digits[dn++] = t[--tn];
@@ -201,9 +227,10 @@ int sp_fmt_binary(const char *spec, size_t sl, char conv, long long val,
     /* signed magnitude: |val| in the base. 0 has no significant digits. */
     unsigned long long mag = neg ? (unsigned long long)(-(val + 1)) + 1 : (unsigned long long)val;
     char t[72]; int tn = 0;
-    while (mag) { int d = (int)(mag % (unsigned)base);
-                  t[tn++] = (char)(d < 10 ? '0' + d : (upper ? 'A' : 'a') + (d - 10));
-                  mag /= (unsigned)base; }
+    while (mag) {
+      t[tn++] = dtab[mag & mask];
+      mag >>= shift;
+    }
     while (tn) digits[dn++] = t[--tn];
   }
   /* 0 has no significant digits: a single '0' only where the precision is
@@ -237,9 +264,11 @@ int sp_fmt_binary_big(const char *spec, size_t sl, char conv, const char *mag,
     else if (spec[i] != '-' && spec[i] != '#' && spec[i] != '0') break;
   }
   int twos = neg && !f_plus && !f_space;
-  int ml = (int)strlen(mag);
-  char *d = (char *)malloc((size_t)ml + 2);
-  if (!d) return 0;
+  size_t ml_u = strlen(mag);
+  if (ml_u > (size_t)(INT_MAX - 2)) return -2;
+  int ml = (int)ml_u;
+  char *d = (char *)malloc(ml_u + 2);
+  if (!d) return -2;
   int dn = 0;
   #define FB_VAL(ch) ((ch) >= 'a' ? (ch) - 'a' + 10 : (ch) >= 'A' ? (ch) - 'A' + 10 : (ch) - '0')
   #define FB_DIG(v) ((char)((v) < 10 ? '0' + (v) : (upper ? 'A' : 'a') + ((v) - 10)))
@@ -531,15 +560,15 @@ static sp_Complex sp_str_to_c_impl(const char *s, int strict) {
      `"abc".to_c` raised where CRuby answers (0+0i). */
   if (parsed && strict) { while (*fin == ' ' || *fin == '\t') fin++; if (*fin != '\0') parsed = 0; }
   if (!s && strict) {
-    if (sp_convert_soft) { sp_convert_failed = 1; return (sp_Complex){ 0.0, 0.0, 0 }; }
+    if (sp_convert_soft) { sp_convert_failed = 1; return sp_complex_new(0.0, 0.0, 0); }
     sp_raise_cls("TypeError", "can't convert nil into Complex");
   }
   if (!parsed) {
-    if (!strict) return (sp_Complex){ 0.0, 0.0, 0 };
-    if (sp_convert_soft) { sp_convert_failed = 1; return (sp_Complex){ 0.0, 0.0, 0 }; }
+    if (!strict) return sp_complex_new(0.0, 0.0, 0);
+    if (sp_convert_soft) { sp_convert_failed = 1; return sp_complex_new(0.0, 0.0, 0); }
     sp_raise_cls("ArgumentError", sp_sprintf("invalid value for convert(): \"%s\"", s ? s : ""));
   }
-  return (sp_Complex){ (sp_float)re, (sp_float)im, fl };
+  return sp_complex_new((sp_float)re, (sp_float)im, fl);
 }
 /* String#to_c: a leading complex, the rest ignored, (0+0i) when none. */
 sp_Complex sp_str_to_c(const char *s) { return sp_str_to_c_impl(s, 0); }
@@ -1416,41 +1445,92 @@ sp_PolyArray *sp_math_lgamma(double x) {
    the initial capacity, so the common case is still one allocation and one
    fread. A failed read stops there and leaves its errno in *err (0 when the
    stream reached EOF), so the caller raises it under its own name. */
+#define SP_COLD_STR_MAX_LEN ((size_t)SP_STR_SIZE_MASK - sizeof(sp_str_hdr) - 2)
+
 const char *sp_slurp_stream_err(FILE *fp, int *err) {
   if (err) *err = 0;
   if (!fp) return &("\xff" "")[1];
-  /* a directory reads as EISDIR, as read(2) answers it. Asked first: the
-     end a seek reports for one is no size (ext4 answers its hash order's
-     end, near LONG_MAX), and the hint below would ask malloc for that */
-  { struct stat st;
-    if (err && fstat(fileno(fp), &st) == 0 && S_ISDIR(st.st_mode)) { *err = EISDIR; return &("\xff" "")[1]; } }
-  size_t cap = 8192;
-  long pos = ftell(fp);
-  if (pos >= 0 && fseek(fp, 0, SEEK_END) == 0) {
-    long end = ftell(fp);
-    if (fseek(fp, pos, SEEK_SET) != 0) { /* unseekable after all: start over */ }
-    if (end > pos) cap = (size_t)(end - pos) + 1;
+  /* One fstat covers both EISDIR (directory: ext4 seek end is near LONG_MAX)
+     and the size hint for regular files without 4 lseeks. */
+  struct stat st;
+  int have_st = (fstat(fileno(fp), &st) == 0);
+  if (have_st && S_ISDIR(st.st_mode)) {
+    if (err) *err = EISDIR;
+    return &("\xff" "")[1];
   }
-  char *buf = (char *)malloc(cap);
-  if (!buf) return &("\xff" "")[1];
-  size_t len = 0;
-  for (;;) {
-    if (len + 1 >= cap) {
-      size_t ncap = cap * 2;
-      char *nb = (char *)realloc(buf, ncap);
-      if (!nb) { free(buf); return &("\xff" "")[1]; }
-      buf = nb; cap = ncap;
+  char *buf = NULL;
+  SP_GC_ROOT_STR(buf);
+  size_t len = 0, cap = 0;
+  if (have_st && S_ISREG(st.st_mode)) {
+    off_t pos = ftello(fp);
+    if (pos >= 0 && st.st_size > pos) {
+      uint64_t rem = (uint64_t)(st.st_size - pos);
+      if (rem < SP_COLD_STR_MAX_LEN) {
+        size_t want = (size_t)rem + 1;
+        buf = sp_str_alloc(want);
+        size_t got = SP_SIG_BLOCKING(fread(buf, 1, want, fp));
+        if (got < want) {
+          int ferr = ferror(fp);
+          if (ferr && err) { int e = errno; if (e) { *err = e; return &("\xff" "")[1]; } }
+          if (got == 0) return sp_str_alloc(0);
+          if (got < want / 2) {
+            char *r = sp_str_alloc(got);
+            memcpy(r, buf, got);
+            return r;
+          }
+          buf[got] = 0;
+          sp_str_set_len(buf, got);
+          return buf;
+        }
+        len = got;
+        cap = want;
+      }
     }
-    size_t got = SP_SIG_BLOCKING(fread(buf + len, 1, cap - len - 1, fp));
-    len += got;
-    if (got == 0) { if (err && ferror(fp)) *err = errno; break; }
   }
-  char *r = sp_str_alloc(len);
-  if (len) memcpy(r, buf, len);
-  r[len] = 0;
-  sp_str_set_len(r, len);
-  free(buf);
-  return r;
+  if (!buf) {
+    char sb[4096];
+    size_t got = SP_SIG_BLOCKING(fread(sb, 1, sizeof(sb), fp));
+    if (got < sizeof(sb)) {
+      int ferr = ferror(fp);
+      if (ferr && err) { int e = errno; if (e) { *err = e; return &("\xff" "")[1]; } }
+      char *r = sp_str_alloc(got);
+      if (got) memcpy(r, sb, got);
+      return r;
+    }
+    cap = 8192;
+    buf = sp_str_alloc(cap);
+    memcpy(buf, sb, got);
+    len = got;
+  }
+  for (;;) {
+    if (len == cap) {
+      if (cap >= SP_COLD_STR_MAX_LEN) {
+        if (err) *err = ENOMEM;
+        sp_raise_cls("NoMemoryError", "failed to allocate memory");
+      }
+      size_t ncap = cap <= SP_COLD_STR_MAX_LEN / 2 ? cap * 2 : SP_COLD_STR_MAX_LEN;
+      char *nb = sp_str_alloc(ncap);
+      memcpy(nb, buf, len);
+      buf = nb;
+      cap = ncap;
+    }
+    size_t want_more = cap - len;
+    size_t got = SP_SIG_BLOCKING(fread(buf + len, 1, want_more, fp));
+    len += got;
+    if (got < want_more) {
+      if (err && ferror(fp)) *err = errno;
+      if (got == 0 || feof(fp) || ferror(fp)) break;
+    }
+  }
+  if (err && *err) return &("\xff" "")[1];
+  if (len < cap / 2) {
+    char *r = sp_str_alloc(len);
+    if (len) memcpy(r, buf, len);
+    return r;
+  }
+  buf[len] = 0;
+  sp_str_set_len(buf, len);
+  return buf;
 }
 const char *sp_slurp_stream(FILE *fp) { return sp_slurp_stream_err(fp, NULL); }
 
@@ -1466,6 +1546,42 @@ const char *sp_slurp_stream(FILE *fp) { return sp_slurp_stream_err(fp, NULL); }
    exactly what stdio then holds cannot block. Round again. (#4307) */
 const char *sp_slurp_stream_parked(sp_File *f) {SP_GC_ROOT(f);
   if (!f || !f->fp) return &("\xff" "")[1];
+  if (f->own_buf) {
+    char sb[4096];
+    char *gbuf = NULL;
+    SP_GC_ROOT_STR(gbuf);
+    char *buf = sb;
+    size_t cap = sizeof(sb), len = 0;
+    for (;;) {
+      size_t avail = sp_io_pending(f);
+      if (avail == 0) {
+        if (!sp_io_rbuf_fill(f)) break;
+        avail = sp_io_pending(f);
+        if (avail == 0) continue;
+      }
+      if (avail > cap - len) {
+        if (avail > SP_COLD_STR_MAX_LEN - len) sp_raise_cls("NoMemoryError", "failed to allocate memory");
+        size_t need = len + avail;
+        size_t nc = cap <= SP_COLD_STR_MAX_LEN / 2 ? cap * 2 : SP_COLD_STR_MAX_LEN;
+        while (nc < need) nc = nc <= SP_COLD_STR_MAX_LEN / 2 ? nc * 2 : SP_COLD_STR_MAX_LEN;
+        char *nb = sp_str_alloc(nc);
+        if (len) memcpy(nb, buf, len);
+        gbuf = nb;
+        buf = nb;
+        cap = nc;
+      }
+      size_t got = sp_io_rbuf_take(f, buf + len, cap - len);
+      len += got;
+    }
+    if (buf == gbuf && len >= cap / 2) {
+      gbuf[len] = 0;
+      sp_str_set_len(gbuf, len);
+      return gbuf;
+    }
+    char *r = sp_str_alloc(len);
+    if (len) memcpy(r, buf, len);
+    return r;
+  }
   size_t cap = 8192, len = 0;
   /* the collector's memory, not malloc's: a park below can raise (a close,
      IO#timeout, a reset on a socket), or a Thread#raise or #kill can land
@@ -1475,20 +1591,25 @@ const char *sp_slurp_stream_parked(sp_File *f) {SP_GC_ROOT(f);
   for (;;) {
     if (!sp_io_wait_readable(f)) break;
     /* fgetc directly so a read error raises with io_fread's message; sp_io_getc would use io_fillbuf's */
-    if (!f->own_buf) sp_io_clear_stale(f->fp);
-    int ch = f->own_buf ? sp_io_rbuf_getc(f) : SP_SIG_BLOCKING(fgetc(f->fp));
-    if (ch == EOF) { if (!f->own_buf) sp_io_check_ferror(f, 0); break; }
+    sp_io_clear_stale(f->fp);
+    int ch = SP_SIG_BLOCKING(fgetc(f->fp));
+    if (ch == EOF) { sp_io_check_ferror(f, 0); break; }
     if (len + 2 >= cap) {
-      char *nb = sp_str_alloc(cap * 2);
+      if (cap >= SP_COLD_STR_MAX_LEN) sp_raise_cls("NoMemoryError", "failed to allocate memory");
+      size_t nc = cap <= SP_COLD_STR_MAX_LEN / 2 ? cap * 2 : SP_COLD_STR_MAX_LEN;
+      char *nb = sp_str_alloc(nc);
       memcpy(nb, buf, len);
-      buf = nb; cap *= 2;
+      buf = nb; cap = nc;
     }
     buf[len++] = (char)ch;
     /* whatever the same read(2) already delivered: no kernel wait for these */
     for (size_t avail; (avail = sp_io_pending(f)) > 0; ) {
-      if (len + avail + 1 >= cap) {
-        size_t nc = cap * 2;
-        while (len + avail + 1 >= nc) nc *= 2;
+      if (avail + 1 >= cap - len) {
+        if (avail > SP_COLD_STR_MAX_LEN - len) sp_raise_cls("NoMemoryError", "failed to allocate memory");
+        size_t need = len + avail + 1;
+        if (need > SP_COLD_STR_MAX_LEN) need = SP_COLD_STR_MAX_LEN;
+        size_t nc = cap <= SP_COLD_STR_MAX_LEN / 2 ? cap * 2 : SP_COLD_STR_MAX_LEN;
+        while (nc < need) nc = nc <= SP_COLD_STR_MAX_LEN / 2 ? nc * 2 : SP_COLD_STR_MAX_LEN;
         char *nb = sp_str_alloc(nc);
         memcpy(nb, buf, len);
         buf = nb; cap = nc;
@@ -1498,6 +1619,11 @@ const char *sp_slurp_stream_parked(sp_File *f) {SP_GC_ROOT(f);
       if (got == 0) break;
     }
   }
+  if (len >= cap / 2) {
+    buf[len] = 0;
+    sp_str_set_len(buf, len);
+    return buf;
+  }
   char *r = sp_str_alloc(len);
   if (len) memcpy(r, buf, len);
   r[len] = 0;
@@ -1506,17 +1632,24 @@ const char *sp_slurp_stream_parked(sp_File *f) {SP_GC_ROOT(f);
 }
 
 const char *sp_file_read(const char *path) {SP_GC_ROOT_STR(path); sp_file_path_nil(path);
-  if (sp_file_directory(path)) {
-    sp_raise_cls("Errno::EISDIR", sp_sprintf("Is a directory @ io_fread - %s", path));
-  }
   FILE *f = fopen(path, "r");
   if (!f) {
-    sp_raise_cls(errno == ENOENT ? "Errno::ENOENT" : errno == EACCES ? "Errno::EACCES" : "RuntimeError",
-                 sp_sprintf("%s @ rb_sysopen - %s", strerror(errno), path));
+    int e = errno;
+    if (e == EISDIR) {
+      sp_raise_cls("Errno::EISDIR", sp_sprintf("Is a directory @ io_fread - %s", path));
+    }
+    sp_raise_cls(e == ENOENT ? "Errno::ENOENT" : e == EACCES ? "Errno::EACCES" : "RuntimeError",
+                 sp_sprintf("%s @ rb_sysopen - %s", strerror(e), path));
     return &("\xff" "")[1];
   }
-  const char *r = sp_slurp_stream(f);
+  int e = 0;
+  const char *r = sp_slurp_stream_err(f, &e);
   fclose(f);
+  if (e) {
+    if (e == EISDIR) sp_raise_cls("Errno::EISDIR", sp_sprintf("Is a directory @ io_fread - %s", path));
+    errno = e;
+    sp_file_raise_errno("io_fread", path);
+  }
   /* a file's text has the default external encoding */
   if (sp_enc_default_ext_bin) sp_str_mark_binary((char *)r);
   return r;
@@ -2021,10 +2154,21 @@ sp_int sp_str_sum_bits(const char *s, sp_int bits) {
   return (bits <= 0 || bits >= (sp_int)(sizeof(sp_int) * 8)) ? acc : (acc & ((((sp_int)1) << bits) - 1));
 }
 
-const char *sp_str_splice_at(const char *s, sp_int from, sp_int n, const char *val, int range_form) {SP_GC_ROOT_STR(s);SP_GC_ROOT_STR(val);
-  if (!s) s = "";
-  if (!val) val = "";
-  sp_int len = (sp_int)sp_str_length(s);
+const char *sp_str_splice_at(const char *s, sp_int from, sp_int n, const char *val, int range_form) {
+  SP_GC_ROOT_STR(s);
+  SP_GC_ROOT_STR(val);
+  if (!s) s = sp_str_empty;
+  if (!val) val = sp_str_empty;
+  size_t bl;
+  int fixed = sp_str_fixed_width(s, &bl);
+  sp_int len;
+  if (fixed) {
+    len = (sp_int)bl;
+  } else {
+    bl = sp_str_byte_len(s);
+    len = sp_str_length(s);
+    if (bl == (size_t)len) fixed = 1;
+  }
   if (n < 0) { sp_raise_cls("IndexError", sp_sprintf("negative length %lld", (long long)n)); return s; }
   sp_int from0 = from;
   if (from < 0) from += len;
@@ -2033,22 +2177,51 @@ const char *sp_str_splice_at(const char *s, sp_int from, sp_int n, const char *v
     else sp_raise_cls("IndexError", sp_sprintf("index %lld out of string", (long long)from0));
     return s;
   }
-  if (from + n > len) n = len - from;
-  /* Root each piece as soon as it exists. As one nested expression, whichever
-     argument C evaluates first sits in an unrooted temporary while the other
-     one allocates -- sp_str_sub_range and sp_str_concat both do -- since
-     sp_str_concat roots its parameters only once entered, and by then both are
-     already computed. A collection in that window frees the piece still in
-     flight, and the splice reads it back: the result takes its length from
-     recycled memory, or faults where the allocator had already returned the
-     span to the OS. */
-  const char *head = sp_str_sub_range(s, 0, from);
-  SP_GC_ROOT_STR(head);
-  const char *tail = sp_str_sub_range(s, from + n, len - from - n);
-  SP_GC_ROOT_STR(tail);
-  const char *pre = sp_str_concat(head, val);
-  SP_GC_ROOT_STR(pre);
-  return sp_str_concat(pre, tail);
+  if (n > len - from) n = len - from;
+  size_t b0, b1;
+  if (fixed || sp_str_is_binary(s)) {
+    b0 = (size_t)from;
+    b1 = b0 + (size_t)n;
+  } else if (from == len) {
+    b0 = bl;
+    b1 = bl;
+  } else {
+    size_t bp = 0;
+    sp_int rem = from;
+    while (rem > 0 && bp < bl) { bp += sp_utf8_unit_len(s + bp, bl - bp); rem--; }
+    b0 = bp;
+    if (from + n == len) {
+      b1 = bl;
+    } else {
+      rem = n;
+      while (rem > 0 && bp < bl) { bp += sp_utf8_unit_len(s + bp, bl - bp); rem--; }
+      b1 = bp;
+    }
+  }
+  size_t vlen = sp_str_byte_len(val);
+  size_t tlen = bl - b1;
+  int sb = sp_str_is_binary(s);
+  int vb = sp_str_is_binary(val);
+  int res_bin = sb;
+  if (sb != vb) {
+    /* Fold encoding across kept slices head = s[0..b0), tail = s[b1..bl), and
+       val = val[0..vlen) without inspecting the removed middle s[b0..b1),
+       reporting the receiver encoding sb first on incompatibility. */
+    res_bin = sp_str_enc_step(sb, s, b0, val, vlen, vb);
+    if (res_bin != sb)
+      res_bin = sp_str_enc_step(sb, s + b1, tlen, val, vlen, vb);
+  }
+  if (vlen > SIZE_MAX - b0 || tlen > SIZE_MAX - (b0 + vlen)) {
+    sp_raise_cls("ArgumentError", "string sizes too big");
+    return s;
+  }
+  size_t total = b0 + vlen + tlen;
+  char *r = sp_str_alloc(total);
+  if (b0) memcpy(r, s, b0);
+  if (vlen) memcpy(r + b0, val, vlen);
+  if (tlen) memcpy(r + b0 + vlen, s + b1, tlen);
+  if (res_bin) sp_str_mark_binary(r);
+  return r;
 }
 
 sp_int sp_poly_cmp_int_arrays(sp_RbVal a, sp_RbVal b, sp_bool *comparable) {
@@ -2352,7 +2525,7 @@ const char *sp_backtick(const char *cmd) {SP_GC_ROOT_STR(cmd);
   const char *prog = words ? (words[0] ? words[0] : "") : "/bin/sh";
   int fds[2];
   if (sp_io_make_pipe(fds) != 0) { free(words); sp_last_status = -1; return sp_str_empty; }
-  fflush(NULL);
+  sp_flush_std_streams();
   int exec_errno = 0;
   int pid = sp_system_start(words ? NULL : cmd, prog, words, NULL, fds[1], fds[0], &exec_errno);
   if (pid <= 0) {
@@ -2660,6 +2833,8 @@ static int sp_bt_is_runtime(const char *n) {
     /* the trampoline that puts the body on its own stack: runtime, not a
        Ruby frame, and it sits below every frame of the program */
     "main_stack",
+    /* exported ORange helpers (lib/sp_poly_cold.c): runtime, not Ruby frames */
+    "orange_",
     /* the body of a required file's load, below the frame its Kernel
        method keeps (spinel_rt.h, sp_Kernel_require) */
     "load_file", 0
@@ -2671,16 +2846,27 @@ static int sp_bt_is_runtime(const char *n) {
   return 0;
 }
 
-/* Extract the symbol token from a backtrace_symbols line. Two formats:
+/* Extract the symbol token from a backtrace_symbols line. Three formats:
      - glibc/Linux: "<module>(<symbol>+0x<off>) [0x<addr>]". The symbol is
        empty for unresolved frames (static or stripped fns) -> skip.
      - macOS:       "<idx> <image> <addr> <symbol> + <off>".
+     - libexecinfo (the BSDs): "0x<addr> <<symbol>+0x<off>> at <module>",
+       "<???>" for an unresolved frame.
    Returns NULL if it isn't a keepable user frame. Detect Linux by the '('
    that delimits the symbol (the macOS format has none). */
 static const char *sp_bt_symbol(const char *line, char *raw, size_t rawcap, int *cold) {
   char sym[256];
   const char *lp = strchr(line, '(');
-  if (lp) {                                       /* glibc/Linux paren form */
+  const char *lt = (line[0] == '0' && line[1] == 'x') ? strstr(line, " <") : 0;
+  if (lt) {                                       /* libexecinfo */
+    const char *p = lt + 2;
+    const char *end = p;
+    while (*end && *end != '+' && *end != '>') end++;
+    size_t len = (size_t)(end - p);
+    if (len == 0 || len > 250 || *p == '?') return 0;
+    memcpy(sym, p, len); sym[len] = 0;
+  }
+  else if (lp) {                                  /* glibc/Linux paren form */
     const char *p = lp + 1;
     const char *end = p;
     while (*end && *end != '+' && *end != ')') end++;
@@ -2771,10 +2957,56 @@ else {                                        /* macOS: "<idx> <image> <addr> <s
   return strdup(out);
 }
 
-#if defined(__linux__) && defined(HAVE_EXECINFO_H)
+#if (defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)) && defined(HAVE_EXECINFO_H)
 #include <dlfcn.h>
 #include <elf.h>
 #include <link.h>
+#ifndef ElfW
+#define ElfW(type) Elf_##type
+#endif
+/* The address a symbol's st_value is added to for the image whose ELF header is at fbase: the load address of a
+   shared object or PIE (ET_DYN), 0 for a non-PIE executable (ET_EXEC), whose st_value is already absolute. */
+static uintptr_t sp_bt_load_bias(const void *fbase) {
+  const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)fbase;
+  return eh->e_type == ET_DYN ? (uintptr_t)fbase : 0;
+}
+#if defined(__FreeBSD__) || defined(__OpenBSD__)
+#include <paths.h>
+/* The program's own absolute path, found at startup before the program can change its working directory. No
+   /proc/self/exe here: dladdr names the program as the loader was given it, which may be relative ("./bt") or a bare
+   name found through PATH, and the symbolizer runs after the program may have called Dir.chdir. */
+static char sp_bt_exe_path[PATH_MAX];
+static void sp_bt_exe_find(const char *name) {
+  if (!name || !*name) return;
+  if (strchr(name, '/')) {
+    if (!realpath(name, sp_bt_exe_path)) sp_bt_exe_path[0] = 0;
+    return;
+  }
+  /* execvp's search: an empty component (leading, trailing or doubled colon) is the current directory, and a
+     directory or other non-regular file named name is passed over */
+  const char *envpath = getenv("PATH");   /* unset: execvp searches _PATH_DEFPATH */
+  for (const char *path = envpath ? envpath : _PATH_DEFPATH; path; ) {
+    const char *end = strchr(path, ':');
+    size_t len = end ? (size_t)(end - path) : strlen(path);
+    const char *dir = len ? path : ".";
+    size_t dlen = len ? len : 1;
+    char cand[PATH_MAX];
+    struct stat st;
+    if (dlen + 1 + strlen(name) < sizeof cand) {
+      memcpy(cand, dir, dlen);
+      cand[dlen] = '/';
+      strcpy(cand + dlen + 1, name);
+      if (stat(cand, &st) == 0 && S_ISREG(st.st_mode) && access(cand, X_OK) == 0 && realpath(cand, sp_bt_exe_path)) return;
+    }
+    path = end ? end + 1 : NULL;
+  }
+  sp_bt_exe_path[0] = 0;
+}
+static void SP_CONSTRUCTOR sp_bt_exe_init(void) {
+  Dl_info di;
+  if (dladdr((void *)sp_bt_exe_init, &di)) sp_bt_exe_find(di.dli_fname);
+}
+#endif
 /* The source line of each return address, from the DWARF the debug build
    carries: addr2line reads the program's own file, and the generated C's #line
    directives make the line one of the .rb source. Run once per backtrace, for
@@ -2782,20 +3014,29 @@ else {                                        /* macOS: "<idx> <image> <addr> <s
    without a line, leaves the frame without one (lines[i] stays 0). A return
    address is one past the call, so the call's own line is asked at addr - 1.
    The file of the line goes to files[i] (malloc'd), for sp_bt_block_depth. */
+static int sp_bt_c_source(const char *file);
 static void sp_bt_lines_ask(void **buf, int n, int *lines, char **files) {
   char exe[1024];
-  ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
-  if (el <= 0) return;
-  exe[el] = 0;   /* readlink writes no NUL: end the path before searching it */
-  if (strchr(exe, '\'')) return;
   Dl_info di;
   /* the program's own load address, from a function of it: buf is the
      frames sp_bt_lines has no line for yet, and its first may be any of them */
   if (!dladdr((void *)sp_bt_lines_ask, &di) || !di.dli_fbase) return;
-  const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)di.dli_fbase;
-  uintptr_t bias = eh->e_type == ET_DYN ? (uintptr_t)di.dli_fbase : 0;
+  ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
+  if (el > 0) exe[el] = 0;   /* readlink writes no NUL: end the path before searching it */
+#if defined(__FreeBSD__) || defined(__OpenBSD__)
+  else if (!sp_bt_exe_path[0] || snprintf(exe, sizeof exe, "%s", sp_bt_exe_path) >= (int)sizeof exe) return;   /* no /proc (the BSDs): the path found at startup */
+#else
+  else return;
+#endif
+  if (strchr(exe, '\'')) return;
+#ifdef __OpenBSD__
+  const char *a2l = "llvm-addr2line";   /* the base system's GNU addr2line is too old to read clang's DWARF 5 */
+#else
+  const char *a2l = "addr2line";
+#endif
+  uintptr_t bias = sp_bt_load_bias(di.dli_fbase);
   char cmd[4096];
-  int o = snprintf(cmd, sizeof cmd, "addr2line -e '%s'", exe);
+  int o = snprintf(cmd, sizeof cmd, "%s -i -a -e '%s'", a2l, exe);
   for (int i = 0; i < n && o < (int)sizeof cmd - 32; i++)
     o += snprintf(cmd + o, sizeof cmd - (size_t)o, " 0x%lx", (unsigned long)((uintptr_t)buf[i] - 1 - bias));
   /* (a host without addr2line: the shell's complaint is not the program's
@@ -2803,15 +3044,32 @@ static void sp_bt_lines_ask(void **buf, int n, int *lines, char **files) {
   if (o < (int)sizeof cmd - 16) snprintf(cmd + o, sizeof cmd - (size_t)o, " 2>/dev/null");
   FILE *p = popen(cmd, "r");
   if (!p) return;
+  /* -i -a: each address is printed as a line "0x...", then one "file:line" for each function inlined at it,
+     innermost first. gcc may inline the raise helper of spinel_rt.h into the method that raises: the first entry is
+     then the runtime's header, and the frame's line is the one of the .rb source beneath it. */
   char line[2048];
-  for (int i = 0; i < n && SP_SIG_BLOCKING(fgets(line, sizeof line, p)); i++) {
-    lines[i] = 0;   /* answered, if with no line (sp_bt_lines keeps it) */
-    char *c = strrchr(line, ':');
-    if (c && c[1] >= '1' && c[1] <= '9') {
-      lines[i] = atoi(c + 1);
-      if (files) files[i] = strndup(line, (size_t)(c - line));
+  int idx = -1;
+  char *picked = (char *)calloc((size_t)n, 1);
+  while (picked && SP_SIG_BLOCKING(fgets(line, sizeof line, p))) {
+    size_t ll = strcspn(line, "\n");
+    line[ll] = 0;
+    if (ll > 2 && line[0] == '0' && line[1] == 'x' && strspn(line + 2, "0123456789abcdef") == ll - 2) {
+      if (++idx < n) lines[idx] = 0;   /* answered, if with no line (sp_bt_lines keeps it) */
+      continue;
     }
+    if (idx < 0 || idx >= n || picked[idx]) continue;
+    char *c = strrchr(line, ':');
+    if (!(c && c[1] >= '1' && c[1] <= '9')) continue;
+    char *f = strndup(line, (size_t)(c - line));
+    int c_src = sp_bt_c_source(f);
+    if (lines[idx] == 0 || !c_src) {
+      lines[idx] = atoi(c + 1);
+      if (files) { free(files[idx]); files[idx] = f; f = NULL; }
+    }
+    free(f);
+    if (!c_src) picked[idx] = 1;
   }
+  free(picked);
   pclose(p);
 }
 #elif defined(__APPLE__) && defined(HAVE_EXECINFO_H)
@@ -2849,7 +3107,7 @@ static void sp_bt_lines_ask(void **buf, int n, int *lines, char **files) {
 }
 #endif
 
-#if (defined(__linux__) || defined(__APPLE__)) && defined(HAVE_EXECINFO_H)
+#if (defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)) && defined(HAVE_EXECINFO_H)
 #ifdef SP_THREADS
 #include <pthread.h>
 /* only the threaded runtime runs Ruby on more than one OS thread; the other
@@ -2958,6 +3216,34 @@ static int sp_bt_c_source(const char *file) {
   return l > 2 && file[l - 2] == '.' && (file[l - 1] == 'c' || file[l - 1] == 'h');
 }
 
+#ifdef __OpenBSD__
+#include <dlfcn.h>
+#include <link.h>
+/* OpenBSD's dladdr answers the nearest exported symbol below an address
+   whatever the symbol's size, so a static function's frame took the name of
+   the function before it in the program. glibc's checks the size: a frame
+   of the program here is named only when it lies within its symbol. */
+static int sp_bt_within_symbol(void *addr) {
+  Dl_info di, self;
+  if (!dladdr(addr, &di) || !di.dli_saddr) return 0;
+  if (!dladdr((void *)sp_bt_within_symbol, &self) || di.dli_fbase != self.dli_fbase) return 1;
+  uintptr_t base = (uintptr_t)di.dli_fbase, bias = sp_bt_load_bias(di.dli_fbase);
+  const Elf_Sym *sym = NULL;
+  const Elf_Word *hash = NULL;
+  for (const Elf_Dyn *d = _DYNAMIC; d->d_tag != DT_NULL; d++) {
+    uintptr_t v = (uintptr_t)d->d_un.d_ptr;
+    if (v < base) v += base;
+    if (d->d_tag == DT_SYMTAB) sym = (const Elf_Sym *)v;
+    else if (d->d_tag == DT_HASH) hash = (const Elf_Word *)v;
+  }
+  if (!sym || !hash) return 1;
+  for (Elf_Word k = 0; k < hash[1]; k++)
+    if (bias + sym[k].st_value == (uintptr_t)di.dli_saddr && sym[k].st_size)
+      return (uintptr_t)addr < (uintptr_t)di.dli_saddr + sym[k].st_size;
+  return 1;
+}
+#endif
+
 sp_StrArray *sp_bt_format(void **buf, int n) {
   sp_StrArray *a = sp_StrArray_new();
   SP_GC_ROOT(a);
@@ -2971,6 +3257,10 @@ sp_StrArray *sp_bt_format(void **buf, int n) {
   if (!at) return a;
   for (int i = 0; i < n; i++) at[i] = i > 0 ? (void *)((char *)buf[i] - 1) : buf[i];
   char **syms = backtrace_symbols(at, n);
+#ifdef __OpenBSD__
+  for (int i = 0; syms && i < n; i++)
+    if (!sp_bt_within_symbol(at[i])) syms[i] = (char *)"0x0 <???>";
+#endif
   free(at);
   if (!syms) return a;
   const char *src = (sp_bt_srcfile && sp_bt_srcfile[0]) ? sp_bt_srcfile : "(spinel)";
@@ -3165,6 +3455,32 @@ static int sp_File_tail_incomplete(const unsigned char *s, size_t len) {
   return need > back + 1;
 }
 
+/* Worker-local reusable scratch buffer for synchronous stdio getdelim reads
+   in sp_File_gets_sep. Ownership stays in the TLS slot across sp_io_getdelim
+   (non-own_buf streams never park or run Ruby callbacks during getdelim), so
+   a signal unwinding via longjmp (SP_SIG_BLOCKING) cannot leak it; it is then
+   detached into stack locals before sp_str_alloc (which may trigger GC and
+   synchronous finalizers in SP_THREADS) and returned if cap <= 65536. */
+static SP_TLS char *sp_gets_tls_buf = NULL;
+static SP_TLS size_t sp_gets_tls_cap = 0;
+
+static inline void sp_gets_tls_trim(void) {
+  if (sp_gets_tls_cap > 65536) {
+    free(sp_gets_tls_buf);
+    sp_gets_tls_buf = NULL;
+    sp_gets_tls_cap = 0;
+  }
+}
+
+static inline void sp_gets_tls_return(char *buf, size_t bcap) {
+  if (bcap <= 65536 && !sp_gets_tls_buf) {
+    sp_gets_tls_buf = buf;
+    sp_gets_tls_cap = bcap;
+  } else {
+    free(buf);
+  }
+}
+
 const char *sp_File_gets_sep(sp_File *f, const char *sep, sp_int limit, sp_bool chomp) {SP_GC_ROOT(f);SP_GC_ROOT_STR(sep);
   SP_IO_OPEN(f);
   sp_io_check_readable(f);
@@ -3173,59 +3489,243 @@ const char *sp_File_gets_sep(sp_File *f, const char *sep, sp_int limit, sp_bool 
   /* an empty separator is paragraph mode, a nil one (NULL) reads to the end;
      a separator that starts with a NUL byte is not empty (strlen cannot tell) */
   int para = sep && sep[0] == '\0' && sp_str_byte_len(sep) == 0;
-  if (para) sep = "\n\n";
+  if (para) sep = SPL("\n\n");
   size_t sl = para ? 2 : sp_str_byte_len(sep);
-  /* fast path: the default "\n" separator with no limit reads via getline
-     (the byte-wise loop below costs a call per character). getline answers
-     the line whole, however long, with its byte count, so a NUL inside it
-     neither ends the line nor drops what follows, and its buffer is on the
-     heap, off the 64KB fiber stack. */
-  if (sl == 1 && sep[0] == '\n' && limit <= 0) {
-    char *buf = NULL;
-    size_t bcap = 0;
-    ssize_t got = sp_io_getline(f, &buf, &bcap);
-    if (got < 0) { free(buf); return NULL; }
-    size_t n = (size_t)got;
-    /* chomp takes the "\r\n" of a line as well as its "\n" */
-    if (chomp && n && buf[n - 1] == '\n') { n--; if (n && buf[n - 1] == '\r') n--; }
-    char *r = sp_str_alloc(n);
-    memcpy(r, buf, n); r[n] = 0;
-    free(buf);
-    sp_str_set_len(r, n);
-    if (sp_File_reads_binary(f)) sp_str_mark_binary(r);   /* a socket's line is BINARY */
+  int bin = sp_File_reads_binary(f);
+  /* fast path 1: any single-byte separator that cannot collide with a UTF-8
+     continuation byte, with no limit, reads via getdelim (or directly from
+     own_buf) instead of fgetc per byte. getdelim answers the line whole,
+     however long, with its byte count, so a NUL inside it neither ends the
+     line nor drops what follows. */
+  if (sl == 1 && limit <= 0 && (bin || ((unsigned char)sep[0] & 0xC0) != 0x80)) {
+    int delim = (unsigned char)sep[0];
+    char *r;
+    if (f->own_buf) {
+      r = sp_io_rbuf_getdelim_str(f, delim, chomp);
+      if (!r) return NULL;
+    } else {
+      sp_gets_tls_trim();
+      ssize_t got = sp_io_getdelim(f, &sp_gets_tls_buf, &sp_gets_tls_cap, delim);
+      if (got < 0) {
+        sp_gets_tls_trim();
+        return NULL;
+      }
+      char *buf = sp_gets_tls_buf;
+      size_t bcap = sp_gets_tls_cap;
+      sp_gets_tls_buf = NULL;
+      sp_gets_tls_cap = 0;
+      size_t n = (size_t)got;
+      /* chomp strips the delimiter, and for "\n" strips a preceding "\r" too */
+      if (chomp && n && (unsigned char)buf[n - 1] == (unsigned char)delim) {
+        n--;
+        if (delim == '\n' && n && buf[n - 1] == '\r') n--;
+      }
+      r = sp_str_alloc(n);
+      if (n) memcpy(r, buf, n);
+      sp_gets_tls_return(buf, bcap);
+    }
+    if (bin) sp_str_mark_binary(r);   /* a socket's line is BINARY */
     f->lineno++;
     return r;
   }
-  size_t cap = 256, len = 0;
-  /* the collector's memory: a read below can raise or park (a handle with
-     its own buffer, sp_io_rbuf_fill), and a raise would not come back to
-     free a malloc'd one */
-  char *buf = sp_str_alloc(cap);
-  SP_GC_ROOT_STR(buf);
+  /* fast path 2: gets(nil) with no limit reads remaining stream in bulk. */
+  if (!sep && limit <= 0) {
+    int e = 0;
+    const char *r;
+    if (f->own_buf || f->park == 2) {
+      r = sp_slurp_stream_parked(f);
+    } else {
+      sp_io_clear_stale(f->fp);
+      r = sp_slurp_stream_err(f->fp, &e);
+      if (e) sp_io_raise_read_error(f, e, 1);
+    }
+    if (!r || sp_str_byte_len(r) == 0) return NULL;
+    if (bin) sp_str_mark_binary((char *)r);
+    f->lineno++;
+    return r;
+  }
+  /* fast path 3: multi-byte separator (e.g. "\r\n", paragraph mode "" -> "\n\n",
+     custom delimiters) with no limit scans via memchr on own_buf or loops
+     sp_io_getdelim on the separator's last byte for stdio. */
+  if (sl > 1 && limit <= 0) {
+    if (para) {
+      int ch;
+      while ((ch = sp_io_getc(f)) == '\n') { }
+      if (ch == EOF) return NULL;
+      sp_io_ungetc(f, ch);
+    }
+    char *r = NULL;
+    SP_GC_ROOT_STR(r);
+    int ended = 0;
+    if (f->own_buf) {
+      r = sp_io_rbuf_getsep_str(f, sep, sl, bin, chomp, &ended);
+    } else {
+      unsigned char last = (unsigned char)sep[sl - 1];
+      sp_gets_tls_trim();
+      ssize_t got = sp_io_getdelim(f, &sp_gets_tls_buf, &sp_gets_tls_cap, last);
+      if (got < 0) {
+        sp_gets_tls_trim();
+        return NULL;
+      }
+      char *buf = sp_gets_tls_buf;
+      size_t bcap = sp_gets_tls_cap;
+      sp_gets_tls_buf = NULL;
+      sp_gets_tls_cap = 0;
+      size_t n = (size_t)got;
+      if (n > SP_COLD_STR_MAX_LEN) {
+        sp_gets_tls_return(buf, bcap);
+        sp_raise_cls("NoMemoryError", "failed to allocate memory");
+      }
+      int matched = n >= sl && (unsigned char)buf[n - 1] == last &&
+                    (bin || !(((unsigned char)buf[n - sl] & 0xC0) == 0x80 && n > sl)) &&
+                    memcmp(buf + n - sl, sep, sl) == 0;
+      if (matched || n == 0 || (unsigned char)buf[n - 1] != last) {
+        ended = matched;
+        if (chomp && ended) n -= sl;
+        r = sp_str_alloc(n);
+        if (n) memcpy(r, buf, n);
+        sp_gets_tls_return(buf, bcap);
+      } else {
+        size_t acap = n < 256 ? 512 : (n <= SP_COLD_STR_MAX_LEN / 2 ? n * 2 : SP_COLD_STR_MAX_LEN);
+        char *acc = sp_str_alloc(acap);
+        SP_GC_ROOT_STR(acc);
+        memcpy(acc, buf, n);
+        sp_gets_tls_return(buf, bcap);
+        size_t len = n;
+        for (;;) {
+          sp_gets_tls_trim();
+          ssize_t g2 = sp_io_getdelim(f, &sp_gets_tls_buf, &sp_gets_tls_cap, last);
+          if (g2 < 0) { sp_gets_tls_trim(); break; }
+          char *b2 = sp_gets_tls_buf;
+          size_t bc2 = sp_gets_tls_cap;
+          sp_gets_tls_buf = NULL;
+          sp_gets_tls_cap = 0;
+          size_t m = (size_t)g2;
+          if (m == 0) { sp_gets_tls_return(b2, bc2); break; }
+          if (m > acap - len) {
+            if (m > SP_COLD_STR_MAX_LEN - len) {
+              sp_gets_tls_return(b2, bc2);
+              sp_raise_cls("NoMemoryError", "failed to allocate memory");
+            }
+            size_t need = len + m;
+            size_t nc = acap <= SP_COLD_STR_MAX_LEN / 2 ? acap * 2 : SP_COLD_STR_MAX_LEN;
+            while (nc < need) nc = nc <= SP_COLD_STR_MAX_LEN / 2 ? nc * 2 : SP_COLD_STR_MAX_LEN;
+            char *na = sp_str_alloc(nc);
+            memcpy(na, acc, len);
+            acc = na;
+            acap = nc;
+          }
+          memcpy(acc + len, b2, m);
+          len += m;
+          sp_gets_tls_return(b2, bc2);
+          if ((unsigned char)acc[len - 1] != last) break;
+          if (len >= sl &&
+              (bin || !(((unsigned char)acc[len - sl] & 0xC0) == 0x80 && len > sl)) &&
+              memcmp(acc + len - sl, sep, sl) == 0) {
+            ended = 1;
+            break;
+          }
+        }
+        if (chomp && ended) len -= sl;
+        if (len >= acap / 2) {
+          acc[len] = 0;
+          sp_str_set_len(acc, len);
+          r = acc;
+        } else {
+          r = sp_str_alloc(len);
+          if (len) memcpy(r, acc, len);
+        }
+      }
+    }
+    if (para && ended) {
+      int ch;
+      while ((ch = sp_io_getc(f)) == '\n') { }
+      if (ch != EOF) sp_io_ungetc(f, ch);
+    }
+    if (!r) return NULL;
+    if (bin) sp_str_mark_binary(r);
+    f->lineno++;
+    return r;
+  }
+  /* Fiber-local stack buffer for short lines, spilling to GC-managed memory
+     only when a line exceeds sizeof(sb) - 2: a read below can raise or park
+     (sp_io_rbuf_fill), and a raise would not come back to free a malloc'd
+     buffer, while a fiber-local stack buffer is safe across parks and avoids
+     upfront GC allocations on short records and EOF. */
+  char sb[256];
+  char *gbuf = NULL;
+  SP_GC_ROOT_STR(gbuf);
+  char *buf = sb;
+  size_t cap = sizeof(sb), len = 0;
   int ch;
   /* a paragraph does not start with blank lines */
   if (para) {
     while ((ch = sp_io_getc(f)) == '\n') { }
-    if (ch != EOF) sp_io_ungetc(f, ch);
+    if (ch == EOF) return NULL;
+    sp_io_ungetc(f, ch);
   }
   int ended = 0, extra = 16;
   sp_int lim = limit;
-  while ((ch = sp_io_getc(f)) != EOF) {
-    if (len + 2 > cap) { char *nb = sp_str_alloc(cap * 2); memcpy(nb, buf, len); buf = nb; cap *= 2; }
-    buf[len++] = (char)ch;
-    /* the separator ends the line where it is matched whole, and not where
-       it would start inside a character (on a continuation byte) */
-    if (sl && (unsigned char)ch == (unsigned char)sep[sl - 1] && len >= sl &&
-        (sp_File_reads_binary(f) || !(((unsigned char)buf[len - sl] & 0xC0) == 0x80 && len > sl)) &&
-        memcmp(buf + len - sl, sep, sl) == 0) { ended = 1; break; }
-    /* the limit cuts the line wherever it falls (CRuby 4.0.9; 4.0.7's
-       getline let a byte that could end a longer separator pass it
-       unchecked, and read on to the end) */
-    if (lim > 0 && (sp_int)len == lim) {
-      /* as CRuby's getline: a limit that falls inside a character reads on to
-         its end (by up to 16 bytes) */
-      if (extra > 0 && !sp_File_reads_binary(f) && sp_File_tail_incomplete((const unsigned char *)buf, len)) { lim = (sp_int)len + 1; extra--; continue; }
-      break;
+  if (f->own_buf) {
+    for (;;) {
+      size_t rem = lim > 0 ? (size_t)(lim - (sp_int)len) : (cap - len);
+      if (len + 2 > cap || (rem > cap - len && cap < 4096)) {
+        size_t want_room = rem < 4096 ? rem : 4096;
+        if (want_room + 2 > SP_COLD_STR_MAX_LEN - len)
+          sp_raise_cls("NoMemoryError", "failed to allocate memory");
+        size_t need = len + want_room + 2;
+        size_t nc = cap <= SP_COLD_STR_MAX_LEN / 2 ? cap * 2 : SP_COLD_STR_MAX_LEN;
+        while (nc < need) nc = nc <= SP_COLD_STR_MAX_LEN / 2 ? nc * 2 : SP_COLD_STR_MAX_LEN;
+        char *nb = sp_str_alloc(nc);
+        if (len) memcpy(nb, buf, len);
+        gbuf = nb;
+        buf = nb;
+        cap = nc;
+      }
+      size_t room = cap - len;
+      size_t max_take = (lim > 0 && (size_t)(lim - (sp_int)len) < room) ? (size_t)(lim - (sp_int)len) : room;
+      size_t got = sp_io_rbuf_take_until(f, buf, len, max_take, sep, sl, bin, &ended);
+      if (got == 0) {
+        if (!sp_io_rbuf_fill(f)) break;
+        continue;
+      }
+      len += got;
+      if (ended) break;
+      if (lim > 0 && (sp_int)len == lim) {
+        if (extra > 0 && !bin && sp_File_tail_incomplete((const unsigned char *)buf, len)) {
+          lim = (sp_int)len + 1;
+          extra--;
+          continue;
+        }
+        break;
+      }
+    }
+  } else {
+    while ((ch = sp_io_getc(f)) != EOF) {
+      if (len + 2 > cap) {
+        if (cap >= SP_COLD_STR_MAX_LEN) sp_raise_cls("NoMemoryError", "failed to allocate memory");
+        size_t nc = cap <= SP_COLD_STR_MAX_LEN / 2 ? cap * 2 : SP_COLD_STR_MAX_LEN;
+        char *nb = sp_str_alloc(nc);
+        memcpy(nb, buf, len);
+        gbuf = nb;
+        buf = nb;
+        cap = nc;
+      }
+      buf[len++] = (char)ch;
+      /* the separator ends the line where it is matched whole, and not where
+         it would start inside a character (on a continuation byte) */
+      if (sl && (unsigned char)ch == (unsigned char)sep[sl - 1] && len >= sl &&
+          (bin || !(((unsigned char)buf[len - sl] & 0xC0) == 0x80 && len > sl)) &&
+          memcmp(buf + len - sl, sep, sl) == 0) { ended = 1; break; }
+      /* the limit cuts the line wherever it falls (CRuby 4.0.9; 4.0.7's
+         getline let a byte that could end a longer separator pass it
+         unchecked, and read on to the end) */
+      if (lim > 0 && (sp_int)len == lim) {
+        /* as CRuby's getline: a limit that falls inside a character reads on to
+           its end (by up to 16 bytes) */
+        if (extra > 0 && !bin && sp_File_tail_incomplete((const unsigned char *)buf, len)) { lim = (sp_int)len + 1; extra--; continue; }
+        break;
+      }
     }
   }
   /* and the blank lines after one are not part of the next */
@@ -3239,9 +3739,8 @@ const char *sp_File_gets_sep(sp_File *f, const char *sep, sp_int limit, sp_bool 
     if (sl == 1 && sep[0] == '\n' && len && buf[len - 1] == '\r') len--;
   }
   char *r = sp_str_alloc(len);
-  memcpy(r, buf, len); r[len] = 0;
-  sp_str_set_len(r, len);
-  if (sp_File_reads_binary(f)) sp_str_mark_binary(r);
+  if (len) memcpy(r, buf, len);
+  if (bin) sp_str_mark_binary(r);
   f->lineno++;
   return r;
 }
@@ -5983,7 +6482,7 @@ const char *sp_str_setbyte_cow(const char *s, sp_int i, sp_int v) {SP_GC_ROOT_ST
   }
   {
     unsigned char m = ((const unsigned char *)s)[-1];
-    if (m == 0xfe) {
+    if (m == 0xfe || m == 0xfd) {
       (((sp_str_hdr *)(s - 1)) - 1)->hash = 0;  /* invalidate cached key hash */
       (((sp_str_hdr *)(s - 1)) - 1)->size &= ~SP_STR_SIZE_ASCII7;  /* and the 7-bit answer */
       /* and the character count: an invalid byte changes it, and the
@@ -5992,7 +6491,6 @@ const char *sp_str_setbyte_cow(const char *s, sp_int i, sp_int v) {SP_GC_ROOT_ST
       ((char *)s)[i] = (char)(v & 0xff);
       return s;
     }
-    if (m == 0xfd) { sp_str_lcache_drop(s); ((char *)s)[i] = (char)(v & 0xff); return s; }
   }
   char *r = sp_str_alloc((size_t)n);
   memcpy(r, s, (size_t)n);
@@ -6258,6 +6756,29 @@ const char*sp_int_chr_utf8(sp_int n){
   else if(n<0x10000){*p++=(char)(0xE0|(n>>12));*p++=(char)(0x80|((n>>6)&0x3F));*p++=(char)(0x80|(n&0x3F));}
   else{*p++=(char)(0xF0|(n>>18));*p++=(char)(0x80|((n>>12)&0x3F));*p++=(char)(0x80|((n>>6)&0x3F));*p++=(char)(0x80|(n&0x3F));}
   *p=0;sp_str_set_len(s,(size_t)(p-s));return s;
+}
+/* Integer#chr(Encoding::US_ASCII) and chr(Encoding::BINARY): one byte, 7-bit
+   for US-ASCII. A code past the encoding's range is CRuby's RangeError: out
+   of char range beyond 32 bits, an invalid codepoint of the encoding below. */
+static const char*sp_int_chr_byte_enc(sp_int n,sp_int max,const char*en){
+  if(n<0||(int64_t)n>0xFFFFFFFFLL)sp_raise_cls("RangeError",sp_sprintf("%lld out of char range",(long long)n));
+  if(n>max)sp_raise_cls("RangeError",sp_sprintf("invalid codepoint 0x%llX in %s",(long long)n,en));
+  return sp_int_chr(n);
+}
+const char*sp_int_chr_ascii(sp_int n){return sp_int_chr_byte_enc(n,127,"US-ASCII");}
+const char*sp_int_chr_binary(sp_int n){return sp_int_chr_byte_enc(n,255,"ASCII-8BIT");}
+/* Integer#chr(enc) with an encoding known only at run time (an Encoding
+   or a name, resolved as Encoding.find does: an unknown name is its
+   ArgumentError). Spinel's Strings are UTF-8 or ASCII-8BIT, so another
+   encoding has no String to answer. */
+const char*sp_int_chr_enc(sp_int n,sp_RbVal enc){
+  sp_RbVal e=sp_encoding_find(enc);
+  const char*en=e.v.s;
+  if(!strcmp(en,"UTF-8"))return sp_int_chr_utf8(n);
+  if(!strcmp(en,"ASCII-8BIT"))return sp_int_chr_binary(n);
+  if(!strcmp(en,"US-ASCII"))return sp_int_chr_ascii(n);
+  sp_raise_cls("NotImplementedError",sp_sprintf("Integer#chr to %s: spinel's Strings are UTF-8 or ASCII-8BIT",en));
+  return NULL;
 }
 /* Issue #882: `"hello" << 33` should append the character with
    that codepoint, not the decimal digits. UTF-8 encode (1..4 bytes)
@@ -6977,6 +7498,54 @@ sp_RbVal sp_box_i64(int64_t v) {
   if (v >= (int64_t)INTPTR_MIN && v <= (int64_t)INTPTR_MAX) return sp_box_int((sp_int)v);
   return sp_box_bigint(sp_bigint_new_int(v));
 }
+sp_RbVal sp_box_u64(uint64_t v) {
+  if (v > (uint64_t)INT64_MAX) return sp_box_bigint(sp_bigint_new_u64(v));
+  return sp_box_i64((int64_t)v);
+}
+
+/* A Bignum into an ffi :int64 / :uint64 argument, as the ffi gem's NUM2LL
+   and NUM2ULL take it: the whole value when the C type holds it, else
+   RangeError, never its low 64 bits. An unsigned one also takes a negative
+   value down to -2**63, as its two's complement. */
+int64_t sp_ffi_i64_of_big(sp_Bigint *b) {
+  uint64_t u;
+  int neg = b && sp_bigint_sign(b) < 0;
+  if (!sp_bigint_mag_u64(b, &u) || u > (uint64_t)INT64_MAX + (neg ? 1 : 0))
+    sp_raise_cls("RangeError", "bignum too big to convert into 'long long'");
+  return neg ? (int64_t)(0 - u) : (int64_t)u;
+}
+uint64_t sp_ffi_u64_of_big(sp_Bigint *b) {
+  uint64_t u;
+  if (!sp_bigint_mag_u64(b, &u))
+    sp_raise_cls("RangeError", "bignum too big to convert into 'unsigned long long'");
+  if (!b || sp_bigint_sign(b) >= 0) return u;
+  if (u > (uint64_t)INT64_MAX + 1)
+    sp_raise_cls("RangeError", "bignum out of range of unsigned long long");
+  return 0 - u;
+}
+/* A boxed value into one: an Integer, a Bignum as above, a Float truncated
+   when the C type holds it; anything else (and a Float past the range)
+   as an ffi integer argument converts and raises */
+sp_int sp_poly_arg_int_chk_slow(sp_RbVal v);
+int64_t sp_ffi_int64_of_slow(sp_RbVal v, int is_unsigned) {
+  if (v.tag == SP_TAG_BIGINT)
+    return is_unsigned ? (int64_t)sp_ffi_u64_of_big((sp_Bigint *)v.v.p) : sp_ffi_i64_of_big((sp_Bigint *)v.v.p);
+  if (v.tag == SP_TAG_FLT) {
+    double d = v.v.f;
+    if (d >= -9223372036854775808.0 && d < (is_unsigned ? 18446744073709551616.0 : 9223372036854775808.0))
+      return d >= 9223372036854775808.0 ? (int64_t)(uint64_t)d : (int64_t)d;
+  }
+  return (int64_t)sp_poly_arg_int_chk_slow(v);
+}
+/* A boxed value as an extra argument of a variadic ffi_func: the 64 bits
+   of an Integer from -2**63 to 2**64-1, for `%lld` or `%llu`. A varargs
+   call has one C type per argument, so a value that is no Integer raises. */
+int64_t sp_ffi_vararg_i64(sp_RbVal v) {
+  if (v.tag == SP_TAG_INT) return (int64_t)v.v.i;
+  if (v.tag != SP_TAG_BIGINT) sp_raise_cls("TypeError", "ffi variadic argument: a boxed value must be an Integer");
+  sp_Bigint *b = (sp_Bigint *)v.v.p;
+  return b && sp_bigint_sign(b) < 0 ? sp_ffi_i64_of_big(b) : (int64_t)sp_ffi_u64_of_big(b);
+}
 sp_RbVal sp_box_encoding(sp_Encoding e) { sp_RbVal r; r.tag = SP_TAG_ENCODING; r.cls_id = 0; r.v.s = sp_encoding_name(e); return r; }
 /* Encoding.find(name) with a name known at run time: an Encoding answers
    itself, a name or alias the encoding it names (case-insensitively, as
@@ -6999,6 +7568,9 @@ static const char *sp_encoding_canon(const char *n) {
     if (!strcasecmp(n, sp_encoding_names[i][0])) return sp_encoding_names[i][1];
   return NULL;
 }
+/* sp_encoding_canon for the other runtime units (String#undump's
+   force_encoding suffix) */
+const char *sp_encoding_canon_name(const char *n) { return n ? sp_encoding_canon(n) : NULL; }
 /* The encoding in a mode such as "r:utf-8": 1 for ASCII-8BIT, 0 for another
    encoding (a read is UTF-8 here), -1 for a name no encoding has */
 static int sp_io_mode_enc(const char *name) {
@@ -7678,13 +8250,15 @@ sp_RbVal sp_complex_comp_v(sp_float v, int is_f) {
    on an all-Integer complex; hypot is always a Float. #abs2 is Integer iff
    both components are Integer-classed. */
 sp_RbVal sp_complex_abs_v(sp_Complex a) {
-  if (a.fl == 0 && a.im == 0) return sp_complex_comp_v(a.re < 0 ? -a.re : a.re, 0);
-  if (a.fl == 0 && a.re == 0) return sp_complex_comp_v(a.im < 0 ? -a.im : a.im, 0);
+  int ints = !sp_complex_re_is_f(a) && !sp_complex_im_is_f(a);
+  sp_float re = sp_complex_re_f(a), im = sp_complex_im_f(a);
+  if (ints && im == 0) return sp_complex_comp_v(re < 0 ? -re : re, 0);
+  if (ints && re == 0) return sp_complex_comp_v(im < 0 ? -im : im, 0);
   return sp_box_float(sp_complex_abs(a));
 }
 sp_RbVal sp_complex_abs2_v(sp_Complex a) {
   sp_float v = sp_complex_abs2(a);
-  if (a.fl == 0) return sp_complex_comp_v(v, 0);
+  if (!sp_complex_re_is_f(a) && !sp_complex_im_is_f(a)) return sp_complex_comp_v(v, 0);
   return sp_box_float(v);
 }
 unsigned char sp_class_frozen_map[4096];
@@ -7951,18 +8525,42 @@ static sp_RbVal sp_io_select_pass(sp_PolyArray *rd, sp_PolyArray *wr, sp_PolyArr
       return sp_box_poly_array(one1);
     }
 #endif
-    struct pollfd *pfs = (struct pollfd *)calloc((size_t)(nfd > 0 ? nfd : 1), sizeof(struct pollfd));
-    if (!pfs) sp_raise_cls("NoMemoryError", "failed to allocate poll set");
+    struct pollfd spfs[64];
+    void *pfs_gc = NULL;
+    SP_GC_ROOT(pfs_gc);
+    struct pollfd *pfs = spfs;
+    if (nfd > 64) {
+      pfs_gc = sp_gc_alloc((size_t)nfd * sizeof(struct pollfd), NULL, NULL);
+      if (!pfs_gc) sp_raise_cls("NoMemoryError", "failed to allocate poll set");
+      pfs = (struct pollfd *)pfs_gc;
+    }
+    int has_dup[2] = { 0, 0 };
+    int max_grp_fd[2] = { -1, -1 };
     sp_int k = 0;
     for (int g = 0; g < 2; g++) {
       sp_int n = src[g] ? src[g]->len : 0;
+      uint64_t seen[64];
+      int track_dup = (n > 1);
+      if (track_dup) memset(seen, 0, sizeof(seen));
       for (sp_int i = 0; i < n; i++) {
         sp_File *f = sp_select_io_of(src[g]->data[i]);
-        if (!f || !f->fp || f->closed) { free(pfs); sp_io_raise_closed(); }
-        pfs[k].fd = fileno(f->fp);
+        if (!f || !f->fp || f->closed) sp_io_raise_closed();
+        int fd = fileno(f->fp);
+        pfs[k].fd = fd;
         pfs[k].events = (short)(g == 0 ? POLLIN : POLLOUT);
         pfs[k].revents = 0;
         k++;
+        if (track_dup) {
+          if (fd >= 0 && fd < 4096) {
+            uint64_t bit = (uint64_t)1u << (fd & 63);
+            if (seen[fd >> 6] & bit) has_dup[g] = 1;
+            else seen[fd >> 6] |= bit;
+            if (fd > max_grp_fd[g]) max_grp_fd[g] = fd;
+          } else {
+            has_dup[g] = 1;
+            if (fd > max_grp_fd[g]) max_grp_fd[g] = fd;
+          }
+        }
       }
     }
     int pn;
@@ -7973,19 +8571,23 @@ static sp_RbVal sp_io_select_pass(sp_PolyArray *rd, sp_PolyArray *wr, sp_PolyArr
        meanwhile. A poll here sat in the kernel on the worker, which capped a
        server's connections at SPINEL_WORKERS and, since a worker in a syscall
        never reaches a safepoint, held up every collection for as long as the
-       wait lasted -- forever, on two quiet sockets (#4528). The readiness
-       itself is read back by a zero-timeout poll: what is ready right now. */
+       wait lasted -- forever, on two quiet sockets (#4528). First try a
+       zero-timeout poll so already-ready sets avoid parking altogether. */
     if (nfd > 1 && ms != 0) {
       extern int sp_sched_wait_io_set(struct pollfd *set, int n, double timeout_s);
-      double until = timeout < 0.0 ? 0.0 : sp_io_now() + timeout;
-      for (;;) {
-        double left = timeout < 0.0 ? -1.0 : until - sp_io_now();
-        if (timeout >= 0.0 && left < 0.0) left = 0.0;
-        if (!sp_sched_wait_io_set(pfs, (int)nfd, left)) { pn = 0; break; }
-        do { pn = SP_SIG_BLOCKING(poll(pfs, (nfds_t)nfd, 0)); } while (pn < 0 && errno == EINTR);
-        if (pn != 0) break;   /* ready (or an error to report): read back below */
-        if (timeout >= 0.0 && sp_io_now() >= until) break;   /* woken at the deadline */
+      do { pn = SP_SIG_BLOCKING(poll(pfs, (nfds_t)nfd, 0)); } while (pn < 0 && errno == EINTR);
+      if (pn == 0) {
+        double until = timeout < 0.0 ? 0.0 : sp_io_now() + timeout;
+        for (;;) {
+          double left = timeout < 0.0 ? -1.0 : until - sp_io_now();
+          if (timeout >= 0.0 && left < 0.0) left = 0.0;
+          if (!sp_sched_wait_io_set(pfs, (int)nfd, left)) { pn = 0; break; }
+          do { pn = SP_SIG_BLOCKING(poll(pfs, (nfds_t)nfd, 0)); } while (pn < 0 && errno == EINTR);
+          if (pn != 0) break;   /* ready (or an error to report): read back below */
+          if (timeout >= 0.0 && sp_io_now() >= until) break;   /* woken at the deadline */
+        }
       }
+      if (pn < 0) sp_raise_cls("IOError", "select failed");
     }
     else
 #endif
@@ -7993,43 +8595,61 @@ static sp_RbVal sp_io_select_pass(sp_PolyArray *rd, sp_PolyArray *wr, sp_PolyArr
       pn = sp_io_poll_timed(pfs, (nfds_t)nfd, timeout, until_out);
       if (pn < 0) {
         int eintr = errno == EINTR;
-        free(pfs);
         if (!eintr) sp_raise_cls("IOError", "select failed");
         *intr = 1;
         return sp_box_nil();
       }
     }
-    if (pn == 0 && !pending) { free(pfs); return sp_box_nil(); }
-    /* Read back by DESCRIPTOR, not by entry. One IO can appear twice in a call
-       -- a wrapper answering #to_io beside the IO itself -- and then two
-       entries carry the same fd. Linux sets revents on both; macOS sets it on
-       one, so an entry-wise readback dropped the other and answered a shorter
-       array there than here (CRuby answers both).
-       The ready descriptors are collected once, and only an entry that came
-       back with nothing consults them -- so a call where nothing is ready
-       (the common one, and the one a server makes in a loop) does no scanning
-       at all, and neither does one where everything is. */
-    int *hot = (int *)malloc(sizeof(int) * (size_t)(nfd > 0 ? nfd : 1));
-    sp_int nhot = 0;
-    if (hot) for (sp_int i = 0; i < nfd; i++) if (pfs[i].revents) hot[nhot++] = pfs[i].fd;
+    if (pn == 0 && !pending) return sp_box_nil();
+    /* Read back per group (POLLIN vs POLLOUT): one IO can appear twice in a
+       group (e.g. a #to_io wrapper beside the IO itself), and macOS sets
+       revents on only one entry. Track duplicates per group so a POLLOUT on fd
+       in wr never marks fd ready in rd, while keeping the common unique-fd
+       case strictly O(N) with zero allocation. */
     sp_PolyArray *out2 = sp_PolyArray_new();
     SP_GC_ROOT(out2);
     sp_int base = 0;
     for (int g = 0; g < 3; g++) {
       sp_PolyArray *part = sp_PolyArray_new();
+      sp_PolyArray_push(out2, sp_box_poly_array(part));
       sp_int n = (g < 2 && src[g]) ? src[g]->len : 0;
-      for (sp_int i = 0; i < n; i++) {
-        int ready = pfs[base + i].revents != 0 || (g == 0 && pending && sp_select_pending(src[g]->data[i]));
-        if (!ready && hot)
-          for (sp_int h = 0; h < nhot && !ready; h++)
-            if (hot[h] == pfs[base + i].fd) ready = 1;
-        if (ready) sp_PolyArray_push(part, src[g]->data[i]);
+      if (g < 2 && has_dup[g] && n > 1) {
+        if (max_grp_fd[g] < 4096) {
+          uint64_t ready_bits[64];
+          memset(ready_bits, 0, sizeof(ready_bits));
+          for (sp_int i = 0; i < n; i++) {
+            if (pfs[base + i].revents) {
+              int fd = pfs[base + i].fd;
+              if (fd >= 0 && fd < 4096) ready_bits[fd >> 6] |= (uint64_t)1u << (fd & 63);
+            }
+          }
+          for (sp_int i = 0; i < n; i++) {
+            int fd = pfs[base + i].fd;
+            int ready = pfs[base + i].revents != 0 ||
+                        (fd >= 0 && fd < 4096 && (ready_bits[fd >> 6] & ((uint64_t)1u << (fd & 63)))) ||
+                        (g == 0 && pending && sp_select_pending(src[g]->data[i]));
+            if (ready) sp_PolyArray_push(part, src[g]->data[i]);
+          }
+        } else {
+          for (sp_int i = 0; i < n; i++) {
+            int ready = pfs[base + i].revents != 0 || (g == 0 && pending && sp_select_pending(src[g]->data[i]));
+            if (!ready) {
+              int fd = pfs[base + i].fd;
+              for (sp_int j = 0; j < n; j++) {
+                if (pfs[base + j].revents && pfs[base + j].fd == fd) { ready = 1; break; }
+              }
+            }
+            if (ready) sp_PolyArray_push(part, src[g]->data[i]);
+          }
+        }
+      } else {
+        for (sp_int i = 0; i < n; i++) {
+          int ready = pfs[base + i].revents != 0 || (g == 0 && pending && sp_select_pending(src[g]->data[i]));
+          if (ready) sp_PolyArray_push(part, src[g]->data[i]);
+        }
       }
       base += n;
-      sp_PolyArray_push(out2, sp_box_poly_array(part));
     }
-    free(hot);
-    free(pfs);
     return sp_box_poly_array(out2);
   }
   fd_set sets[3];
@@ -8355,7 +8975,7 @@ sp_float sp_brat_to_f(sp_BigRational *r) {SP_GC_ROOT(r);
 sp_RbVal sp_marv_arr_new(void) { return sp_box_poly_array(sp_PolyArray_new()); }
 void sp_marv_arr_push(sp_RbVal a, sp_RbVal v) {SP_GC_ROOT_RBVAL(a);SP_GC_ROOT_RBVAL(v); sp_PolyArray_push((sp_PolyArray *)a.v.p, v); }
 /* a loaded Complex keeps each part's kind (fl), which its eql?, hash and inspect read */
-sp_RbVal sp_marv_box_complex(sp_float re, sp_float im, int fl) { sp_Complex c; c.re = re; c.im = im; c.fl = (unsigned char)fl; return sp_box_complex(c); }
+sp_RbVal sp_marv_box_complex(sp_float re, sp_float im, int fl) { return sp_box_complex(sp_complex_new(re, im, (unsigned)fl)); }
 sp_RbVal sp_marv_box_rational(sp_int n, sp_int d) { return sp_box_rational(sp_rational_new(n, d)); }
 void sp_marv_raise(const char *cls, const char *msg) {SP_GC_ROOT_STR(msg); sp_raise_cls(cls, msg); }
 
@@ -8722,6 +9342,58 @@ int sp_enc_dummy(const char *n) {
                                        "ISO-2022-JP-KDDI", "CP50220", "CP50221", NULL };
   for (int i = 0; DUMMY[i]; i++) if (!strcmp(n, DUMMY[i])) return 1;
   return 0;
+}
+/* String#encode's newline options, read as CRuby's econv option preparation
+   does: a `newline:` (:universal, :crlf, :cr or :lf) wins over the flags;
+   otherwise each truthy flag (universal_newline:, crlf_newline:,
+   cr_newline:, lf_newline:) adds its decorator, and more than one has no
+   converter. Answers 0 for none, else 1 universal, 2 crlf, 3 cr, 4 lf. */
+int sp_enc_newline_mode(sp_RbVal nl, sp_RbVal univ, sp_RbVal crlf, sp_RbVal cr, sp_RbVal lf) {
+  static const char *const NAMES[] = { "universal", "crlf", "cr", "lf" };
+  if (nl.tag != SP_TAG_NIL) {
+    const char *sn = nl.tag == SP_TAG_SYM && sp_sym_name_fn ? sp_sym_name_fn((sp_sym)nl.v.i) : NULL;
+    if (!sn) sp_raise_cls("ArgumentError", "unexpected value for newline option");
+    for (int i = 0; i < 4; i++) if (!strcmp(sn, NAMES[i])) return i + 1;
+    sp_raise_cls("ArgumentError", sp_sprintf("unexpected value for newline option: %s", sn));
+  }
+  sp_RbVal fl[4] = { univ, crlf, cr, lf };
+  int mode = 0, n = 0;
+  char names[96]; size_t nl_len = 0;
+  names[0] = 0;
+  for (int i = 0; i < 4; i++) {
+    if (!(fl[i].tag != SP_TAG_NIL && !(fl[i].tag == SP_TAG_BOOL && !fl[i].v.b))) continue;
+    mode = i + 1; n++;
+    nl_len += (size_t)snprintf(names + nl_len, sizeof names - nl_len, "%s%s_newline", n > 1 ? "," : "", NAMES[i]);
+  }
+  if (n > 1) sp_raise_cls("Encoding::ConverterNotFoundError", sp_sprintf("code converter not found (%s)", names));
+  return mode;
+}
+/* The newline decorator `mode` (sp_enc_newline_mode) over encode's answer:
+   universal and lf read CRLF and CR as LF, crlf writes each LF as CRLF and
+   cr as CR. The answer keeps the String's encoding. */
+const char *sp_str_newline_apply(const char *s, int mode) {
+  if (!mode || !s) return s;
+  SP_GC_ROOT_STR(s);
+  size_t n = sp_str_byte_len(s);
+  char *buf = (char *)malloc(n * 2 + 1);
+  if (!buf) { perror("malloc"); exit(1); }
+  size_t o = 0;
+  for (size_t i = 0; i < n; i++) {
+    char ch = s[i];
+    if (mode == 1 || mode == 4) {
+      if (ch == '\r') { buf[o++] = '\n'; if (i + 1 < n && s[i + 1] == '\n') i++; }
+      else buf[o++] = ch;
+    }
+    else if (ch == '\n') {
+      buf[o++] = '\r';
+      if (mode == 2) buf[o++] = '\n';
+    }
+    else buf[o++] = ch;
+  }
+  const char *r = sp_str_from_bytes(buf, o);
+  free(buf);
+  if (sp_str_is_binary(s)) sp_str_as_binary(r);
+  return r;
 }
 static int sp_enc_kw_replace(sp_RbVal v) {   /* `invalid: :replace` / `undef: :replace` */
   return v.tag == SP_TAG_SYM && sp_sym_name_fn && sp_sym_name_fn((sp_sym)v.v.i) &&

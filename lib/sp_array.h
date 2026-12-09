@@ -33,7 +33,14 @@ SP_NOINLINE SP_COLD uint64_t *sp_nilbits_resize(void *owner, uint64_t *b, sp_int
 SP_NOINLINE SP_COLD void sp_nilbits_free(void *owner, uint64_t *b, sp_int cap);
 /* bits [from, to) */
 static inline void sp_nilbits_clear_range(uint64_t *b, sp_int from, sp_int to) {
-  for (sp_int i = from; i < to; i++) sp_nilbit_clr(b, i);
+  if (from >= to) return;
+  size_t w0 = (size_t)from >> 6, w1 = (size_t)(to - 1) >> 6;
+  uint64_t m0 = ~(uint64_t)0 << (from & 63);
+  uint64_t m1 = ~(uint64_t)0 >> ((64 - (to & 63)) & 63);
+  if (w0 == w1) { b[w0] &= ~(m0 & m1); return; }
+  b[w0] &= ~m0;
+  for (size_t w = w0 + 1; w < w1; w++) b[w] = 0;
+  b[w1] &= ~m1;
 }
 static inline void sp_nilbits_set_range(uint64_t *b, sp_int from, sp_int to) {
   for (; from < to && (from & 63); from++) sp_nilbit_set(b, from);
@@ -41,15 +48,26 @@ static inline void sp_nilbits_set_range(uint64_t *b, sp_int from, sp_int to) {
   for (; from < to; from++) sp_nilbit_set(b, from);
 }
 static inline int sp_nilbits_any(const uint64_t *b, sp_int from, sp_int to) {
-  for (sp_int i = from; i < to; i++) if (sp_nilbit_get(b, i)) return 1;
-  return 0;
+  if (from >= to) return 0;
+  size_t w0 = (size_t)from >> 6, w1 = (size_t)(to - 1) >> 6;
+  uint64_t m0 = ~(uint64_t)0 << (from & 63);
+  uint64_t m1 = ~(uint64_t)0 >> ((64 - (to & 63)) & 63);
+  if (w0 == w1) return (b[w0] & m0 & m1) != 0;
+  if (b[w0] & m0) return 1;
+  for (size_t w = w0 + 1; w < w1; w++) if (b[w]) return 1;
+  return (b[w1] & m1) != 0;
 }
 /* the lowest set bit at or above `from` of a bitmap for `cap` slots, or -1 */
 SP_NOINLINE SP_COLD sp_int sp_nilbits_next(const uint64_t *b, sp_int from, sp_int cap);
 static inline sp_int sp_nilbits_count(const uint64_t *b, sp_int from, sp_int to) {
-  sp_int n = 0;
-  for (sp_int i = from; i < to; i++) n += sp_nilbit_get(b, i);
-  return n;
+  if (from >= to) return 0;
+  size_t w0 = (size_t)from >> 6, w1 = (size_t)(to - 1) >> 6;
+  uint64_t m0 = ~(uint64_t)0 << (from & 63);
+  uint64_t m1 = ~(uint64_t)0 >> ((64 - (to & 63)) & 63);
+  if (w0 == w1) return (sp_int)SP_POPCOUNT64(b[w0] & m0 & m1);
+  sp_int n = (sp_int)SP_POPCOUNT64(b[w0] & m0);
+  for (size_t w = w0 + 1; w < w1; w++) n += (sp_int)SP_POPCOUNT64(b[w]);
+  return n + (sp_int)SP_POPCOUNT64(b[w1] & m1);
 }
 /* a block of elements moved from `from` to `to` (a memmove of the data): bit
    to+i takes bit from+i for i in [0, n); the bits of the vacated slots are
@@ -161,8 +179,8 @@ SP_NOINLINE SP_COLD void sp_IntArray_clr_nil(sp_IntArray *a, sp_int pi);
 SP_NOINLINE SP_COLD sp_oint sp_IntArray_take_cold(sp_IntArray *a, sp_int pi, sp_int v);
 /* Issue #826/#832: empty pop/shift answer nil to match MRI; without the
    guard, `--a->len` wraps to -1 and reads past the buffer start. */
-static inline sp_oint sp_IntArray_pop_o(sp_IntArray*a){if (SP_UNLIKELY(!a)) sp_nil_recv("pop"); if (a->len<=0)return sp_oint_nil();if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_INT_ARRAY);return sp_oint_nil();}sp_int pi=a->start+--a->len;if(SP_UNLIKELY(a->nilbits))return sp_IntArray_take_cold(a,pi,a->data[pi]);return sp_oint_of(a->data[pi]);}
-static inline sp_oint sp_IntArray_shift_o(sp_IntArray*a){if (SP_UNLIKELY(!a)) sp_nil_recv("shift"); if (a->len<=0)return sp_oint_nil();if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_INT_ARRAY);return sp_oint_nil();}sp_int pi=a->start;a->start++;a->len--;if(SP_UNLIKELY(a->nilbits))return sp_IntArray_take_cold(a,pi,a->data[pi]);return sp_oint_of(a->data[pi]);}
+static inline sp_oint sp_IntArray_pop_o(sp_IntArray*a){if (SP_UNLIKELY(!a)) sp_nil_recv("pop"); if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_INT_ARRAY);return sp_oint_nil();}if (a->len<=0)return sp_oint_nil();sp_int pi=a->start+--a->len;if(SP_UNLIKELY(a->nilbits))return sp_IntArray_take_cold(a,pi,a->data[pi]);return sp_oint_of(a->data[pi]);}
+static inline sp_oint sp_IntArray_shift_o(sp_IntArray*a){if (SP_UNLIKELY(!a)) sp_nil_recv("shift"); if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_INT_ARRAY);return sp_oint_nil();}if (a->len<=0)return sp_oint_nil();sp_int pi=a->start;a->start++;a->len--;if(SP_UNLIKELY(a->nilbits))return sp_IntArray_take_cold(a,pi,a->data[pi]);return sp_oint_of(a->data[pi]);}
 static inline sp_int sp_IntArray_length(sp_IntArray*a){return a->len;}
 static inline sp_bool sp_IntArray_empty(sp_IntArray*a){return a->len==0;}
 /* `a[i]` where the read is proven in range and the element proven not nil:
@@ -320,12 +338,12 @@ SP_COLD sp_FloatArray *sp_FloatArray_new_nil(sp_int n);
 SP_NOINLINE SP_COLD void sp_FloatArray_clr_nil(sp_FloatArray *a, sp_int i);
 SP_NOINLINE SP_COLD sp_ofloat sp_FloatArray_take_cold(sp_FloatArray *a, sp_int i, sp_float v);
 /* CRuby answers nil for pop/shift on an empty array (#4288). */
-static inline sp_ofloat sp_FloatArray_pop_o(sp_FloatArray*a){if (SP_UNLIKELY(!a)) sp_nil_recv("pop"); if (a->len<=0)return sp_ofloat_nil();if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_FLT_ARRAY);return sp_ofloat_nil();}sp_int i=--a->len;if(SP_UNLIKELY(a->nilbits))return sp_FloatArray_take_cold(a,i,a->data[i]);return sp_ofloat_of(a->data[i]);}
+static inline sp_ofloat sp_FloatArray_pop_o(sp_FloatArray*a){if (SP_UNLIKELY(!a)) sp_nil_recv("pop"); if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_FLT_ARRAY);return sp_ofloat_nil();}if (a->len<=0)return sp_ofloat_nil();sp_int i=--a->len;if(SP_UNLIKELY(a->nilbits))return sp_FloatArray_take_cold(a,i,a->data[i]);return sp_ofloat_of(a->data[i]);}
 SP_NOINLINE SP_COLD sp_ofloat sp_FloatArray_shift_cold(sp_FloatArray *a);
-static inline sp_ofloat sp_FloatArray_shift_o(sp_FloatArray*a){if (SP_UNLIKELY(!a)) sp_nil_recv("shift"); if (a->len==0)return sp_ofloat_nil();if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_FLT_ARRAY);return sp_ofloat_nil();}if(SP_UNLIKELY(a->nilbits||a->head==INT32_MAX))return sp_FloatArray_shift_cold(a);sp_float v=a->data[0];a->data++;a->cap--;a->head++;a->len--;return sp_ofloat_of(v);}
+static inline sp_ofloat sp_FloatArray_shift_o(sp_FloatArray*a){if (SP_UNLIKELY(!a)) sp_nil_recv("shift"); if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_FLT_ARRAY);return sp_ofloat_nil();}if (a->len==0)return sp_ofloat_nil();if(SP_UNLIKELY(a->nilbits||a->head==INT32_MAX))return sp_FloatArray_shift_cold(a);sp_float v=a->data[0];a->data++;a->cap--;a->head++;a->len--;return sp_ofloat_of(v);}
 SP_NOINLINE SP_COLD sp_ofloat sp_FloatArray_delete_at_cold(sp_FloatArray *a, sp_int i);
 /* delete_at: nil out of range, as CRuby */
-static inline sp_ofloat sp_FloatArray_delete_at_o(sp_FloatArray*a,sp_int i){if (SP_UNLIKELY(!a)) sp_nil_recv("delete_at");if(i<0)i+=a->len;if(i<0||i>=a->len)return sp_ofloat_nil();if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_FLT_ARRAY);return sp_ofloat_nil();}if(SP_UNLIKELY(a->nilbits))return sp_FloatArray_delete_at_cold(a,i);sp_float v=a->data[i];for(sp_int j=i;j+1<a->len;j++)a->data[j]=a->data[j+1];a->len--;return sp_ofloat_of(v);}
+static inline sp_ofloat sp_FloatArray_delete_at_o(sp_FloatArray*a,sp_int i){if (SP_UNLIKELY(!a)) sp_nil_recv("delete_at");if(i<0)i+=a->len;if(i<0||i>=a->len)return sp_ofloat_nil();if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_FLT_ARRAY);return sp_ofloat_nil();}if(SP_UNLIKELY(a->nilbits))return sp_FloatArray_delete_at_cold(a,i);sp_float v=a->data[i];if(i+1<a->len)memmove(a->data+i,a->data+i+1,sizeof(sp_float)*(size_t)(a->len-1-i));a->len--;return sp_ofloat_of(v);}
 static inline sp_int sp_FloatArray_length(sp_FloatArray*a){return a->len;}
 static inline sp_bool sp_FloatArray_empty(sp_FloatArray*a){return a->len==0;}
 /* see sp_IntArray_get / _elem_nil / _oget */
@@ -479,14 +497,14 @@ SP_NOINLINE void sp_PtrArray_push_grow(sp_PtrArray *a);
 static inline void sp_PtrArray_push(sp_PtrArray*a,void*v){sp_gc_wb((void*)a); if(!a)return;if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_PTR_ARRAY);return;}sp_int l=SP_ARR_LEN_ONCE(a);if(l>=a->cap)sp_PtrArray_push_grow(a);a->data[l]=v;a->len=l+1;}
 /* Array#pop on a `<X>_ptr_array`. Returns NULL when empty (matches CRuby's
    nil for typed-element arrays since the slot can't carry nil). #520. */
-static inline void *sp_PtrArray_pop(sp_PtrArray*a){sp_gc_wb((void*)a); if(!a)return NULL;if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_PTR_ARRAY);return NULL;}if(a->len==0)return NULL;return a->data[--a->len];}
+static inline void *sp_PtrArray_pop(sp_PtrArray*a){if(!a)return NULL;if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_PTR_ARRAY);return NULL;}if(a->len==0)return NULL;return a->data[--a->len];}
 /* Array#shift and Array#clear on an object array, the partners of pop and
    delete_at: NULL for an empty array's nil. A frozen array is never narrowed
    to one (freeze is not an op the narrowing admits), so there is no frozen
    test. A shift is O(1): the array steps past its first element (head,
    sp_types.h). */
-static inline void *sp_PtrArray_shift(sp_PtrArray*a){sp_gc_wb((void*)a); if(!a)return NULL;if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_PTR_ARRAY);return NULL;}if(a->len==0)return NULL;void*v=a->data[0];if(SP_LIKELY(a->head<INT32_MAX)){a->data++;a->cap--;a->head++;a->len--;}else memmove(a->data,a->data+1,(size_t)(--a->len)*sizeof(void*));return v;}
-static inline sp_PtrArray *sp_PtrArray_clear(sp_PtrArray*a){sp_gc_wb((void*)a); if(!a)return a;if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_PTR_ARRAY);return a;}a->len=0;return a;}
+static inline void *sp_PtrArray_shift(sp_PtrArray*a){if(!a)return NULL;if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_PTR_ARRAY);return NULL;}if(a->len==0)return NULL;void*v=a->data[0];if(SP_LIKELY(a->head<INT32_MAX)){a->data++;a->cap--;a->head++;a->len--;}else memmove(a->data,a->data+1,(size_t)(--a->len)*sizeof(void*));return v;}
+static inline sp_PtrArray *sp_PtrArray_clear(sp_PtrArray*a){if(!a)return a;if(a->frozen){sp_raise_frozen_array_at(a, SP_BUILTIN_PTR_ARRAY);return a;}a->len=0;return a;}
 /* A pointer array boxed by reference (#4486): its elements are what the stamp
    says (sp_box_ptr_array_k), so an element read boxes a row as the typed
    array it is and an object as its own class, and a store takes exactly that

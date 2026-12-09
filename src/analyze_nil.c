@@ -89,6 +89,7 @@ typedef struct {
   NFStmtGuard *sg; int sg_cap, sg_n;
   int guarded;            /* the read just computed is not nil by a guard */
   int expr_depth;         /* >0 while inside nf_expr_uncached (blocks negative ememo commits) */
+  int elem_tainted;       /* nf_elem hit a VoMemo cycle/cap during this nf_expr call */
   VoWalk *elem_walk;      /* active nf_elem VoWalk for re-entrant nf_expr -> nf_elem calls */
   int elem_depth;         /* active nf_elem depth for re-entrant calls */
   int *elem_hit_cap;      /* active nf_elem root hit_cap pointer */
@@ -1148,6 +1149,23 @@ static int nf_elem_vp_special(VoWalk *w, const VpLeaf *leaf, int depth, void *ud
   return leaf->kind == VPK_GAVE_UP ? 1 : 0;
 }
 
+static int nf_elem_body(VoWalk *w, NF *f, int mb, int depth) {
+  if (mb < 0 || mb >= f->nt->count) return 0;
+  unsigned char em = f->ememo[mb];
+  if (em == 1) return 0;
+  if (em == 2) return 1;
+  VoMemo *m = vo_walk_memo(w);
+  VoFrame fr;
+  VoProbe pr = vo_pred_enter(m, vo_key_method(mb), depth, &fr);
+  if (pr != VOR_EXPLORE) return pr;
+  int r = vo_walk_node(w, mb, depth + 1);
+  r = vo_pred_leave(m, &fr, r);
+  unsigned char st = m->entries[fr.slot].state;
+  if (st == VOS_TRUE_COMPLETE) f->ememo[mb] = 2;
+  else if (st == VOS_FALSE_COMPLETE && f->expr_depth == 0) f->ememo[mb] = 1;
+  return r;
+}
+
 static VoAction nf_elem_node_body(VoWalk *w, int v, int depth, NfElemCtx *ctx) {
   NF *f = ctx->f;
   const NodeTable *nt = f->nt;
@@ -1203,7 +1221,7 @@ static VoAction nf_elem_node_body(VoWalk *w, int v, int depth, NfElemCtx *ctx) {
         an = ean;
       } else {
         int mb = f->c->scopes[pmi].body;
-        return (mb >= 0 && vo_walk_node(w, mb, depth + 1)) ? VO_STOP_1 : VO_STOP_0;
+        return (mb >= 0 && nf_elem_body(w, f, mb, depth)) ? VO_STOP_1 : VO_STOP_0;
       }
     }
     TyKind rt = r >= 0 ? comp_ntype(f->c, r) : TY_UNKNOWN;
@@ -1215,7 +1233,7 @@ static VoAction nf_elem_node_body(VoWalk *w, int v, int depth, NfElemCtx *ctx) {
     if (ek != BOPEL_MAP && ek != BOPEL_FLAT_MAP && !nf_elem_tracked(rt)) {
       if (pmi >= 0) {
         int mb = f->c->scopes[pmi].body;
-        return (mb >= 0 && vo_walk_node(w, mb, depth + 1)) ? VO_STOP_1 : VO_STOP_0;
+        return (mb >= 0 && nf_elem_body(w, f, mb, depth)) ? VO_STOP_1 : VO_STOP_0;
       }
       return VO_STOP_0;
     }
@@ -1238,7 +1256,7 @@ static VoAction nf_elem_node_body(VoWalk *w, int v, int depth, NfElemCtx *ctx) {
     }
     if (pmi >= 0) {
       int mb = f->c->scopes[pmi].body;
-      return (mb >= 0 && vo_walk_node(w, mb, depth + 1)) ? VO_STOP_1 : VO_STOP_0;
+      return (mb >= 0 && nf_elem_body(w, f, mb, depth)) ? VO_STOP_1 : VO_STOP_0;
     }
     if ((is_slice_alias(nm) && slice_read_call(f->c, v)) || mutated_array(f->c, v) != v)
       return vo_walk_node(w, r, depth + 1) ? VO_STOP_1 : VO_STOP_0;
@@ -1296,6 +1314,7 @@ static int nf_elem(NF *f, int v, int depth) {
      and when no depth cap was hit. */
   if (r) f->ememo[v] = 2;
   else if (!ctx.hit_cap && f->expr_depth == 0) f->ememo[v] = 1;
+  if (ctx.hit_cap && f->expr_depth > 0) f->elem_tainted = 1;
   return r ? NFW_ELEM_NIL : 0;
 }
 
@@ -1541,21 +1560,38 @@ static unsigned char nf_code(int why, int guarded) {
 static int nf_expr(NF *f, int v) {
   if (v < 0 || v >= f->nt->count) return NFW_OPAQUE;
   unsigned char m = f->memo[v];
-  if (m == NF_BUSY) return NFW_OPAQUE;   /* met again while computed: may be nil */
+  if (m == NF_BUSY) {
+    if (f->elem_walk) {
+      vo_pred_note_cap(vo_walk_memo(f->elem_walk));
+      f->elem_tainted = 1;
+    }
+    return NFW_OPAQUE;   /* met again while computed: may be nil */
+  }
   if (m) return (m & 3) == NF_MAY_NIL ? m >> 2 : NFW_NONE;
   f->memo[v] = NF_BUSY;
   int sv = f->guarded;
+  int sv_tainted = f->elem_tainted;
   f->guarded = 0;
+  f->elem_tainted = 0;
 #ifdef SP_EMIT_TRACE
   emit_trace_ask(f->c, v, 'n', f->round, NULL);
 #endif
   f->expr_depth++;
   int r = nf_expr_uncached(f, v);
   f->expr_depth--;
-  f->memo[v] = nf_code(r, f->guarded);
+  VoMemo *em = f->elem_walk ? vo_walk_memo(f->elem_walk) : NULL;
+  int tainted = f->elem_tainted || (em && (em->cur_cyc_min < em->active_depth || em->cur_hit_cap));
+  if (tainted) {
+    /* Do not commit an answer that depended on an optimistic nf_elem cycle or
+       depth cap; doing so would poison later nf_elem_body lookups via f->memo. */
+    f->memo[v] = 0;
+  } else {
+    f->memo[v] = nf_code(r, f->guarded);
 #ifdef SP_EMIT_TRACE
-  emit_trace_fact(f->c, v, 'n', 0, f->memo[v]);
+    emit_trace_fact(f->c, v, 'n', 0, f->memo[v]);
 #endif
+  }
+  f->elem_tainted = sv_tainted || tainted;
   f->guarded = sv;
   return r;
 }
@@ -2261,16 +2297,33 @@ void an_nil_facts(Compiler *c) {
     nf_returns(&f, rets, nrets);
     if (!f.changed) break;
   }
-  /* the node facts, from the settled slots */
+  /* the element facts first, from the settled slots, so f.ememo is populated
+     for cyclic arrays before the final nf_expr sweep */
   memset(f.memo, 0, (size_t)nt->count + 1);
   memset(f.ememo, 0, (size_t)nt->count + 1);
   f.round++;
-  for (int id = 0; id < nt->count; id++) (void)nf_expr(&f, id);
-  /* the element facts, from the same settled slots */
   free(c->nil_elem_fact);
   c->nil_elem_fact = sp_xcalloc((size_t)nt->count + 1, 1);
   for (int id = 0; id < nt->count; id++)
     if (nf_elem_tracked(comp_ntype(c, id))) c->nil_elem_fact[id] = (unsigned char)(nf_elem(&f, id, 0) != 0);
+  /* the node facts, from the same settled slots; keep any still-tainted
+     (e.g. depth-capped) node's result off f.memo during the sweep and publish
+     its conservative join nf_or(r, NFW_ELEM_NIL) afterward so written nil
+     reasons are preserved for cplan_nil_written instead of collapsing to
+     NFW_OPAQUE. */
+  unsigned char *tainted_fact = NULL;
+  for (int id = 0; id < nt->count; id++) {
+    int r = nf_expr(&f, id);
+    if (f.memo[id] == 0) {
+      if (!tainted_fact) tainted_fact = sp_xcalloc((size_t)nt->count + 1, 1);
+      tainted_fact[id] = nf_code(nf_or(r, NFW_ELEM_NIL), 0);
+    }
+  }
+  if (tainted_fact) {
+    for (int id = 0; id < nt->count; id++)
+      if (f.memo[id] == 0) f.memo[id] = tainted_fact[id];
+    free(tainted_fact);
+  }
   free(c->nil_fact);
   c->nil_fact = f.memo;
   c->nil_fact_n = nt->count;

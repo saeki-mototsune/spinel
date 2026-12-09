@@ -523,6 +523,9 @@ static FxClass *fx_singleton_of(sp_RbVal v, int create) {
     for (sp_int i = 0; i + 1 < fx_singletons->len; i += 2)
       if (fx_singletons->data[i].v.p == v.v.p) return fx_class_value(fx_singletons->data[i + 1]);
   if (!create) return NULL;
+  /* the String of a literal, or of `-s`, is the object of each literal of
+     its text */
+  if (fx_str_interned(v)) sp_raise_cls("TypeError", "can't define singleton");
   SP_GC_ROOT_RBVAL(v);
   FxClass *base = fx_class_of(v);
   FxClass *k = fx_class_new(NULL, 0, base, base);
@@ -1561,6 +1564,16 @@ static sp_RbVal fx_ivar_holder(sp_RbVal self) {
   return holder;
 }
 
+/* Whether the exception e has a hidden object. A read makes none, so an
+   exception that the walker never gave an ivar is not kept by the table. */
+static int fx_exc_has_holder(const void *e) {
+  for (sp_int i = 0; fx_class_ivars && i + 1 < fx_class_ivars->len; i += 2) {
+    sp_RbVal k = fx_class_ivars->data[i];
+    if (k.tag == SP_TAG_OBJ && k.cls_id == SP_BUILTIN_EXCEPTION && k.v.p == e) return 1;
+  }
+  return 0;
+}
+
 /* ---- the ivars of an object of the kernel ----
 
    spinel writes a table for the default inspect into the kernel
@@ -2004,6 +2017,7 @@ static void fx_hook_mark(void) {
   if (L.bt) sp_gc_mark(L.bt);
   sp_mark_rbval(fx_argf.file);
   sp_mark_rbval(fx_argf.name);
+  fx_lit_mark();
   fx_ffi_mark();
 }
 

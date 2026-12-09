@@ -10,6 +10,7 @@
 #include "builtin_ops.h"
 #include "codegen_poly.h"
 #include "value_pos.h"
+#include "value_origin.h"
 #include "call_plan.h"
 #include "implicit_calls.h"
 #include "holder.h"
@@ -932,6 +933,9 @@ void comp_free(Compiler *c) {
   free(c->ctr_site_why_scope); free(c->ctr_site_why_node);
   free(c->oa_walked_node);
   free(c->oa_walked_kind);
+  free(c->arr_want_ptr_ids);
+  free(c->oa_buf.read_slot); free(c->oa_buf.call_ret);
+  free(c->oa_buf.claimed); free(c->oa_buf.flags);
   free(c->lvw.head); free(c->lvw.next);
   free(c->lvws.head); free(c->lvws.next);
   free(c->kind_ix.head); free(c->kind_ix.tail); free(c->kind_ix.next);
@@ -1431,77 +1435,114 @@ static int local_range_held(Compiler *c, int node) {
    with an element that may be one, a local written such a literal in its
    scope, or a rest parameter a call passed one (range_held) -- a builtin's
    Method wrapper's rest takes the Method's calls, which no site shows, so
-   any argument. The walk through the locals' writes is bounded: a local
-   written an Array of its own elements would loop. */
-static int g_range_src_depth = 0;
-static int array_src_holds_range(Compiler *c, int recv) {
+   any argument. Memoized on VoWalk's VOK_ELEM / VOK_LOCAL keys so a local
+   written an Array of its own elements terminates cleanly. */
+static int array_src_holds_range(VoWalk *w, Compiler *c, int recv, int depth) {
   const NodeTable *nt = c->nt;
-  if (recv < 0 || g_range_src_depth > 4) return 0;
-  int r = 0;
-  g_range_src_depth++;
-  if (nt_kind(nt, recv) == NK_ArrayNode) {
-    int ne = 0; const int *el = nt_arr(nt, recv, "elements", &ne);
+  if (recv < 0 || recv >= nt->count) return 0;
+  NodeKind rk = nt_kind(nt, recv);
+  if (rk == NK_ArrayNode) {
+    VoFrame fr;
+    VoProbe pr = vo_pred_enter(vo_walk_memo(w), vo_key_elem(recv, 0), depth, &fr);
+    if (pr != VOR_EXPLORE) return (int)pr;
+    int r = 0, ne = 0;
+    const int *el = nt_arr(nt, recv, "elements", &ne);
     for (int k = 0; k < ne && !r; k++)
-      r = nt_kind(nt, el[k]) != NK_SplatNode && value_may_be_range(c, el[k]);
+      r = nt_kind(nt, el[k]) != NK_SplatNode && vo_walk_node(w, el[k], depth + 1);
+    return vo_pred_leave(vo_walk_memo(w), &fr, r);
   }
-  else if (nt_kind(nt, recv) == NK_LocalVariableReadNode) {
+  if (rk == NK_LocalVariableReadNode) {
     const char *vn = nt_str(nt, recv, "name");
-    Scope *sc = comp_scope_of(c, recv);
-    if (vn && sc && comp_scope_rest_param_is(sc, vn)) {
+    Scope *sc = vn ? comp_scope_of(c, recv) : NULL;
+    if (!vn || !sc) return 0;
+    if (comp_scope_rest_param_is(sc, vn)) {
       LocalVar *lv = scope_local(sc, vn);
-      r = bam_is_wrapper(c, sc->idx) || (lv && lv->range_held);
+      if (bam_is_wrapper(c, sc->idx) || (lv && lv->range_held)) return 1;
     }
-    for (int w = vn && sc ? an_local_writes_named_first(c, vn) : -1; w >= 0 && !r; w = an_local_writes_named_next(w)) {
-      const char *wn = nt_str(nt, w, "name");
-      int v = nt_ref(nt, w, "value");
-      r = comp_scope_of(c, w) == sc && wn && sp_streq(wn, vn) && v >= 0 &&
-          nt_kind(nt, v) == NK_ArrayNode && array_src_holds_range(c, v);
+    int si = (int)(sc - c->scopes);
+    VoFrame fr;
+    VoProbe pr = vo_pred_enter(vo_walk_memo(w), vo_key_local(si, vn), depth, &fr);
+    if (pr != VOR_EXPLORE) return (int)pr;
+    int r = 0;
+    for (int wi = comp_lvw_first_sc(c, si, vn); wi >= 0 && !r; wi = comp_lvw_next_sc(c, wi)) {
+      if (nt_kind(nt, wi) != NK_LocalVariableWriteNode || comp_scope_of(c, wi) != sc) continue;
+      const char *wn = nt_str(nt, wi, "name");
+      int v = nt_ref(nt, wi, "value");
+      if (wn && sp_streq(wn, vn) && v >= 0 && nt_kind(nt, v) == NK_ArrayNode &&
+          array_src_holds_range(w, c, v, depth + 1))
+        r = 1;
     }
+    return vo_pred_leave(vo_walk_memo(w), &fr, r);
   }
-  g_range_src_depth--;
-  return r;
+  return 0;
 }
 
-/* One value position of a value that may be a Range: a Range-typed value, a
-   read of a slot one was written into, a Range literal, a call of a method
-   whose value can be one (Scope.ret_range), or an element read out of an
-   Array that may hold one (array_src_holds_range: `[1..2, "s"][i]`, and the
-   element a splat spreads into a call, read as `r[k]` out of the rest). A
-   walk that gave up, which a tree cannot cause, may be one. */
-static int range_value_arm(const VpLeaf *leaf, void *ud) {
+static int range_vp_special(VoWalk *w, const VpLeaf *leaf, int depth, void *ud) {
+  (void)w; (void)depth; (void)ud;
+  return leaf->kind == VPK_GAVE_UP ? 1 : 0;
+}
+
+static VoAction range_value_node(VoWalk *w, int node, int depth, void *ud) {
   Compiler *c = ud;
   const NodeTable *nt = c->nt;
-  if (leaf->kind == VPK_GAVE_UP) return 1;
-  if (leaf->kind != VPK_EXPR) return 0;
-  int node = leaf->node;
   /* (an instance of a Range subclass is a Range) */
-  if (comp_ntype(c, node) == TY_RANGE || comp_ty_is_rangesub(c, comp_ntype(c, node))) return 1;
+  TyKind nt_t = comp_ntype(c, node);
+  if (nt_t == TY_RANGE || comp_ty_is_rangesub(c, nt_t)) return VO_STOP_1;
   switch (nt_kind(nt, node)) {
-  case NK_LocalVariableReadNode: return local_range_held(c, node);
-  case NK_RangeNode: return 1;
+  case NK_LocalVariableReadNode:
+    return local_range_held(c, node) ? VO_STOP_1 : VO_STOP_0;
+  case NK_RangeNode:
+    return VO_STOP_1;
   case NK_CallNode: {
     const char *nm = nt_str(nt, node, "name");
     int recv = nt_ref(nt, node, "receiver"), mi = -1;
     static const char *const elem_rd[] = { "[]", "at", "fetch", "first", "last", "sample", NULL };
-    if (recv >= 0 && nm && str_in(nm, elem_rd) && array_src_holds_range(c, recv)) return 1;
+    if (recv >= 0 && nm && str_in(nm, elem_rd) && array_src_holds_range(w, c, recv, depth + 1))
+      return VO_STOP_1;
     if (recv < 0 || nt_kind(nt, recv) == NK_SelfNode) mi = comp_self_call_mi(c, node, nm);
     else if (ty_is_object(comp_ntype(c, recv))) mi = call_target(c, node, ty_object_class(comp_ntype(c, recv)), nm, 0, NULL);
-    return mi >= 0 && mi < c->nscopes && c->scopes[mi].ret_range;
+    return (mi >= 0 && mi < c->nscopes && c->scopes[mi].ret_range) ? VO_STOP_1 : VO_STOP_0;
   }
-  default: return 0;
+  default:
+    return VO_CONT;
   }
 }
 
 /* Can node's value be a Range, by its form: a Range-typed value, a read of
    a slot one was written into, an arm of a conditional, or a call of a
-   method whose value can be one (Scope.ret_range)? Read through the
-   iterator with every shape (if, unless, case, case/in, begin, the rescue
-   modifier and `||`/`&&`, both sides), which has no limit on the length of an
-   `elsif` ladder or of a chain of `||`. */
+   method whose value can be one (Scope.ret_range)? Read through VoWalk
+   with every VP shape (if, unless, case, case/in, begin, the rescue
+   modifier and `||`/`&&`, both sides). */
 int value_may_be_range(Compiler *c, int node) {
-  if (node < 0) return 0;
-  if (comp_ntype(c, node) == TY_RANGE || comp_ty_is_rangesub(c, comp_ntype(c, node))) return 1;
-  return for_each_value_position(c->nt, node, VP_AND_LEFT | VPS_ALL, range_value_arm, c);
+  const NodeTable *nt = c->nt;
+  if (node < 0 || node >= nt->count) return 0;
+  TyKind t = comp_ntype(c, node);
+  if (t == TY_RANGE || comp_ty_is_rangesub(c, t)) return 1;
+  switch (nt_kind(nt, node)) {
+  case NK_RangeNode:
+    return 1;
+  case NK_LocalVariableReadNode:
+    return local_range_held(c, node);
+  case NK_IntegerNode: case NK_FloatNode: case NK_StringNode: case NK_InterpolatedStringNode:
+  case NK_SymbolNode: case NK_InterpolatedSymbolNode: case NK_NilNode: case NK_TrueNode:
+  case NK_FalseNode: case NK_ArrayNode: case NK_HashNode: case NK_SelfNode:
+  case NK_ConstantReadNode: case NK_ConstantPathNode: case NK_InstanceVariableReadNode:
+  case NK_ClassVariableReadNode: case NK_GlobalVariableReadNode:
+    return 0;
+  default:
+    break;
+  }
+  VoConfig cfg = {
+    .flags = VO_FOLLOW_VP | VO_VP_AND_LEFT,
+    .max_depth = 16,
+    .is_pred = 1,
+    .absorb = 1,
+    .capped_val = 1,
+    .cycle_val = 0,
+    .on_node = range_value_node,
+    .on_vp_special = range_vp_special
+  };
+  return vo_walk_run(c, &cfg, node, c);
 }
 
 int index_may_be_range(Compiler *c, int node) {
@@ -1808,6 +1849,7 @@ void comp_class_rename(Compiler *c, int i, const char *name) {
   ci->core_slot = nested_leaf ? -1 : (short)builtin_core_class_slot(name);
   comp_class_path_moved_at(i);
   comp_touch_class(i);
+  c->node_class_sets++;
   comp_node_class_invalidate(c);
 }
 
@@ -4913,6 +4955,19 @@ static int subclass_answers(Compiler *c, int class_id, const char *name, int bui
   return ans;
 }
 int comp_subclass_answers(Compiler *c, int class_id, const char *name) { return subclass_answers(c, class_id, name, 0); }
+/* Does a builtin answer name, called with a receiver, on class cid's
+   chain: the builtin class the chain stands on (a Hash, an Array or a
+   String subclass's) or one above it, Kernel's public methods too (`tap`,
+   `then`), or a builtin module the chain includes? A private one
+   (Kernel's `select`, `format`) answers no such call: CRuby raises
+   NoMethodError for it, as for a name nothing has. An unknown root
+   answers, so a caller that acts on "nothing answers" does not. */
+int comp_chain_builtin_answers(Compiler *c, int cid, const char *name) {
+  const char *root = comp_super_builtin_root(c, cid, NULL);
+  if (!root) return 1;
+  if (builtin_answers_ahead_of(root, name, NULL) && core_method_vis(root, name, 1, NULL) != 4) return 1;
+  return comp_chain_core_answers(c, cid, name);
+}
 int comp_built_subclass_answers(Compiler *c, int class_id, const char *name) { return subclass_answers(c, class_id, name, 1); }
 int comp_writer_in_chain(Compiler *c, int class_id, const char *name, int *def_class) {
   if (g_method_table_check) mtab_read(c, MT_WRITER_IN_CHAIN, class_id, MTS_INST, name);
@@ -5152,7 +5207,7 @@ int comp_comparable_reaches(Compiler *c, int cid) {
    conditions that vary per call (ctor_reachable, an_builtin_only, native arity)
    stay with the consumer. A native class is always listed: its answer depends
    on the call's arity, which the consumer checks. */
-struct pc_entry { char *name; PolyCand *cands; unsigned char *overridden; int n; int fi; unsigned char sg; struct pc_entry *next; };
+struct pc_entry { char *name; PolyCand *cands; unsigned char *overridden; int n; int fi; unsigned char sg; int gkey; int *gpf; struct pc_entry *next; };
 #define PC_BUCKETS 4096
 static struct pc_entry *pc_tab[PC_BUCKETS];
 static struct pc_entry *cc_tab[PC_BUCKETS];   /* class methods: comp_cmethod_candidates */
@@ -5177,8 +5232,9 @@ void comp_poly_candidates_reset(void) {
     for (struct pc_entry *e = cc_tab[b]; e; ) { struct pc_entry *nx = e->next; e->next = pc_retired; pc_retired = e; e = nx; }
     cc_tab[b] = NULL;
   }
-  for (struct pc_entry *e = pc_retired; e; ) { struct pc_entry *nx = e->next; free(e->name); free(e->cands); free(e->overridden); free(e); e = nx; }
+  for (struct pc_entry *e = pc_retired; e; ) { struct pc_entry *nx = e->next; free(e->name); free(e->cands); free(e->overridden); free(e->gpf); free(e); e = nx; }
   pc_retired = NULL;
+  imemo_group_reset();
 }
 /* The index of where a name can be answered, for the candidate build and for a class's chain names: each name by the
    classes that own a scope, a reader or an alias of it, and each class by the scopes it owns (top-level scopes under
@@ -5330,12 +5386,34 @@ static struct pc_entry *pc_memo(Compiler *c, const char *name) {
   e->next = pc_tab[b]; pc_tab[b] = e;
   return e;
 }
+unsigned long comp_pc_group_ver(const void *ent) {
+  const struct pc_entry *e = ent;
+  unsigned long v = 0;
+  for (int i = 0; i < e->n; i++) {
+    const PolyCand *p = &e->cands[i];
+    unsigned long w = p->cls >= 0 && p->cls < comp_class_ver_cap ? comp_class_ver[p->cls] : comp_global_ver;
+    if (w > v) v = w;
+    if (p->mi >= 0) { w = p->mi < comp_scope_ver_cap ? comp_scope_ver[p->mi] : comp_global_ver; if (w > v) v = w; }
+    if (p->rdcls >= 0) { w = p->rdcls < comp_class_ver_cap ? comp_class_ver[p->rdcls] : comp_global_ver; if (w > v) v = w; }
+    int pf = e->gpf ? e->gpf[i] : -1;
+    if (pf >= 0) { w = pf < comp_scope_ver_cap ? comp_scope_ver[pf] : comp_global_ver; if (w > v) v = w; }
+  }
+  return v;
+}
+/* the proc-form clones the candidates run without a block, found once for the group's version */
+static void pc_group_note_pf(Compiler *c, struct pc_entry *e) {
+  int on = imemo_dep_on;
+  imemo_dep_on = 0;   /* (the lookup's own reads are no answer's: the clone is noted through the group) */
+  e->gpf = sp_xmalloc(sizeof(int) * (size_t)(e->n > 0 ? e->n : 1));
+  for (int i = 0; i < e->n; i++) e->gpf[i] = e->cands[i].mi >= 0 ? comp_scope_pf_clone(c, &c->scopes[e->cands[i].mi]) : -1;
+  imemo_dep_on = on;
+}
 const PolyCand *comp_poly_candidates(Compiler *c, const char *name, int *n) {
   if (!name) { *n = 0; return NULL; }
-  IMEMO_DEP_GLOBAL();   /* (the candidates are read over every class) */
   mtab_enter(c);
   struct pc_entry *e = pc_memo(c, name);
-  if (!e || mv_n) {
+  int kept = e && !mv_n;
+  if (!kept) {
     /* scope shape may still change: answer fresh, and keep nothing */
     e = sp_xcalloc(1, sizeof *e);
     pc_build(c, name, &e->cands, &e->n);
@@ -5343,6 +5421,12 @@ const PolyCand *comp_poly_candidates(Compiler *c, const char *name, int *n) {
   }
   else if (e->n < 0) pc_build(c, name, &e->cands, &e->n);
   mtab_leave(c);
+  /* (not each candidate's scope: most lists run past IMEMO_DEPS_MAX) */
+  if (imemo_dep_on) {
+    if (kept && !e->gkey) { pc_group_note_pf(c, e); e->gkey = imemo_group_key(e); }
+    if (kept && e->gkey > 0) imemo_dep_group(e->gkey);
+    else imemo_dep_global();   /* (the candidates are read over every class) */
+  }
   *n = e->n; return e->cands;
 }
 
@@ -5786,7 +5870,8 @@ static void cc_build(Compiler *c, const char *name, PolyCand **out, int *n_out) 
 }
 const PolyCand *comp_cmethod_candidates(Compiler *c, const char *name, int *n) {
   if (!name) { *n = 0; return NULL; }
-  IMEMO_DEP_GLOBAL();   /* (the candidates are read over every class) */
+  /* (not the program: where the memo keeps the list, its stamps are all the list depends on, and a program-wide answer died with every write) */
+  if (sm_frozen && !mv_n) IMEMO_DEP_STRUCT(); else IMEMO_DEP_GLOBAL();
   mtab_enter(c);
   struct pc_entry *e = NULL;
   if (!sm_frozen) {
@@ -5820,6 +5905,8 @@ const PolyCand *comp_cmethod_candidates(Compiler *c, const char *name, int *n) {
     }
   }
   mtab_leave(c);
+  /* (each candidate's own scope too: its callers read the method's answer off it without a lookup) */
+  if (imemo_dep_on && sm_frozen && !mv_n) for (int i = 0; i < e->n; i++) imemo_dep_scope(e->cands[i].mi);
   *n = e->n; return e->cands;
 }
 
@@ -6645,10 +6732,12 @@ int comp_kind_next(const Compiler *c, int id) {
    keeps its NameError rather than a silent wrong answer. Syntax only, over the
    whole node table (a required package's source too), so it is asked once per
    version of the table and again when the table grows: BGS_OWN for the
-   program's own gets or $_, BGS_BLANK for a BasicObject named. */
-enum { BGS_OWN = 1, BGS_BLANK = 2 };
+   program's own gets, BGS_LAST for its $_, BGS_BLANK for a BasicObject
+   named. A call that is Kernel's whatever self is (`Kernel.gets`, its
+   receiver dropped: kernel_recv) is asked for $_ alone. */
+enum { BGS_OWN = 1, BGS_BLANK = 2, BGS_LAST = 4 };
 static int bare_gets_scan(const Compiler *c, const NodeTable *nt) {
-  int blank = 0;
+  int found = 0;
   for (int i = 0; i < nt->count; i++) {
     NodeKind ty_k = nt_kind(nt, i);
     if (ty_k == NK_NONE) continue;
@@ -6665,10 +6754,10 @@ static int bare_gets_scan(const Compiler *c, const NodeTable *nt) {
       v = nt_str(nt, i, "content");
       if (!v) v = nt_str(nt, i, "unescaped");
     }
-    else if (ty_k == NK_InterpolatedSymbolNode) return BGS_OWN;
+    else if (ty_k == NK_InterpolatedSymbolNode) return BGS_OWN | BGS_LAST;   /* (may spell either) */
     else if (nt_is_const_ref_kind(ty_k)) {
       const char *cn = key_name(c, i);
-      if (cn && sp_streq(cn, "BasicObject")) blank = BGS_BLANK;
+      if (cn && sp_streq(cn, "BasicObject")) found |= BGS_BLANK;
     }
     else if (ty_k == NK_CallNode) {
       const char *cn = nt_str(nt, i, "name");
@@ -6676,7 +6765,7 @@ static int bare_gets_scan(const Compiler *c, const NodeTable *nt) {
       int splats_only = 1;
       for (int k = 0; k < ac; k++)
         if (nt_kind(nt, av[k]) != NK_SplatNode) splats_only = 0;
-      if (cn && sp_streq(cn, "print") && splats_only) return BGS_OWN;
+      if (cn && sp_streq(cn, "print") && splats_only) found |= BGS_LAST;
       /* `~re` is Regexp#~, a match against $_. `~5`, `~x` and `~self` are
          Integer#~ (builtins/integer.rb spells the last in bit_length, so any
          program that requires securerandom has one), and a bare gets beside
@@ -6685,14 +6774,15 @@ static int bare_gets_scan(const Compiler *c, const NodeTable *nt) {
       if (cn && sp_streq(cn, "~") && ac == 0) {
         int rcv = nt_ref(nt, i, "receiver");
         if (rcv < 0 || nt_kind(nt, rcv) == NK_RegularExpressionNode ||
-            nt_kind(nt, rcv) == NK_InterpolatedRegularExpressionNode) return BGS_OWN;
+            nt_kind(nt, rcv) == NK_InterpolatedRegularExpressionNode) found |= BGS_LAST;
       }
     }
-    if (v && (sp_streq(v, "gets") || sp_streq(v, "print"))) return BGS_OWN;
+    if (v && sp_streq(v, "gets")) found |= BGS_OWN;
+    if (v && sp_streq(v, "print")) found |= BGS_LAST;
   }
-  return blank;
+  return found;
 }
-int comp_bare_gets_is_argf(Compiler *c, int kernel_self) {
+static int bare_gets_facts(Compiler *c) {
   static const NodeTable *memo_nt = NULL;
   static unsigned memo_ver = 0;
   static int memo_count = -1, memo_ans = 0;
@@ -6700,7 +6790,16 @@ int comp_bare_gets_is_argf(Compiler *c, int kernel_self) {
     memo_nt = c->nt; memo_ver = c->nt->version; memo_count = c->nt->count;
     memo_ans = bare_gets_scan(c, c->nt);
   }
-  return !(memo_ans & BGS_OWN) && (kernel_self || !(memo_ans & BGS_BLANK));
+  return memo_ans;
+}
+/* Does the program read $_ as bare_gets_scan asks, so that no gets of
+   Kernel's is compiled in it? */
+int comp_gets_reads_last(Compiler *c) { return (bare_gets_facts(c) & BGS_LAST) != 0; }
+int comp_bare_gets_is_argf(Compiler *c, int id, int kernel_self) {
+  int facts = bare_gets_facts(c);
+  if (facts & BGS_LAST) return 0;
+  if (nt_ref(c->nt, id, "receiver") < 0 && nt_int(c->nt, id, "kernel_recv", 0)) return 1;
+  return !(facts & BGS_OWN) && (kernel_self || !(facts & BGS_BLANK));
 }
 
 static int comp_method_index_direct(Compiler *c, const char *name);
@@ -7444,10 +7543,11 @@ int comp_has_send_behind(const Compiler *c) {
 }
 void comp_scope_set_shadow(Compiler *c, int si, int kind, const char *user) {
   Scope *s = &c->scopes[si];
+  char *nu = sp_xstrdup(user);   /* (user may be the old name itself) */
   free(s->shadow_user);
+  s->shadow_user = nu;
   s->shadow = (unsigned char)kind;
-  comp_touch_scope_shape(c, si);
-  s->shadow_user = sp_xstrdup(user);
+  comp_touch_scope_shape(c, si);   /* (re-enters the scope under its shadow_user: the new one) */
   comp_scope_note_name(c, si);
   for (int i = 0; i < c->nshadow_copies; i++)
     if (c->shadow_copies[i] == si) return;
@@ -7964,9 +8064,7 @@ const char *comp_class_base_display_fn(Compiler *c) {
    none. The call plan answers it at node
    site, the class constant a puts prints; -1 for the table behind the run-time
    dispatcher, which no call stands behind. */
-int cls_user_display_mi(Compiler *c, int site, int k, const char *nm) {
-  if (k < 0 || k >= c->nclasses || is_builtin_reopen(c->classes[k].name)) return -1;
-  int mi = cplan_implied_target(c, ic_operand_host(c, site), site, k, nm, CT_CMETHOD, NULL);
+static int cls_display_mi_ok(Compiler *c, int mi, const char *nm) {
   if (mi < 0) return -1;
   const Scope *s = &c->scopes[mi];
   if (!s->reachable || s->yields) return -1;
@@ -7974,9 +8072,20 @@ int cls_user_display_mi(Compiler *c, int site, int k, const char *nm) {
     return -1;
   return mi;
 }
+int cls_user_display_mi(Compiler *c, int site, int k, const char *nm) {
+  if (k < 0 || k >= c->nclasses || is_builtin_reopen(c->classes[k].name)) return -1;
+  return cls_display_mi_ok(c, cplan_implied_target(c, ic_operand_host(c, site), site, k, nm, CT_CMETHOD, NULL), nm);
+}
+/* ...the method a builtin class or module value displays by (sp_class_user_to_s and the like): the reopened Class's
+   own instance method (cls 1), or the reopened Module's (cls 0), as their copies run on it (reopen_copy_cmethod) */
+int cls_reopen_display_mi(Compiler *c, int cls, const char *nm) {
+  int k = cls ? comp_core_class(c, CORE_CLASS_REOPEN) : module_reopen_class(c);
+  int mi = cls_display_mi_ok(c, reopen_copy_cmethod(c, -1, k, nm, 1), nm);
+  return mi >= 0 && cmethod_takes_self_cls(c, &c->scopes[mi]) ? mi : -1;
+}
 int prog_has_cls_user_display(Compiler *c, const char *nm) {
   for (int k = 0; k < c->nclasses; k++) if (cls_user_display_mi(c, -1, k, nm) >= 0) return 1;
-  return 0;
+  return cls_reopen_display_mi(c, 1, nm) >= 0 || cls_reopen_display_mi(c, 0, nm) >= 0;
 }
 /* ... and for to_s, the table behind the program's own class method to_s */
 const char *comp_class_display_fn(Compiler *c) {

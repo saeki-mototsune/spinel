@@ -893,6 +893,21 @@ int hc_iob_read(Compiler *c, int id);
    hc_iob_write: the call is a literal-typed set_value the cache writes */
 int hc_iobuf_w(Compiler *c, int recv, char *d, char *w, size_t cap);
 int hc_iob_write(Compiler *c, int id);
+/* A builtin read by its shape alone, what the header cache admits as one
+   (hc_builtin_call_ok): an Integer's or Float's own conversion or predicate
+   (to_i, abs, zero?, ...), a String's getbyte at an Integer or its bytesize,
+   an IO::Buffer's inline get_value (hc_iob_read), a Math function. Its
+   builtin runs no code and changes nothing; whether the call reaches that
+   builtin is not asked. */
+int builtin_pure_read_shape(Compiler *c, int id);
+/* ...and the call does reach it, so it runs no code of the program's: no
+   method of the program's answers the name (the call's plan, a def in the
+   receiver's class or above it, a module put ahead of one), the receiver
+   cannot be nil (nil's NoMethodError can reach a method_missing), and every
+   operand is a plain Integer or Float, which no to_int or coerce converts.
+   It may still raise or build a Bignum. What the operand-order record takes
+   as a call that cannot reassign state (order_call_runs_no_code). */
+int builtin_read_runs_no_code(Compiler *c, int id);
 /* the chunks an Integer#times loop of IO::Buffer elements runs ahead of its
    `for`, which runs from *start to *bound (src/codegen_stmt.c) */
 int hv_emit(Compiler *c, int id, const char *count, Buf *b, int indent, char *start, char *bound, size_t cap);
@@ -905,6 +920,7 @@ int hc_array_nilfree(Compiler *c, int recv, int guard, char *d, char *n, size_t 
    cached loop can see through; always 0 in the other modes */
 int hc_promoted_int(Compiler *c, int n);
 const char *hc_mark(void);
+void hc_after_stmt(Compiler *c, int id, Buf *b, int indent);   /* a push statement in a region reads the headers again */
 /* recv is read in the loop being emitted the way hc_array caches it: no
    code runs between two of its reads in one pass, so they agree */
 int hc_recv_cached(Compiler *c, int recv);
@@ -1051,6 +1067,13 @@ void emit_reopen_self_boxed(Compiler *c, Scope *s, Buf *b);
 const char *emit_cmethod_self_cls_arg(Compiler *c, int mi, int recv_cls, const char *recv_val, Buf *b);
 /* (cls: the class value the call is on, its receiving class: emit_cmethod_self_cls_arg) */
 int emit_class_cmethod_eqq(Compiler *c, int ci, const char *subj, TyKind pt, int node, int boxed, const char *cls, Buf *b);
+/* Does the boxed operator hook's arm for user method scope `mi` (an `==`,
+   emit_user_op_dispatch) call it with every value a subject of type `pt`
+   holds? 0 when the hook has no arm for it or its argument guard turns
+   some of them away (an object parameter's exact class id, a parameter
+   type with no boxed form, a nil where `may_nil` says the subject may be
+   nil). (codegen.c) */
+int user_op_arm_takes(Compiler *c, int mi, TyKind pt, int may_nil);
 const char *cmethod_cls_token(Compiler *c, Scope *encl);
 const char *cmethod_self_cls(Compiler *c, Scope *encl);
 Scope *open_default_method(void);
@@ -1618,6 +1641,7 @@ int emit_poly_concat_splat(Compiler *c, int t, int splat, Buf *b);   /* `*x` int
 void emit_recv_rooted(Compiler *c, int recv, int t, const char *rootm, Buf *b);
 int  push_recv_in_slot(Compiler *c, int recv, int argc, const int *argv, TyKind art);
 void emit_rat_coerce(Compiler *c, int node, Buf *b);
+void emit_rat_arith_operand(Compiler *c, int node, Buf *b);   /* codegen_call.c: a Rational arithmetic operand, nil the TypeError of coerce */
 void emit_super(Compiler *c, int id, Buf *b);
 int  emit_super_inline(Compiler *c, int id, Buf *b, int indent, int as_expr);
 void emit_callee_block_arg(Compiler *c, int id, const Scope *m, Buf *b);
@@ -1902,7 +1926,7 @@ void emit_inlined_local_decl(Compiler *c, LocalVar *lv, const char *rn, Buf *b, 
 /* A parameter a closure captures is a heap cell: the `lv_<uniq>` a call
    binds an argument to, for a later default to read, gets that cell too. */
 void emit_pd_cell_alias_into(Compiler *c, LocalVar *plv, const char *uniq, Buf *b, int indent);
-void emit_inlined_locals(Compiler *c, Scope *m, int tag, Buf *b, int din);
+void emit_inlined_locals(Compiler *c, Scope *m, int tag, Buf *b, int din, int blk);
 int ensure_region_has_retval(void);
 void emit_retf_return(int eid, int has_retval, Buf *b);
 void emit_main_exit(Buf *b);
@@ -2508,6 +2532,9 @@ int  scope_unspliced_fn(Compiler *c, int mi);   /* the scope whose function a ho
    builtin's helper would pass by? Not a call bound to the builtin's own (a
    super, a builtin arm) (codegen_util.c) */
 int  bsub_op_call(Compiler *c, int id, const char *name);
+/* pf, an op-assign's sp_poly_<op> for `op`, or its sp_poly_bsub_<op> where a
+   subclass of String, Array or Hash defines op (bsub_op_call) */
+const char *bsub_op_fn(Compiler *c, const char *op, const char *pf);
 int  proc_form_source(Compiler *c, int s);
 int  ctor_site_on_cycle(Compiler *c, int id, int initm);
 int  ctor_init_proc_form(Compiler *c, int cid);
@@ -2846,6 +2873,7 @@ const struct BuiltinOp *an_bop_row_for_kind(Compiler *c, int id, TyKind rt);
 const struct BuiltinOp *poly_scalar_row(TyKind k, const char *name, int argc, int has_block);   /* analyze_infer.c */
 TyKind reduce_empty_seed_kind(Compiler *c, int id);   /* analyze_infer_recv.c: an empty `[]` reduce seed's Array kind */
 int an_user_defines_method(Compiler *c, const char *name);
+int an_aliases_name(Compiler *c, const char *a, const char *b);
 int an_enum_own_find_index(Compiler *c, int id);
 /* Can no method of the program take `name`: no def of it or of method_missing, and no alias, define_method, attr_* or Struct / Data member that names it (or names a method only the run time knows)? */
 int an_name_binder_free(Compiler *c, const char *name);
@@ -2876,6 +2904,8 @@ void emit_block_arg_check_staged(Compiler *c, int id, Buf *b);   /* codegen_call
 int an_empty_container_kind(Compiler *c, int b);
 int an_bare_empty_container(Compiler *c, int b);
 TyKind ffi_spec_to_ty(const char *spec);
+TyKind ffi_ret_to_ty(const char *spec);
+int ffi_int64_boxes(const char *spec);
 int local_sole_range_node(Compiler *c, int recv);
 int range_float_begin(Compiler *c, int recv);
 void emit_block_param_from_boxed(Compiler *c, const char *pname, TyKind pt, const char *src, Buf *b);
@@ -2987,6 +3017,8 @@ int emit_reinit_init_text_ex(Compiler *c, int im, const char *self, const char *
 int subtree_may_write_ivar(Compiler *c, int id, const char *iv, int cls, int depth);
 int block_call_takes_class_dispatch(Compiler *c, int id);
 void emit_dispatch(Compiler *c, int cid, const char *name, const char *selfptr, int argsNode, int blk_node, Buf *b);
+void emit_delegated_dispatch(Compiler *c, int id, int recv, int cid, const char *delegate,
+                             const char *selfptr, int argsNode, int blk_node, Buf *b);
 /* emit_dispatch for call `id` (mi its method on dispatch_cid), boxed where
    the call is typed boxed and the dispatch answers a narrower type */
 void emit_dispatch_for_call(Compiler *c, int id, int dispatch_cid, int mi, const char *selfptr, Buf *b);
@@ -3412,6 +3444,12 @@ int emit_op_kernel_introspect(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_kernel_output(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_kernel_flow(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_kernel_raise(Compiler *c, const BopCtx *x, Buf *b);
+/* A raise point's frame as `SP_RS(file, line, label)` (a release build's
+   backtrace): label the raising builtin method's, or NULL for the frame the
+   code at id runs in; 0 where none is kept (codegen_call_exception.c) */
+int emit_raise_site(Compiler *c, int id, const char *label, Buf *b);
+void emit_key_not_found_open(Compiler *c, int id, Buf *b);   /* Hash#fetch's KeyError, with its frame */
+void emit_int_divmod_open(Compiler *c, int id, const char *op, const char *fn, int divisor, Buf *b);   /* Integer#/, #%, #div, #modulo, #divmod (sp_idiv / sp_imod), with their frame */
 int emit_op_kernel_require(Compiler *c, const BopCtx *x, Buf *b);
 /* The emitter of Kernel's function `name` (a row of bop_kernel_fn) that renders at `stage` of the emission chain,
    over call id with receiver recv (-1: none): the row bop_kernel_fn answers for the call's count and block. 0 and nothing written when no row has the call or its
@@ -3787,6 +3825,7 @@ int call_answers_no_value(Compiler *c, int node);
 int untyped_cond_node(Compiler *c, int node);   /* an if / unless / `||` / `&&` of no type, held boxed */
 void emit_reading_no_value(Compiler *c, int id, void (*emit)(Compiler *, int, Buf *), Buf *b);
 void emit_int_divisor(Compiler *c, int node, Buf *b);
+int int_divisor_nonzero_const(Compiler *c, int node);   /* a divisor no / or % can raise for */
 void emit_float_expr(Compiler *c, int node, Buf *b);
 void emit_float_coerce_expr(Compiler *c, int node, Buf *b);
 /* Emit `node` as a scalar operand: like a plain emit_expr, except an
@@ -3947,6 +3986,9 @@ void emit_range_walk_head(Buf *b, int indent, const char *var, int decl, const c
                           const char *step, const char *last);
 int emit_range_walk_head_at(Buf *b, int indent, const char *var, int decl, const char *first,
                             const char *step, const char *last, const char *label);
+/* ...and of one that counts its passes, which a block loop takes in runs */
+void emit_int_count_walk_head(Buf *b, int indent, const char *count, const char *from, const char *first,
+                              const char *step, char *val, size_t vn);
 /* a global's / class-level ivar's / cvar's static is an sp_oint */
 int gvar_is_oint(Compiler *c, const LocalVar *g);
 int civ_is_oint(Compiler *c, int cid, int iv);
@@ -4025,6 +4067,10 @@ int call_misses_self_method(Compiler *c, int id);   /* codegen_call.c: a self-ca
    the sp_Exception it is, another object with the class its header carries
    (codegen_fold.c) */
 void emit_obj_self_box(Compiler *c, int cid, const char *selfptr, Buf *b);
+/* codegen_call.c: the raise of a call open when self is an instance of a protected method's owner, under the run-time
+   test of self, as a statement ahead of the open form a path ahead of emit_call writes; 1 when written */
+int emit_protected_self_closed_ahead(Compiler *c, int id, Buf *out, int indent);
+extern int g_prot_guard_id;   /* the call whose open form is being written (codegen_call.c) */
 void emit_call_self_boxed(Compiler *c, int id, Buf *b);   /* codegen_call_class.c: the self call id runs on, boxed */
 int ie_arm_self_is_object(Compiler *c);   /* codegen_call_class.c */
 /* node as a plain scalar through its oint form: `sp_oint_val(<oint>, op)`

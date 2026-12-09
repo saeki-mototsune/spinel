@@ -429,6 +429,10 @@ int elab_main_chain_at(Compiler *c, const char *name, LoadPoint p, int from_obje
    hook (`inherited`, `included`, `method_added`, ...) is asked as the
    singleton method it is: sg = 1. */
 int elab_method_at(Compiler *c, int cls, const char *name, int sg, LoadPoint p, const LrDef **out);
+/* does a call of `name` on class cls at p meet an undef first on the class side: the class's own singleton, its
+   extends' (a mixin's undef stops the lookup, as in CRuby), then its superclasses'? 0 also where the record cannot
+   tell, or for p with no point */
+int elab_cmethod_stops_at(Compiler *c, int cls, const char *name, LoadPoint p);
 int elab_stmt_may_redefine(Compiler *c, const char *name, int stmt);   /* may stmt, run, make a def of name (a statement a macro's run leaves as written) */
 /* ...and whether the program gives cls's instance side a method `name` of its own at p, or through a prepend: what shadows the class's own core method (an ancestor's, a Numeric's or Object's, does not, nor an include's); ELAB_YES also for one removed, ELAB_UNKNOWN for one that may not have run (under a condition) */
 int elab_own_method_at(Compiler *c, int cls, const char *name, LoadPoint p);
@@ -735,6 +739,7 @@ int elab_body_extend_guarded(Compiler *c, int call);
 /* The scope filed for body alias `call` (NK_AliasMethodNode or alias_method), 0 for none. */
 int elab_body_alias_scope(Compiler *c, int call);
 int elab_body_call_owner(Compiler *c, int call);   /* does every run of the body's definer call define on one class and side */
+int elab_body_call_per_class(Compiler *c, int call);   /* ...or a define_singleton_method in a class method on the class each run is on, its environment kept per class */
 /* The define_method call whose block makes self an object where node
    stands, with no class body, eval block (or the spliced value of one),
    def or define_singleton_method's block between (lr_body_frame), or -1. Read from the tree alone (the
@@ -1169,6 +1174,12 @@ int elab_const_at(Compiler *c, int node, const char *name, LoadPoint p, const Lr
    own (Math::PI) is no write, and is the caller's to rule out
    (elab_scopes_hold_builtin_consts). */
 int elab_const_written_only_by(Compiler *c, const char *name, const LrDef *d);
+/* Does a send of a name the run gives have to raise NotImplementedError
+   where it reaches remove_const, const_set or an eval of a String? The
+   record leaves such a send out of a constant's finality (lr_final_index),
+   so where a constant may be taken as bound once, those calls, which could
+   change it, are refused at run time (emit_dynamic_send). */
+int elab_dsend_guards_consts(Compiler *c);
 /* May a class or module whose body holds node (lexically), or an ancestor
    of one, hold a builtin's own constants (Math's PI, Process's Status),
    which neither the record nor elab_const_written_only_by sees? Also 1
@@ -1380,6 +1391,8 @@ ElabEntry *elab_body_aliases(Compiler *c, int *n);
    method is the name's own? */
 int elab_attr_mixed(Compiler *c, const ElabEntry *e);
 void elab_attr_scope(Compiler *c, const ElabEntry *e, int scope);
+int elab_copy_attr_origin(Compiler *c, const ElabEntry *ce, ElabEntry *out);
+void elab_copy_set_scope(Compiler *c, const ElabEntry *ce, int scope);
 /* is accessor entry e (elab_replaced_attrs) the only kind of version its history holds: no def replaces it, and it is
    a method of its own because a method body's word sets its class side's visibility? */
 int elab_attr_lone(Compiler *c, const ElabEntry *e);
@@ -1633,6 +1646,7 @@ int range_lit_float_end(Compiler *c, int recv);   /* (1..5.5): the Float end nod
 int range_lit_endless(Compiler *c, int recv);     /* (1..): an endless literal with a begin */
 int range_lit_endless_each(Compiler *c, int recv); /* ... or an Integer begin up to Float::INFINITY, for Range#each */
 int range_lit_int_end(Compiler *c, int recv);      /* a literal with an Integer end: a walk of it stops inside the word */
+int range_lit_int_span(Compiler *c, int recv);     /* ...with an Integer begin: -1 if not, else whether exclusive */
 int reduce_tail_from_acc(Compiler *c, int tail, const char *accp, TyKind seed);
 
 /* True if `node` (a block body / statements subtree) contains a top-level
@@ -1782,6 +1796,10 @@ int an_program_makes_io(Compiler *c);   /* a boxed value may be an IO (a syntact
 int an_program_makes_complex(Compiler *c, const NodeTable *nt);   /* the program builds a Complex */
 int an_zero_arg_builtin_shadowed(Compiler *c, const char *name, int argc);
 int an_user_recv_defines_method(Compiler *c, const char *name);
+/* `<boxed>.binding.receiver` keeps the ordinary dispatch where a class of the
+   program has a `binding` of its own: the fused read answers a Proc's
+   alone (proc_binding_selves) */
+int an_proc_binding_poly_user(Compiler *c);
 /* obj.methods / public_methods / singleton_methods on an instance of `cid`
    fold to a static symbol list */
 int an_object_methods_listable(Compiler *c, int id, int cid, const char *name);
@@ -1935,6 +1953,7 @@ typedef struct {
 } KwPlan;
 /* The positional layout of one call into one callee (arg_layout, codegen_fold.c):
    decided once, read by each binder that walks the parameters. */
+#define ARG_LAYOUT_INLINE 16
 typedef struct {
   int kwh, pos_argc;    /* the trailing keyword hash (-1) and the positionals ahead of it */
   int kwh_slot;         /* the parameter the hash binds as a positional (kwh_positional_slot) */
@@ -1948,6 +1967,8 @@ typedef struct {
   int n;
   ArgFrom *from;        /* per parameter */
   int *arg;             /* ARG_NODE: the argv index; ARG_ELEM: the element index */
+  ArgFrom from_inline[ARG_LAYOUT_INLINE];
+  int arg_inline[ARG_LAYOUT_INLINE];
 } ArgLayout;
 void arg_layout(Compiler *c, Scope *m, const int *argv, int pos_argc, int kwh, int inlined,
                 ArgLayout *L);
