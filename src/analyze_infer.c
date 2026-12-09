@@ -4997,7 +4997,7 @@ static int infer_poly_operand_call(Compiler *c, int id, const NodeTable *nt, con
       /* poly method dispatch: unify the return type over every class that
          defines `name` and the receiver can hold (the runtime cls_id picks
          the impl; the dispatch's arms are the same classes). */
-      TyKind r = TY_UNKNOWN; int found = 0, nat_found = 0;
+      TyKind r = TY_UNKNOWN; int found = 0, nat_found = 0, refused = 0;
       int npc = 0;
       const PolyCand *pcs = comp_poly_candidates_at(c, id, name, &npc);
       /* The rules ahead of this one leave the call to this union when a
@@ -5080,6 +5080,14 @@ static int infer_poly_operand_call(Compiler *c, int id, const NodeTable *nt, con
            calls (cplan_cand_target): for a name with versions, a version or
            rcls's entry, whose else arm's answer joins the union */
         int mi = cplan_cand_target(c, id, name, &pcs[pi], 0);
+        /* A method that cannot take this call's arguments is no answer to it,
+           as a native one above is not: its arm only raises ArgumentError
+           (cplan_target_binds). Joined in, its return stood alone for the
+           call while the arms that bind it were not known yet: in a
+           CyberTrain controller `@request = ctx.request` took an
+           HttpClient's `request(verb, url)` Response, and a parameter handed
+           the reader was bound to that class for good. */
+        if (mi >= 0 && !cplan_target_binds(c, id, mi)) { refused = 1; continue; }
         /* A candidate whose own return has not been derived yet contributes
            nothing: "not known yet" is not an answer, and taking it as one is
            permanent. `def zero?; @value.zero?; end` on a union receiver
@@ -5143,6 +5151,9 @@ static int infer_poly_operand_call(Compiler *c, int id, const NodeTable *nt, con
           r = found ? ty_unify(r, rt2) : rt2; found = 1;
         }
       }
+      /* (where every method of the name refused the arguments, the call is
+         still the dispatch's boxed slot, which its raising arms leave nil) */
+      if (!found && refused) { r = TY_POLY; found = 1; }
       /* The dispatch also answers a receiver that is a Class through the class
          methods of the name (the SP_TAG_CLASS arms), into the same result
          slot: their returns join the union. Typed from the instance methods
