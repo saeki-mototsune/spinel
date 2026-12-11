@@ -161,9 +161,10 @@ static size_t sp_gc_max_bytes = 0;
 static int sp_gc_max_bytes_init = 0;
 #define SP_GC_FULL_INTERVAL 8
 #define SP_GC_FULL_INTERVAL_MIN 1   /* the adaptive floor under the minor mark: every cycle full */
-#define SP_GC_PROMOTED_DEAD_CUT (1.0/16.0)   /* dead-at-full per minor, as a share of the live set */
+#define SP_GC_PROMOTED_DEAD_CUT (1024/16)   /* dead-at-full per minor, as a share of the live set, in 1/1024ths
+                                             (fixed point: no soft-float on FPU-less parts) */
 static int sp_gc_minors_since_full = 0;
-static double sp_gc_last_per_minor = 0;
+static unsigned long long sp_gc_last_per_minor = 0;   /* 1/1024ths */
 static int sp_gc_fulls_at_min = 0;
 
 /* Major-collection cadence. A compile-time constant until the measurements in
@@ -326,7 +327,9 @@ SP_CONSTRUCTOR static void sp_gc_debug_env(void){
      The thresholds are sp_alloc.c's to set. */
   { const char *st=getenv("SPINEL_GC_STRESS"); if(st&&atoi(st)>=2){ if(!sp_gc_verify)sp_gc_verify=2; sp_slab_quar_on=1; } }
   sp_gc_mark_special_sync();
+#ifndef SP_NO_GC_PHASES
   { const char *ph=getenv("SPINEL_GC_PHASES"); sp_gc_ph_on=(ph&&*ph&&*ph!='0'); }
+#endif
   { const char *fi=getenv("SPINEL_GC_FULL_INTERVAL");
     if(fi&&*fi){ int n=atoi(fi); if(n>0&&n<=4096){ sp_gc_full_interval=n; sp_gc_full_interval_fixed=1; } } }
   { const char *g=getenv("SPINEL_GC_VERIFY_GEN"); sp_gc_verify_gen=(g&&*g&&*g!='0');
@@ -553,46 +556,39 @@ void sp_gc_mark(void *obj) {
     if (sp_gc_root_phase && !h->old) h->aged = 1;
   }
   int was_young=0;
+  int is_slab=0;
 #ifdef SP_THREADS
   if(sp_gc_par_mark){
     /* Several threads mark at once: the stamp is claimed with an exchange
        on the flag word, so an object is counted and scanned by exactly one
        of them. Nothing else writes the word under the barrier. */
     unsigned *w=sp_gc_hdr_flags(h);unsigned o=SP_ATOMIC_LOAD(w,__ATOMIC_RELAXED);
+    if((o&SP_GC_FL_MARK_MASK)==sp_gc_mark_gen)return;
+    if(sp_gc_minor&&(o&SP_GC_FL_OLD))return;
+    is_slab=sp_slab_owns(h);
     for(;;){
+      unsigned nw=(o&~SP_GC_FL_MARK_MASK)|sp_gc_mark_gen;
+      if(!(o&SP_GC_FL_OLD)&&(sp_gc_conc_promote||is_slab))nw|=SP_GC_FL_OLD;
+      if(SP_ATOMIC_CAS(w,&o,nw,0,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))break;
       if((o&SP_GC_FL_MARK_MASK)==sp_gc_mark_gen)return;
       if(sp_gc_minor&&(o&SP_GC_FL_OLD))return;
-      unsigned nw=(o&~SP_GC_FL_MARK_MASK)|sp_gc_mark_gen;
-      if(sp_gc_conc_promote&&!(o&SP_GC_FL_OLD))nw|=SP_GC_FL_OLD;
-      if(SP_ATOMIC_CAS(w,&o,nw,0,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))break;
     }
     sp_gc_mkl_marked++;sp_gc_mkl_bytes+=h->size;if(!(o&SP_GC_FL_OLD)){sp_gc_mkl_young+=h->size;was_young=1;}
   }
   else
 #endif
-  {if(h->marked==sp_gc_mark_gen)return;if(sp_gc_minor&&h->old)return;h->marked=sp_gc_mark_gen;sp_gc_mkl_marked++;sp_gc_mkl_bytes+=h->size;if(!h->old){sp_gc_mkl_young+=h->size;was_young=1;if(sp_gc_conc_promote)h->old=1;/* promoted here, under the barrier: the concurrent sweep will not write the bit */}}
+  {if(h->marked==sp_gc_mark_gen)return;if(sp_gc_minor&&h->old)return;h->marked=sp_gc_mark_gen;sp_gc_mkl_marked++;sp_gc_mkl_bytes+=h->size;is_slab=sp_slab_owns(h);if(!h->old){sp_gc_mkl_young+=h->size;was_young=1;if(sp_gc_conc_promote||is_slab)h->old=1;/* promoted here, under the barrier: concurrent sweep and slab sweeps never write this bit */}}
   /* A slab object: its generation is a bit in its chunk, and the mark is what
-     promotes it -- the sweep reads the bitmaps and never this header. A
-     first-time survivor under aging stays young (the sweep carries it into
-     the next epoch) and is aged for the next time; the header's `old` bit
-     follows the promotion so the write barrier sees it. */
-  if(was_young&&sp_slab_owns(h)){
-    /* SPINEL_GC_AGE keeps a first-time survivor young on the lists; a slab
-       object promotes at once, since the remembered-set repair aging needs
-       (the young probe over what this cycle promoted) walks the old list */
-    int keep_young=0;
-    int wy;
-    sp_slab_mark(h,keep_young,&wy);
-    sp_gc_mkl_promo+=h->size;
-    if (!sp_gc_conc_promote) {
+     promotes it -- the sweep reads the bitmaps and never this header. The
+     header's `old` bit was already set above along with the mark stamp. */
+  if(is_slab){
+    if(was_young) sp_gc_mkl_promo+=h->size;
 #ifdef SP_THREADS
-      if(sp_gc_par_mark)SP_ATOMIC_FETCH_OR(sp_gc_hdr_flags(h),SP_GC_FL_OLD,__ATOMIC_RELAXED);
-      else
+    sp_slab_mark_claimed(h, was_young, sp_gc_par_mark);
+#else
+    sp_slab_mark_claimed(h, was_young, 0);
 #endif
-      h->old=1;
-    }
   }
-  else if(sp_slab_owns(h)){int wy;sp_slab_mark(h,0,&wy);}
   if(h->scan){if(sp_gc_mark_stack&&sp_gc_mark_top>=sp_gc_mark_cap){
 #ifdef SP_THREADS
     if(sp_gc_par_mark){sp_gc_mark_spill();}
@@ -800,11 +796,12 @@ void (*sp_gc_obj_retune_hook)(size_t before) = NULL;
    code rather than of a program's allocation sizes. */
 size_t sp_gc_ct_swept = 0, sp_gc_ct_marked = 0;
 static void sp_gc_sweep_young(sp_gc_hdr **pp){
-  size_t kept=0, promoted=0;
-  while(*pp){sp_gc_hdr*h=*pp;SP_GC_CTR_ADD(sp_gc_ct_swept,1);if(h->marked!=sp_gc_mark_gen){*pp=h->next;if(h->recycle){h->recycle(h);}
+  size_t swept=0, kept=0, promoted=0;
+  while(*pp){sp_gc_hdr*h=*pp;SP_PREFETCH(h->next);swept++;if(h->marked!=sp_gc_mark_gen){*pp=h->next;if(h->recycle){h->recycle(h);}
   else{if(h->finalize)h->finalize((char*)h+sizeof(sp_gc_hdr));sp_slab_free(h);}}
   else if(sp_gc_age_survivors&&!h->aged){h->aged=1;kept+=h->size;pp=&h->next;}   /* first survival: stays young */
   else{*pp=h->next;h->next=sp_gc_old_heap;sp_gc_old_heap=h;h->old=1;sp_gc_old_bytes+=h->size;sp_gc_bytes+=h->size;promoted++;}}
+  SP_GC_CTR_ADD(sp_gc_ct_swept, swept);
   sp_gc_young_kept_bytes+=kept;
   sp_gc_npromoted+=promoted;
 }
@@ -1121,12 +1118,14 @@ unsigned long long sp_gc_ph_mk_helpers = 0, sp_gc_ph_mk_drains = 0;
 double sp_gc_ph_conc_wait = 0, sp_gc_ph_conc_wall = 0, sp_gc_ph_barrier = 0, sp_gc_ph_park = 0, sp_gc_ph_apply_obj = 0, sp_gc_ph_apply_release = 0; unsigned long long sp_gc_ph_conc_waits = 0;   /* joining the previous sweep under the barrier */
 double sp_gc_ph_mk_roots = 0, sp_gc_ph_mk_fibers = 0,
        sp_gc_ph_mk_globals = 0, sp_gc_ph_mk_scan = 0;
+#ifndef SP_NO_GC_PHASES
 int sp_gc_ph_on = 0;
+#endif
 unsigned long long sp_gc_stat_collections=0;
 unsigned long long sp_gc_stat_fulls=0;
 double sp_gc_stat_seconds=0;
 static double sp_gc_stat_now(void){
-#if defined(CLOCK_MONOTONIC)
+#if defined(CLOCK_MONOTONIC) && !defined(SP_NO_GC_PHASES)
   struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts);
   return (double)ts.tv_sec+(double)ts.tv_nsec*1e-9;
 #else
@@ -1145,6 +1144,11 @@ static double sp_gc_stat_now(void){
    32-worker box, so once a second is the cadence (SPINEL_GC_TRIM_SEC). */
 unsigned long long sp_gc_ph_trim_req = 0, sp_gc_ph_trim_inline = 0; double sp_gc_ph_trim_inline_t = 0;
 static void sp_gc_trim_request(void){
+#ifdef SP_NO_GC_PHASES
+  /* MCU builds: no clock to pace it by, and nothing for malloc_trim to hand
+     back to an OS. */
+  return;
+#endif
   static double last_trim=0, trim_every=-1;
   if(trim_every<0){ const char*e=getenv("SPINEL_GC_TRIM_SEC"); trim_every=(e&&*e)?atof(e):1.0; }
   double now=sp_gc_stat_now();
@@ -1447,8 +1451,15 @@ static int sp_ivt_key_live(const void *obj, int full) {
 /* After the mark's drain: the tables of the live objects, as ephemerons. */
 static void sp_ivt_mark(int full, void (*drain)(void)) {
   if (!sp_ivt_n) return;
-  unsigned char *done = (unsigned char *)calloc((size_t)sp_ivt_n, 1);
-  if (!done) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  unsigned char stack_done[256];
+  unsigned char *done;
+  if (sp_ivt_n <= (int)sizeof(stack_done)) {
+    memset(stack_done, 0, (size_t)sp_ivt_n);
+    done = stack_done;
+  } else {
+    done = (unsigned char *)calloc((size_t)sp_ivt_n, 1);
+    if (!done) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+  }
   for (int more = 1; more; ) {
     more = 0;
     for (int e = 0; e < sp_ivt_n; e++)
@@ -1461,7 +1472,7 @@ static void sp_ivt_mark(int full, void (*drain)(void)) {
       }
     if (more) drain();
   }
-  free(done);
+  if (done != stack_done) free(done);
 }
 
 /* With the marks final, before any sweep: the entries of the objects this
@@ -1550,7 +1561,7 @@ void sp_gc_collect(void){
   int full=(sp_gc_cycle%sp_gc_full_interval==0);sp_gc_cycle++;
   /* GC.start asks for a full collection, as CRuby's does: an object promoted
      while it was live, then dropped, is old, and a minor cycle keeps it */
-  if(sp_gc_full_next){ full=1; sp_gc_full_next=0; }
+  if(SP_ATOMIC_EXCHANGE(&sp_gc_full_next, 0, __ATOMIC_RELAXED)) full=1;
   /* Forced by growth rather than by the schedule: the old generation has
      outgrown what the last full found live in it. */
   int forced_full=0;
@@ -1689,10 +1700,12 @@ void sp_gc_collect(void){
        every old object, which on a list benchmark was a tenth of the run */
     if(sp_gc_rem_overflow){ for(sp_gc_hdr*h=sp_gc_old_heap;h;h=h->next)h->dirty=0; sp_slab_each_object(0,1,sp_gc_clear_dirty_cb,NULL); }
     else for(int ri=0;ri<sp_gc_nremembered;ri++)((sp_gc_hdr*)sp_gc_remembered[ri]-1)->dirty=0;
+    size_t old_swept=0;
     sp_gc_hdr**pp=&sp_gc_old_heap;
-    while(*pp){sp_gc_hdr*h=*pp;SP_PREFETCH(h->next);SP_GC_CTR_ADD(sp_gc_ct_swept,1);if(h->marked!=sp_gc_mark_gen){*pp=h->next;if(h->recycle){h->recycle(h);}
+    while(*pp){sp_gc_hdr*h=*pp;SP_PREFETCH(h->next);old_swept++;if(h->marked!=sp_gc_mark_gen){*pp=h->next;if(h->recycle){h->recycle(h);}
     else{if(h->finalize)h->finalize((char*)h+sizeof(sp_gc_hdr));sp_slab_free(h);}}
     else{pp=&h->next;}}
+    SP_GC_CTR_ADD(sp_gc_ct_swept, old_swept);
     sp_gc_old_bytes=sp_gc_mk_bytes-sp_gc_mk_young_bytes;
     }
     /* Retune the cadence on what this sweep actually reclaimed. A heap the
@@ -1733,7 +1746,7 @@ void sp_gc_collect(void){
          minor never runs; below it the survival rule above governs. */
       if(sp_gc_minor_on&&kept>0&&sp_gc_minors_since_full>0){
         size_t dead=old_before>kept?old_before-kept:0;
-        double per_minor=(double)dead/(double)kept/(double)sp_gc_minors_since_full;
+        unsigned long long per_minor=(unsigned long long)dead*1024/((unsigned long long)kept*(unsigned long long)sp_gc_minors_since_full);
         sp_gc_last_per_minor=per_minor;
         if(per_minor>SP_GC_PROMOTED_DEAD_CUT){
           /* ...but toward every cycle full only when that garbage is large
@@ -1805,7 +1818,9 @@ void sp_gc_collect(void){
     SP_GC_PH(sp_gc_ph_trim);
     sp_gc_stat_collections++;
     if(full)sp_gc_stat_fulls++;
+#ifndef SP_NO_GC_PHASES
     sp_gc_stat_seconds+=sp_gc_stat_now()-stat_t0;
+#endif
     if(sp_gc_obj_retune_hook)sp_gc_obj_retune_hook(ob_before);
     return;
   }
@@ -1959,7 +1974,9 @@ void sp_gc_collect(void){
      this collection, not the previous one. */
   sp_gc_stat_collections++;
   if(full)sp_gc_stat_fulls++;
+#ifndef SP_NO_GC_PHASES
   sp_gc_stat_seconds+=sp_gc_stat_now()-stat_t0;
+#endif
   if(sp_gc_obj_retune_hook)sp_gc_obj_retune_hook(ob_before);
   /* the finalizers of what this collection freed wait for the program's
      next safe point (SP_FIN_POLL): the allocation that brought us here may
