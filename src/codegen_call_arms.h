@@ -333,7 +333,7 @@ int ctor_arm_takes(Compiler *c, Scope *is, int argc);
 void emit_ctor_arm_data_kwrest(Compiler *c, const ClassInfo *d, Scope *is, int argc, const int *atmp, Buf *pdpre, Buf *out);
 const char *ctor_blk_lead(const Buf *b);
 int ctor_block_arm_refused(Compiler *c, int id, int ci);
-void ctor_block_refused_arm(Compiler *c, int id, int ci, Buf *b);
+void ctor_block_refused_arm(Compiler *c, int id, int ci, int eval_args, Buf *b);
 int ctor_block_splices(Compiler *c, int id);
 void emit_builtin_new_arms(Compiler *c, int argc, const int *atmp, int rt2, int kt, int boxed, Buf *b);
 int emit_class_new_call(Compiler *c, int id, Buf *b);
@@ -423,6 +423,7 @@ void refl_module_instance_methods(Compiler *c, int m, int prot, ReflNames *r);
 void refl_class_instance_methods_vis(Compiler *c, int ci, int pub, int prot, int priv, ReflNames *r);
 void refl_module_instance_methods_vis(Compiler *c, int m, int pub, int prot, int priv, ReflNames *r);
 void refl_module_own_methods(Compiler *c, int m, int pub, int prot, int priv, ReflNames *r);
+void refl_core_instance_methods(Compiler *c, const char *cls, int vm, int inherit, ReflNames *r);
 void refl_emit_sym_array(Compiler *c, int cid, ReflNames *r, Buf *b);
 /* How many names of r that array may list: one shown, or one whose
    presence or visibility the run tells (a name the plan then omits counts

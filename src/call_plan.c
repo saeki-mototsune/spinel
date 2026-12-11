@@ -9260,6 +9260,11 @@ int call_target(Compiler *c, int id, int cls, const char *name, unsigned flags, 
   if ((flags & CT_ATTR) && ml->kind == ML_ATTR) ct_attr_point(c, id, cls, flags, name, ml);
   /* (the method answered is one the asker reads: a version, pin or entry the record chose past the table's, which
      the table lookup did not note; infer_type's memo notes it) */
+  /* (a call make_type_clones gave the copy of its method for the argument
+     type it passes: that copy, whose arms the type decides) */
+  if (r >= 0 && id >= 0 && id < c->ts_site_cap && c->ts_site[id] > 0 &&
+      c->scopes[c->ts_site[id] - 1].ts_source == r + 1)
+    r = c->ts_site[id] - 1;
   if (r >= 0) IMEMO_DEP_SCOPE(r);
   if (open) mtab_leave(c);
   if (g_method_table_check && ml->kind == ML_TABLE) mtab_table(c, id, cls, flags, name, ml->why);
@@ -17225,7 +17230,7 @@ static void cpoly_user_arms0(Compiler *c, int id, const char *name, TyKind ret, 
          a boxed result takes its plain box */
       int nilbit = ivx >= 0 && oint_kind(ivt) && ivar_has_nilbit(c, rdcls, ivx);
       /* (the call's result slot, one for every arm: asked once) */
-      if (slot_oint < 0) slot_oint = is_scalar_ret(ret) && oint_kind(ret) && node_is_oint(c, id);
+      if (slot_oint < 0) slot_oint = is_scalar_ret(ret) && oint_kind(ret) && repr_opt_producer(c, id);
       int conv = nilbit && (ret == TY_POLY || slot_oint) ? PC_BOX_OR_NIL
                : ivt == TY_STRING && ret == TY_STRING && cpoly_conv(ret, ivt) == PC_SAME ? PC_COPY
                : cpoly_conv(ret, ivt);
@@ -19257,7 +19262,7 @@ const char *cplan_call_name(const NodeTable *nt, int id) {
    there. */
 static int cplan_nil_converted_arg(Compiler *c, int v) {
   TyKind t = comp_ntype(c, v);
-  return t == TY_POLY || (oint_kind(t) && node_is_oint(c, v));
+  return t == TY_POLY || (oint_kind(t) && repr_opt_producer(c, v));
 }
 static int cplan_nil_arg_converts(Compiler *c, int id) {
   const NodeTable *nt = c->nt;

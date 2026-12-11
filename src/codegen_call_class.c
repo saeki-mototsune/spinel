@@ -194,7 +194,7 @@ static int emit_attr_writer_nilbit(Compiler *c, int id, int cid, int iv, int tmp
   char ov[700]; snprintf(ov, sizeof ov, "((%s) ? %s : %s(_t%d->iv_%s))", bt, oint_nil(t), oint_of(t), tmp, iv_c(name));
   buf_puts(b, "; ");
   if (repr_of(c, id).kind == RK_BOXED) buf_printf(b, "%s(%s)", oint_box(t), ov);
-  else if (node_is_oint(c, id)) buf_puts(b, ov);
+  else if (repr_opt_producer(c, id)) buf_puts(b, ov);
   else buf_printf(b, "_t%d->iv_%s", tmp, iv_c(name));   /* a plain consumer (or none): the field */
   buf_puts(b, "; })");
   return 1;
@@ -217,7 +217,7 @@ static void cm_ret_close(const Scope *s, int w, Buf *b) {
    taken, or the call's value is discarded (a statement `K.x = nil`), where
    the oint is left as it is: unwrapped, its nil raised TypeError */
 static int cm_ret_wants_oint(Compiler *c, int id, const Scope *s) {
-  return node_is_oint(c, id) || (method_ret_is_oint(s) && view_discarded(c, id));
+  return repr_opt_producer(c, id) || (method_ret_is_oint(s) && view_discarded(c, id));
 }
 
 /* Does the run-time respond_to? (emit_respond_to_runtime_name) answer call
@@ -2682,7 +2682,7 @@ static int emit_setter_assign_value(Compiler *c, int id, const int *argv, Buf *b
     /* the value with its nil where the node answers an oint (a
        parameter that may hold a nil Integer, as a method returning
        the assignment takes it, #8569) */
-    else if (oint_kind(at) && node_is_oint(c, id)) emit_oint_expr(c, argv[0], at, b);
+    else if (oint_kind(at) && repr_opt_producer(c, id)) emit_oint_expr(c, argv[0], at, b);
     else emit_expr(c, argv[0], b);
     buf_puts(b, "; })");
     return 1;
@@ -2746,7 +2746,7 @@ static int emit_setter_assign_value(Compiler *c, int id, const int *argv, Buf *b
         char sref[40]; snprintf(sref, sizeof sref, "lv_%s", svn);
         emit_strbuf_node_read(c, id, sref, b);   /* the handle's read */
       }
-      else if (sv_oint && !(node_is_oint(c, id) || repr_of(c, id).kind == RK_OPT))
+      else if (sv_oint && !(repr_opt_producer(c, id) || repr_of(c, id).kind == RK_OPT))
         buf_printf(b, "%s(lv_%s)", oint_arg(at), svn);
       else buf_printf(b, "lv_%s", svn);
       buf_puts(b, "; })");
@@ -3590,7 +3590,7 @@ int emit_call_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
           return 1;
         }
         /* the result slot holds its nil where the consumer takes the oint */
-        int wr = oint_kind(res) && node_is_oint(c, id);
+        int wr = oint_kind(res) && repr_opt_producer(c, id);
         if (wr) buf_printf(b, "%s _t%d_r = %s; ", oint_ctype(res), tcid, oint_nil(res));
         else { emit_ctype_h(c, res, res_h, b); buf_printf(b, " _t%d_r = %s; ", tcid, res_h ? "NULL" : default_value_from_compiler(c, res)); }
         for (int k = 0; k < ncand; k++) {
@@ -3733,12 +3733,26 @@ static void ctor_deferred_arm(int ci, const char *msg, Buf *b) {
   buf_puts(b, "\"); break;");
 }
 /* `case ci:` raising for the block the class's yielding initialize cannot take (ctor_block_arm_refused) */
-void ctor_block_refused_arm(Compiler *c, int id, int ci, Buf *b) {
-  (void)id;
+void ctor_block_refused_arm(Compiler *c, int id, int ci, int eval_args, Buf *b) {
   char msg[400];
   const char *cn = class_ruby_name(c, ci);
   snprintf(msg, sizeof msg, "new with a block on a class value only the run names: %s's initialize yields, and takes a block only as a literal spliced in", cn ? cn : c->classes[ci].name);
-  ctor_deferred_arm(ci, msg, b);
+  if (!eval_args) { ctor_deferred_arm(ci, msg, b); return; }
+  /* (the keyword form evaluates the arguments inside the arm it takes: this arm runs them first too, as CRuby
+     evaluates a call's arguments before the call, `klass.new(*make_args(), &blk)`) */
+  int argc = 0; const int *argv = call_args(c->nt, id, &argc);
+  Buf pre = {0}, eff = {0};
+  Buf *sv_pre = g_pre; g_pre = &pre;
+  for (int a = 0; a < argc; a++) {
+    int v = argv[a];
+    if (nt_kind(c->nt, v) == NK_BlockArgumentNode) continue;
+    if (nt_kind(c->nt, v) == NK_SplatNode && nt_ref(c->nt, v, "expression") >= 0) v = nt_ref(c->nt, v, "expression");
+    buf_puts(&eff, "(void)("); emit_expr_for_effect(c, v, &eff); buf_puts(&eff, "); ");
+  }
+  g_pre = sv_pre;
+  buf_printf(b, "case %d: { %s%s", ci, pre.p ? pre.p : "", eff.p ? eff.p : "");
+  buf_puts(b, "sp_raise_cls(\"NotImplementedError\", \""); emit_c_escaped(b, msg); buf_puts(b, "\"); } break;");
+  free(pre.p); free(eff.p);
 }
 
 
@@ -3974,7 +3988,7 @@ int emit_call_new_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const c
     for (int ci = 0; ci < c->nclasses; ci++) {
       if (is_builtin_reopen(c->classes[ci].name) || c->classes[ci].is_native_class) continue;
       if (emit_new_vis_arm(c, id, ci, 0, b)) continue;
-      if (ctor_block_arm_refused(c, id, ci)) { ctor_block_refused_arm(c, id, ci, b); continue; }
+      if (ctor_block_arm_refused(c, id, ci)) { ctor_block_refused_arm(c, id, ci, 0, b); continue; }
       if (emit_user_new_arm(c, id, ci, argc, atmp, 1, rt2, kv, b)) continue;
       if (emit_cv_new_arm(c, id, ci, argc, atmp, rt2, b)) continue;
       if (emit_exc_sub_new_arm(c, id, ci, argc, atmp, rt2, b)) continue;
@@ -4204,7 +4218,7 @@ int emit_call_new_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const c
       const unsigned char *only = poly_new_only_for(id);
       if (only && !only[ci]) continue;
       if (emit_new_vis_arm(c, id, ci, 0, b)) continue;
-      if (ctor_block_arm_refused(c, id, ci)) { ctor_block_refused_arm(c, id, ci, b); continue; }
+      if (ctor_block_arm_refused(c, id, ci)) { ctor_block_refused_arm(c, id, ci, 0, b); continue; }
       /* a class built by its own `self.new` may never be instantiated at all */
       if (emit_user_new_arm(c, id, ci, argc, atmp, 1, rt2, kv, b)) continue;
       if (emit_cv_new_arm(c, id, ci, argc, atmp, rt2, b)) continue;
@@ -4488,9 +4502,35 @@ static void refl_inherited_list(Compiler *c, int k, int vm, ReflNames *r) {
   } else if (mod) refl_module_instance_methods_vis(c, k, pub, prot, priv, r);
   else refl_class_instance_methods_vis(c, k, pub, prot, priv, r);
 }
+/* `String.instance_methods(false)` and its kin on a constant naming a builtin class or module the program does not
+   reopen as a class of its own: CRuby's names (refl_core_instance_methods), own with `false` or `nil`, inherited
+   with no argument or `true`. 0, emitting nothing, for any other call. */
+static int emit_core_class_method_list(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv) {
+  int vm = is_instance_method_list(name) ? method_list_vis_mask(name) : 0;
+  if (!vm || recv < 0 || nt_kind(nt, recv) != NK_ConstantReadNode || argc > 1) return 0;
+  NodeKind ak = argc == 1 ? nt_kind(nt, argv[0]) : NK_TrueNode;
+  if (ak != NK_TrueNode && ak != NK_FalseNode && ak != NK_NilNode) return 0;
+  const char *cn = nt_str(nt, recv, "name");
+  if (!cn || !core_class_ancestors(cn)) return 0;
+  /* (a reopening's class: its methods ahead of CRuby's rows, each asking the plan at the call) */
+  int uk = comp_builtin_class_named(c, cn), ck = const_node_class_index(c, recv);
+  if (uk >= 0 && (!c->classes[uk].is_builtin_const || c->classes[uk].enclosing_class >= 0)) return 0;
+  if (ck >= 0 && ck != uk) return 0;
+  int inherit = ak == NK_TrueNode;
+  ReflNames r = {0};
+  if (uk >= 0) refl_at(&r, id, uk, inherit ? 0 : CT_OWN);
+  refl_core_instance_methods(c, cn, vm, inherit, &r);
+  /* (boxed, as the class lists are: a poly array the chained reads iterate) */
+  buf_puts(b, "sp_box_poly_array(");
+  refl_emit_sym_array(c, uk, &r, b);
+  buf_puts(b, ")");
+  refl_free(&r);
+  return 1;
+}
 static int emit_class_instance_methods_list(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv, int *ks) {
   int vm = is_instance_method_list(name) ? method_list_vis_mask(name) : 0;
   if (!vm) return 0;
+  if (emit_core_class_method_list(c, id, b, nt, name, recv, argc, argv)) return 1;
   if (argc > 1 || (argc == 1 && nt_kind(nt, argv[0]) != NK_TrueNode)) return 0;
   /* a constant's class, a class body's self's, or a class-tag arm's receiver's (the call plan's, cplan_class_receiver) */
   int ci = recv >= 0 ? cplan_class_receiver(c, recv, ELAB_GAIN_METHODS | ELAB_GAIN_INHERITED) : -1, dyn = 0, nks = 0;
@@ -5433,6 +5473,7 @@ static void own_list_versioned_note(void *ud, const char *nm, int vis) {
 static int emit_class_own_instance_methods(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv) {
   int vm = is_instance_method_list(name) ? method_list_vis_mask(name) : 0;
   int im_pub = (vm >> SP_VIS_PUBLIC) & 1, im_prot = (vm >> SP_VIS_PROTECTED) & 1, im_priv = (vm >> SP_VIS_PRIVATE) & 1;
+  if (vm && emit_core_class_method_list(c, id, b, nt, name, recv, argc, argv)) return 1;
   if (!vm || argc != 1 || nt_kind(nt, argv[0]) != NK_FalseNode) return 0;
   /* (a constant's, a class body's self's or a class-tag arm's class, cplan_class_receiver) */
   int ci2 = cplan_class_receiver(c, recv, ELAB_GAIN_METHODS);
@@ -6807,7 +6848,7 @@ int emit_call_class_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
           buf_drain_to(&hp9, b);
           /* a call that can answer nil holds an Integer or Float with its
              nil (#8985) */
-          int onil9 = oint_kind(slot9) && node_is_oint(c, id);
+          int onil9 = oint_kind(slot9) && repr_opt_producer(c, id);
           char kv9[24]; snprintf(kv9, sizeof kv9, "_t%d", tk9);
           if (onil9) buf_printf(b, "%s _t%d = %s; switch (", oint_ctype(slot9), tr9, oint_nil(slot9));
           else {
@@ -7043,7 +7084,7 @@ int emit_call_class_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
           free(rb_r9.p);
           g_pre = sv_pre_r9;
           buf_drain_to(&hp_r9, b);
-          int onil_r9 = oint_kind(slot_r9) && node_is_oint(c, id);
+          int onil_r9 = oint_kind(slot_r9) && repr_opt_producer(c, id);
           char kv_r9[24]; snprintf(kv_r9, sizeof kv_r9, "_t%d", tk_r9);
           if (onil_r9) buf_printf(b, "%s _t%d = %s; switch (", oint_ctype(slot_r9), tr_r9, oint_nil(slot_r9));
           else {
@@ -7364,7 +7405,7 @@ int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
         /* a site whose Integer can be nil (another class's sibling of the
            name answers nil: node_is_oint): this class's answers in that form,
            when it is of the site's kind (or no value at all) */
-        else if (oint_kind(slot_t) && node_is_oint(c, id) && !method_ret_is_oint(ms) &&
+        else if (oint_kind(slot_t) && repr_opt_producer(c, id) && !method_ret_is_oint(ms) &&
                  (kr == slot_t || kr == TY_NIL || method_is_void(ms))) {
           if (method_is_void(ms) || kr == TY_NIL) buf_printf(b, "(%s, %s)", cb.p ? cb.p : "0", oint_nil(slot_t));
           else buf_printf(b, "%s(%s)", oint_of(slot_t), cb.p ? cb.p : "0");

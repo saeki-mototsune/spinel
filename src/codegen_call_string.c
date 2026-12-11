@@ -187,7 +187,7 @@ int emit_call_regexp_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
   size_t mark = g_pre->len;
   int t0 = g_tmp, sv = g_n_argov, tr = ++g_tmp;
   Buf rb; memset(&rb, 0, sizeof rb);
-  if (oint_kind(rt) && node_is_oint(c, recv)) {
+  if (oint_kind(rt) && repr_opt_producer(c, recv)) {
     emit_oint_expr(c, recv, rt, &rb);
     emit_indent(g_pre, g_indent);
     buf_printf(g_pre, "%s _t%d = %s;\n", oint_ctype(rt), tr, rb.p ? rb.p : "0");
@@ -885,8 +885,8 @@ no_gsub_enum:
               }
               else if (a0 == TY_NIL) {
                 /* nil is the one non-String `re =~ x` accepts: it answers nil
-                   rather than raising (#3633) */
-                buf_puts(b, "((void)("); emit_expr_for_effect(c, argv[0], b); buf_puts(b, "), sp_box_nil())");
+                   rather than raising (#3633), and clears $~ as a miss does */
+                buf_puts(b, "((void)("); emit_expr_for_effect(c, argv[0], b); buf_puts(b, "), sp_re_clear_last_match(), sp_box_nil())");
               }
               else {
                 /* a boxed operand, a Symbol, an object (#to_str), or a
@@ -906,7 +906,7 @@ no_gsub_enum:
                 buf_printf(b, "(sp_re_match(%s, ", rp.p); emit_expr(c, argv[0], b); buf_puts(b, ") < 0)");
               }
               else if (a0 == TY_NIL) {
-                buf_puts(b, "((void)("); emit_expr_for_effect(c, argv[0], b); buf_puts(b, "), (sp_bool)1)");
+                buf_puts(b, "((void)("); emit_expr_for_effect(c, argv[0], b); buf_puts(b, "), sp_re_clear_last_match(), (sp_bool)1)");
               }
               else {
                 /* a nil subject (NULL) does not match: true */
