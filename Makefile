@@ -1751,6 +1751,10 @@ infer-test-1: $(SPINEL) $(SP_RT_LIB)
 	esac; \
 	grep -q 'sp_PtrArray \* iv_pts;' "$$tmp/oae.c" || { echo "infer-test: FAIL (an array of one class whose class defines each stayed boxed through a walk)"; ok=0; }; \
 	[ "$$(grep -oE '\(lv_B[0-9]*_[A-Za-z0-9_]*_pt\)->iv_x' "$$tmp/oae.c" | sort -u | wc -l | tr -d ' ')" = 3 ] || { echo "infer-test: FAIL (an each, reverse_each or each_with_index walk over an array of one class bound its parameter boxed)"; ok=0; }; \
+	$(SPINEL) test/dispatch_fact_arms.rb -c --no-line-map -o "$$tmp/dfa.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (dispatch_fact_arms: -c)"; ok=0; }; \
+	grep -qE -- '->cls_id\) \{ case [0-9]+: \{ _t[0-9]+ = sp_Bcf_score\([^}]*\} case [0-9]+: \{ _t[0-9]+ = sp_TLearner_score\(' "$$tmp/dfa.c" || { echo "infer-test: FAIL (a dispatch on a base-held object took an arm for the base, whose objects never reach it)"; ok=0; }; \
+	grep -qE -- '->cls_id\) \{ case [0-9]+: \{ _t[0-9]+ = sp_Late_score\([^}]*\} default: sp_cold_path\(\); switch \(' "$$tmp/dfa.c" || { echo "infer-test: FAIL (a dispatch whose one reaching class has its arm kept the other classes' arms on its hot path)"; ok=0; }; \
+	grep -qE -- '->cls_id\) \{ case [0-9]+: \{ _t[0-9]+ = sp_Model_score\([^}]*\} case [0-9]+: \{ _t[0-9]+ = sp_Bcf_score\([^}]*\} case [0-9]+: \{ _t[0-9]+ = sp_Bcf__sg' "$$tmp/dfa.c" || { echo "infer-test: FAIL (a dispatch the base's own objects reach lost the base's arm, or kept a class that never reaches it)"; ok=0; }; \
 	rm -rf "$$tmp"; \
 	if [ $$ok -eq 1 ]; then echo "infer-test: pass (1 of 2)"; else exit 1; fi
 infer-test-2: $(SPINEL) $(SP_RT_LIB)
@@ -1929,6 +1933,11 @@ infer-test-2: $(SPINEL) $(SP_RT_LIB)
 	grep -q '"line":10,"col":0,.*"kind":"DefNode","name":"total",.*"return_nullable":false' "$$tmp/etn.json" || { echo "infer-test: FAIL (--emit-types: an Integer-returning method no nil reaches has return_nullable false)"; ok=0; }; \
 	grep -q '"line":6,"col":0,.*"kind":"DefNode","name":"find",.*"rbs":"Symbol","owner":"Object","signature":"[^"]*","widened":true}' "$$tmp/etn.json" || { echo "infer-test: FAIL (--emit-types: an untyped return carries no return_nullable)"; ok=0; }; \
 	grep -q '"line":6,"col":12,.*"kind":"RequiredParameterNode","name":"k","type":"int","rbs":"Integer","nullable":false' "$$tmp/etn.json" || { echo "infer-test: FAIL (--emit-types: a parameter record answers for its slot)"; ok=0; }; \
+	$(SPINEL) test/infer/emit_types_owner.rb --emit-types -o "$$tmp/eto.json" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-types on emit_types_owner)"; exit 1; }; \
+	grep -q '"line":8,"col":14,.*"name":"by","type":"int",.*"owner":"Ticks"}' "$$tmp/eto.json" || { echo "infer-test: FAIL (--emit-types: an includer's analysis of a module method names its owner)"; ok=0; }; \
+	grep -q '"line":8,"col":14,.*"name":"by","type":"float",.*"owner":"Meter"}' "$$tmp/eto.json" || { echo "infer-test: FAIL (--emit-types: each includer's analysis has its own record)"; ok=0; }; \
+	grep -q '"line":24,"col":8,.*"name":"x","type":"string",.*"owner":"B","singleton":true}' "$$tmp/eto.json" || { echo "infer-test: FAIL (--emit-types: a subclass's analysis of a class method names its owner)"; ok=0; }; \
+	grep -q '"line":7,"col":11,.*"name":"by","type":"int","rbs":"Integer","nullable":false}' "$$tmp/eto.json" || { echo "infer-test: FAIL (--emit-types: a record alone at its place has no owner)"; ok=0; }; \
 	$(SPINEL) test/poly_attr_writer_distinct_family_override.rb --emit-types -o "$$tmp/paf.json" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-types on distinct poly attr-writer families)"; ok=0; }; \
 	grep -q '"line":17,"col":4,.*"kind":"InstanceVariableReadNode","name":"@params","type":"str_str_hash"' "$$tmp/paf.json" && \
 	grep -q '"line":35,"col":4,.*"kind":"InstanceVariableReadNode","name":"@params","type":"str_str_hash"' "$$tmp/paf.json" || { echo "infer-test: FAIL (an unknown writer merged distinct @params families)"; ok=0; }; \

@@ -985,6 +985,20 @@ typedef struct { int cls, mi, def_class, kind, group; } CplanDisplayArm;
    direct display of cls is every object's), else the arm count, with *out
    an array the caller frees. */
 int cplan_display_arms(Compiler *c, int site, int cls, int inspect, CplanDisplayArm **out);
+/* The classes an object held as class cls at operand node site may be: cls
+   first, then the classes below it, less those no reached code names
+   (unreferenced: no object of theirs exists) and those the site's class
+   facts leave out (cls_fact_excludes; site -1 keeps them). Into ks (sized
+   nclasses); answers the count. */
+int cplan_held_classes(Compiler *c, int site, int cls, int *ks);
+/* The classes the switch of call id's dispatch of name on an object held
+   as cid takes its hot arms for (cplan_held_classes at its receiver; every
+   other class takes its arm in the cold switch in the default), or -1
+   where every class below cid takes its arm in the one switch: a call whose dispatch is not
+   its own (a conversion, an operator's delegate), one on self or with no
+   facts at its receiver, and a program whose exception reopening may lend
+   a method to any class. */
+int cplan_dispatch_held(Compiler *c, int id, int cid, const char *name, int *ks);
 /* The def of `name` that holds for an instance of cls at every state node
    id may run in (a def that ran there for sure, the version the window
    proves; an alias or a reader too with `aliased`; sg for the singleton):
@@ -3036,5 +3050,32 @@ void cplan_call_vis(Compiler *c, int id, int flags, CplanVisRefusal *out);
    not a class, module or `class << x` body (a block between them counts
    as the def's or the body's)? */
 int call_in_def_body(const NodeTable *nt, int id);
+
+/* Static `respond_to?` resolution plan (call_plan.c):
+   `ans` is 0 or 1 when folded statically, or -1 when runtime dispatch is
+   needed. When `ans < 0`, `by_cls >= 0` selects per-subclass dispatch under
+   class id `by_cls` and `exc` selects per-exception-class dispatch. When
+   `ans >= 0` or `by_cls >= 0`, `nil_obj` marks a nullable heap/String slot
+   whose nil value answers nil's own surface. */
+typedef struct {
+  int ans;
+  int nil_obj;
+  int by_cls;
+  int exc;
+} CplanRespondTo;
+
+int cplan_respond_to_user_defined(Compiler *c, int id, int recv);
+int cplan_respond_to_runtime_reaches(Compiler *c, int id, TyKind rt);
+int cplan_respond_to_guard_class(Compiler *c, TyKind rt, int cls);
+int cplan_respond_to_guard_reaches(Compiler *c, TyKind rt, const char *name);
+int cplan_respond_to_exact_class(Compiler *c, int cid, const char *qm, int include_all, int foldable, int id);
+int cplan_respond_to_bool_sides(Compiler *c, int id, const char *qm, int include_all, int foldable, int *ta, int *fa);
+int cplan_builtin_class_lacks_cmethod(Compiler *c, int k, const char *qm);
+int cplan_builtin_ancestor_def_ran(Compiler *c, int id, int k, const char *qm);
+int cplan_is_enum_cursor_name(const char *n);
+CplanRespondTo cplan_respond_to_static(Compiler *c, int id, int recv, TyKind rt, const char *qm,
+                                       int argc, const int *argv, int force_ia);
+int cplan_nil_responds_static(Compiler *c, int id, const char *qm, int argc, const int *argv, int *prog);
+int cplan_static_respond_to_cond(Compiler *c, int pred);
 
 #endif

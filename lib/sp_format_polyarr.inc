@@ -190,64 +190,26 @@ SP_FMT_LINKAGE const char *SP_FMT_FN(const char *fmt, sp_PolyArray *a) {
       long long lv = 0;
       /* A BIGNUM does not fit the long long the conversions below format, and
          truncating it printed 0 for every value past 64 bits. Render its own
-         digits in the requested base and pass them through the spec as a
-         string, which keeps the width and left-justify flags (#4010). */
+         digits in the requested base and lay them out as the binary
+         formatter does (#4010). */
       if (v.tag == SP_TAG_BIGINT && v.v.p) {
         sp_int base = (conv == 'x' || conv == 'X') ? 16 : (conv == 'o') ? 8
                     : (conv == 'b' || conv == 'B') ? 2 : 10;
         const char *bs = sp_bigint_to_s_base((sp_Bigint *)v.v.p, base);
         if (!bs) bs = "0";
-        /* a non-decimal base goes through the binary formatter: a negative
-           one is shown as its two's complement, as an Integer's is */
-        if (base != 10) {
-          wn = sp_fmt_binary_big(spec, sl, conv, bs, tmp, sizeof(tmp));
-          for (size_t wsz = sizeof(tmp) * 2; wn >= (int)(wsz / 2) && wsz <= ((size_t)1 << 30); wsz *= 2) {
-            char *w2 = (char *)realloc(wide, wsz);
-            if (!w2) { wn = (int)sizeof(tmp); free(wide); wide = NULL; break; }
-            wide = w2;
-            wn = sp_fmt_binary_big(spec, sl, conv, bs, wide, wsz);
-          }
-          if (wn < 0) {
-            free(wide);
-            SP_FMT_FREE();
-            sp_raise_cls("ArgumentError", wn == -2 ? "precision too big" : "width too big");
-          }
+        /* a negative non-decimal one is shown as its two's complement, as
+           an Integer's is */
+        wn = sp_fmt_binary_big(spec, sl, conv, bs, tmp, sizeof(tmp));
+        for (size_t wsz = sizeof(tmp) * 2; wn >= (int)(wsz / 2) && wsz <= ((size_t)1 << 30); wsz *= 2) {
+          char *w2 = (char *)realloc(wide, wsz);
+          if (!w2) { wn = (int)sizeof(tmp); free(wide); wide = NULL; break; }
+          wide = w2;
+          wn = sp_fmt_binary_big(spec, sl, conv, bs, wide, wsz);
         }
-        else {
-        /* The sign and base flags belong to the digits, not to the %s that
-           carries the width: compose them in, then keep only the width and
-           left-justify flags in the spec printf sees. */
-        int neg_b = bs[0] == '-';
-        char pre[8]; int pl = 0;
-        if (!neg_b) for (int fi = 1; fi < sl - 1; fi++) {
-          if (spec[fi] == '+') { pre[pl++] = '+'; break; }
-          if (spec[fi] == ' ') { pre[pl++] = ' '; break; }
-          if (spec[fi] != '-' && spec[fi] != '#' && spec[fi] != '0') break;
-        }
-        for (int fi = 1; fi < sl - 1; fi++) {
-          if (spec[fi] == '#') {
-            if (base == 16) { pre[pl++] = '0'; pre[pl++] = (conv == 'X') ? 'X' : 'x'; }
-            else if (base == 8) pre[pl++] = '0';
-            else if (base == 2) { pre[pl++] = '0'; pre[pl++] = (conv == 'B') ? 'B' : 'b'; }
-            break;
-          }
-          if (spec[fi] < '0' || spec[fi] > '9') continue;
-          break;
-        }
-        pre[pl] = 0;
-        char digits[512];
-        snprintf(digits, sizeof digits, "%s%s%s", neg_b ? "-" : "", pre, bs + (neg_b ? 1 : 0));
-        char bfmt[80]; int bl = 0;
-        bfmt[bl++] = '%';
-        for (int fi = 1; fi < sl - 1; fi++)
-          if (spec[fi] == '-' || (spec[fi] >= '0' && spec[fi] <= '9' && !(bl == 1 && spec[fi] == '0')))
-            bfmt[bl++] = spec[fi];
-        bfmt[bl++] = 's'; bfmt[bl] = 0;
-        wn = snprintf(tmp, sizeof(tmp), bfmt, digits);
-        if (wn >= (int)sizeof(tmp) && (wide = (char *)malloc((size_t)wn + 1)) != NULL)
-          snprintf(wide, (size_t)wn + 1, bfmt, digits);
-        else if (wn >= (int)sizeof(tmp)) wn = (int)sizeof(tmp) - 1;
-        if (conv == 'X') for (char *q = wide ? wide : tmp; *q; q++) if (*q >= 'a' && *q <= 'f') *q -= 32;
+        if (wn < 0) {
+          free(wide);
+          SP_FMT_FREE();
+          sp_raise_cls("ArgumentError", wn == -2 ? "precision too big" : "width too big");
         }
       }
       else {
@@ -343,6 +305,54 @@ SP_FMT_LINKAGE const char *SP_FMT_FN(const char *fmt, sp_PolyArray *a) {
 #ifndef SP_FMT_NO_FLOAT
 else if (conv == 'f' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G' ||
          conv == 'a' || conv == 'A') {
+      /* an Integer under %f is its own digits and then the precision's zeros,
+         as CRuby lays it out: through a double, one past 2**53 printed a
+         neighbour (9007199254740993 as ...992.0) */
+      if (conv == 'f' && (v.tag == SP_TAG_INT || (v.tag == SP_TAG_BIGINT && v.v.p))) {
+        int left = 0, plus = 0, space = 0, zero = 0, width = 0, prec = 6, in_prec = 0;
+        for (size_t fi = 1; fi + 1 < sl; fi++) {
+          char fc = spec[fi];
+          if (fc == '-') left = 1;
+          else if (fc == '+') plus = 1;
+          else if (fc == ' ') space = 1;
+          else if (fc == '0' && !in_prec && width == 0) zero = 1;
+          else if (fc == '.') { in_prec = 1; prec = 0; }
+          else if (fc >= '0' && fc <= '9') {
+            int *np = in_prec ? &prec : &width;
+            if (*np > (INT32_MAX - (fc - '0')) / 10) {
+              SP_FMT_FREE();
+              sp_raise_cls("ArgumentError", in_prec ? "precision too big" : "width too big");
+            }
+            *np = *np * 10 + (fc - '0');
+          }
+        }
+        char ib[24]; const char *ds; int neg;
+        if (v.tag == SP_TAG_INT) {
+          neg = v.v.i < 0;
+          uint64_t uv = neg ? (uint64_t)(-(v.v.i + 1)) + 1ULL : (uint64_t)v.v.i;
+          int n = sp_u64_ndigits(uv);
+          sp_u64_write_back(ib + n, uv); ib[n] = 0; ds = ib;
+        }
+        else {
+          ds = sp_bigint_to_s_base((sp_Bigint *)v.v.p, 10);
+          neg = ds[0] == '-';
+          if (neg) ds++;
+        }
+        size_t nd = strlen(ds);
+        char sign = neg ? '-' : plus ? '+' : space ? ' ' : 0;
+        size_t body = (sign ? 1 : 0) + nd + (prec > 0 ? 1 + (size_t)prec : 0);
+        size_t pad = (size_t)width > body ? (size_t)width - body : 0;
+        SP_FMT_ENSURE(body + pad);
+        char *dst = buf + out;
+        if (!left && !zero && pad) { memset(dst, ' ', pad); dst += pad; }
+        if (sign) *dst++ = sign;
+        if (!left && zero && pad) { memset(dst, '0', pad); dst += pad; }
+        memcpy(dst, ds, nd); dst += nd;
+        if (prec > 0) { *dst++ = '.'; memset(dst, '0', (size_t)prec); dst += prec; }
+        if (left && pad) { memset(dst, ' ', pad); dst += pad; }
+        out += body + pad;
+        continue;
+      }
       char fmt_use[80];
       memcpy(fmt_use, spec, sl); fmt_use[sl] = 0;
       double dv = 0;
@@ -489,20 +499,20 @@ else if (conv == 'c') {
       }
       /* the character occupies one column; honor a width and the '-' flag */
       int left = 0, width = 0;
-      for (size_t fi = 1; fi + 1 < sl; fi++) {
+      for (size_t fi = 1; fi + 1 < sl && spec[fi] != '.'; fi++) {
         char fc = spec[fi];
         if (fc == '-') left = 1;
-        else if (fc >= '0' && fc <= '9') width = width * 10 + (fc - '0');
+        else if (fc >= '0' && fc <= '9') {
+          if (width > (INT32_MAX - (fc - '0')) / 10) { SP_FMT_FREE(); sp_raise_cls("ArgumentError", "width too big"); }
+          width = width * 10 + (fc - '0');
+        }
       }
-      int pad = width > 1 ? width - 1 : 0;
-      if ((size_t)(clen + pad) >= sizeof(tmp)) pad = (int)sizeof(tmp) - clen - 1;
-      if (pad < 0) pad = 0;
-      int o2 = 0;
-      if (!left) for (int i = 0; i < pad; i++) tmp[o2++] = ' ';
-      memcpy(tmp + o2, cbuf, (size_t)clen); o2 += clen;
-      if (left) for (int i = 0; i < pad; i++) tmp[o2++] = ' ';
-      tmp[o2] = 0;
-      wn = o2;
+      size_t pad = width > 1 ? (size_t)width - 1 : 0;
+      SP_FMT_ENSURE((size_t)clen + pad);
+      if (!left && pad) { memset(buf + out, ' ', pad); out += pad; }
+      memcpy(buf + out, cbuf, (size_t)clen); out += (size_t)clen;
+      if (left && pad) { memset(buf + out, ' ', pad); out += pad; }
+      continue;
     }
 else {
       /* CRuby: an unknown / truncated conversion is a hard error */

@@ -97,12 +97,12 @@ static void emit_spawn_fd_options(Buf *b, int tkv, int tfd, int tth, int topts, 
       "        }\nelse if (_fdv.v.i == sp_sym_intern(\"err\")) { "
       "          sp_PolyArray_push(_t%d, sp_box_int(2)); "
       "        }\nelse { "
-      "          sp_process_spawn_fail(_t%d, \"ArgumentError\", \"bad redirect value\"); "
+      "          sp_process_spawn_fail(_t%d, \"ArgumentError\", \"wrong exec redirect\"); "
       "        } "
       "      }\nelse if (_fdv.tag == SP_TAG_INT) { "
       "        sp_PolyArray_push(_t%d, sp_box_int((int)_fdv.v.i)); "
       "      }\nelse { "
-      "        sp_process_spawn_fail(_t%d, \"ArgumentError\", \"bad redirect value\"); "
+      "        sp_process_spawn_fail(_t%d, \"ArgumentError\", \"wrong exec redirect\"); "
       "      } "
       "    }\nelse { "
       "      sp_process_spawn_fail(_t%d, \"ArgumentError\", \"bad child-array shape\"); "
@@ -111,7 +111,10 @@ static void emit_spawn_fd_options(Buf *b, int tkv, int tfd, int tth, int topts, 
       "    sp_PolyArray_push(_t%d, sp_box_int(-2)); "   /* :close: the child's descriptor is closed (SP_SPAWN_FD_CLOSE) */
       "  }\nelse { "
       "    sp_process_fd_range_box(_v); "   /* (a Bignum, past a C int: RangeError, where sp_int is 32 bits too) */
-      "    sp_process_spawn_fail(_t%d, \"ArgumentError\", \"bad redirect type\"); "
+      "    { const char *_rs = _v.tag == SP_TAG_SYM ? sp_sym_name_str((sp_sym)_v.v.i) : NULL; "   /* a Symbol names itself, as CRuby's message does; */
+      "      sp_process_spawn_fail(_t%d, \"ArgumentError\", !_rs ? \"wrong exec redirect action\" : "   /* a name with a NUL is CRuby's error for that */
+      "        sp_str_byte_len(_rs) != (sp_int)strlen(_rs) ? \"string contains null byte\" : "
+      "        sp_sprintf(\"wrong exec redirect symbol: %%s\", _rs)); } "
       "  } "
       "}}\nelse { sp_PolyArray_push(_t%d, sp_box_int(-1)); } }",
       tkv, tfd, tkv, tth, i, tfd,
@@ -351,7 +354,7 @@ static void emit_file_write_head(Compiler *c, const char *fn, const int *argv, B
 static int emit_file_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int rcore, int argc, const int *argv) {
   enum {
     FOP_BASENAME2 = MOD_OP_BASE, FOP_READ, FOP_PIPE_P, FOP_REALDIRPATH2, FOP_PATH_ID,
-    FOP_EXPAND_PATH, FOP_CHOWN, FOP_FNMATCH, FOP_DIRNAME2, FOP_CHMOD, FOP_TRUNCATE,
+    FOP_EXPAND_PATH, FOP_ABSOLUTE_PATH, FOP_CHOWN, FOP_FNMATCH, FOP_DIRNAME2, FOP_CHMOD, FOP_TRUNCATE,
     FOP_WRITE, FOP_EXISTS_REMOVED, FOP_MKFIFO, FOP_UMASK, FOP_UTIME, FOP_FILE_P,
     FOP_DELETE, FOP_RENAME, FOP_JOIN, FOP_READLINES
   };
@@ -384,7 +387,7 @@ static int emit_file_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
     {"basename", FOP_BASENAME2, 2, 2, NULL, 0}, {"read", FOP_READ, 1, -1, NULL, 0},
     {"binread", FOP_READ, 1, 3, NULL, 1}, {"pipe?", FOP_PIPE_P, 1, 1, NULL, 0},
     {"realdirpath", FOP_REALDIRPATH2, 2, 2, NULL, 0}, {"path", FOP_PATH_ID, 1, 1, NULL, 0},
-    {"absolute_path", FOP_EXPAND_PATH, 1, 2, NULL, 0}, {"expand_path", FOP_EXPAND_PATH, 1, 2, NULL, 0},
+    {"absolute_path", FOP_ABSOLUTE_PATH, 1, 2, NULL, 0}, {"expand_path", FOP_EXPAND_PATH, 1, 2, NULL, 0},
     {"chown", FOP_CHOWN, 3, 3, NULL, 0}, {"fnmatch", FOP_FNMATCH, 2, -1, NULL, 0},
     {"fnmatch?", FOP_FNMATCH, 2, -1, NULL, 0}, {"dirname", FOP_DIRNAME2, 2, 2, NULL, 0},
     {"chmod", FOP_CHMOD, 2, 2, NULL, 0}, {"truncate", FOP_TRUNCATE, 2, 2, NULL, 0},
@@ -520,8 +523,8 @@ static int emit_file_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
       case FOP_PATH_ID:
         /* the identity is only for path-like values: File.path(nil) raises */
         emit_path_expr(c, argv[0], b); return 1;
-      case FOP_EXPAND_PATH:
-        buf_puts(b, "sp_file_expand_path("); emit_path_expr(c, argv[0], b); buf_puts(b, ", ");
+      case FOP_EXPAND_PATH: case FOP_ABSOLUTE_PATH:
+        buf_puts(b, arm->op == FOP_EXPAND_PATH ? "sp_file_expand_path(" : "sp_file_absolute_path("); emit_path_expr(c, argv[0], b); buf_puts(b, ", ");
         if (argc == 2) emit_path_expr(c, argv[1], b); else buf_puts(b, "(const char *)0");
         buf_puts(b, ")"); return 1;
       case FOP_CHOWN:  /* File.chown(uid, gid, path); nil id -> -1 (#2987) */
@@ -701,7 +704,7 @@ static int emit_file_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
       }
       case FOP_READLINES: {
         /* File.readlines(path[, sep][, chomp: true]) (#2820) */
-        int csep = -1;
+        int csep = -1, pos[2], np = 0;
         Buf chomp; memset(&chomp, 0, sizeof chomp);
         for (int ki = 1; ki < argc; ki++) {
           NodeKind kk = nt_kind(nt, argv[ki]);
@@ -709,7 +712,12 @@ static int emit_file_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
             int cv = struct_kwarg_value(c, argv[ki], "chomp");
             emit_kw_flag(c, cv, &chomp);
           }
-          else csep = argv[ki];
+          else { csep = argv[ki]; if (np < 2) pos[np++] = argv[ki]; }
+        }
+        /* a limit, a nil separator or a boxed argument is read as IO#readlines reads it */
+        if (np == 2 || (np == 1 && (!ty_is_string(repr_as_ty(c, csep)) || repr_of(c, csep).kind == RK_BOXED))) {
+          emit_io_readlines_args(c, NULL, argv[0], pos, np, chomp.p ? chomp.p : "0", b);
+          free(chomp.p); return 1;
         }
         /* a flag decided at run time takes the separator form, which carries it */
         if (csep >= 0 || (chomp.p && !sp_streq(chomp.p, "0") && !sp_streq(chomp.p, "1"))) {

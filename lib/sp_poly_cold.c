@@ -6159,8 +6159,7 @@ static sp_ArithSeq *sp_aseq_of(sp_Enumerator *e, const char *m) {
 static sp_RbVal sp_aseq_idiv(sp_RbVal a, sp_RbVal b) {
   if (a.tag == SP_TAG_FLT || b.tag == SP_TAG_FLT) {
     sp_float d = floor(sp_poly_to_f(a) / sp_poly_to_f(b));
-    if (isnan(d) || isinf(d)) sp_raise_cls("FloatDomainError", isnan(d) ? "NaN" : d < 0 ? "-Infinity" : "Infinity");
-    return sp_box_int((sp_int)d);
+    return sp_box_f_to_int(d);
   }
   if (a.tag == SP_TAG_INT && b.tag == SP_TAG_INT && b.v.i != -1) {
     sp_int n = a.v.i / b.v.i;
@@ -6196,7 +6195,7 @@ static int sp_aseq_span(sp_ArithSeq *q, sp_RbVal *last, sp_RbVal *len) {
 static sp_RbVal sp_aseq_size_of(sp_ArithSeq *q) {
   if (q->flt) {
     if (isinf(q->fn) || isnan(q->fn)) return sp_box_float(q->fn);
-    return sp_box_int((sp_int)q->fn);
+    return sp_box_f_to_int(q->fn);
   }
   if (q->end.tag == SP_TAG_NIL) return sp_box_float(INFINITY);
   sp_RbVal last = sp_box_nil(), len = sp_box_int(0);
@@ -6739,7 +6738,7 @@ sp_int sp_poly_Integer(sp_RbVal v) {
   if (v.tag == SP_TAG_FLT) {
     if (!isfinite(v.v.f))
       sp_raise_cls("FloatDomainError", isnan(v.v.f) ? "NaN" : v.v.f > 0 ? "Infinity" : "-Infinity");
-    return (sp_int)v.v.f;
+    return sp_float_fit_i(v.v.f);
   }
   if (sp_rbval_is_string(v)) return (sp_int)sp_str_to_i_strict(sp_rbval_string_bytes(v) ? sp_rbval_string_bytes(v) : sp_str_empty);
   /* Integer(Rational) truncates toward zero, as Rational#to_i does: the
@@ -8366,7 +8365,7 @@ sp_RbVal sp_kernel_Integer_val(sp_RbVal v, sp_int base, int raise) {
      strict arm below a Bignum would be cut to 64 bits before the slot's own
      check could refuse it */
   if (!base && (v.tag == SP_TAG_INT || v.tag == SP_TAG_BIGINT)) return v;
-  if (raise && !base) return sp_box_int(sp_poly_Integer(v));
+  if (raise && !base) return v.tag == SP_TAG_FLT ? sp_box_f_to_int(v.v.f) : sp_box_int(sp_poly_Integer(v));
   /* with a base only a String converts (a plain one or a shared handle) */
   if (base) {
     if ((s = sp_obj_conv_str_of(v)) != NULL) return sp_obj_conv_str_Integer(s, base, raise);
@@ -8374,7 +8373,7 @@ sp_RbVal sp_kernel_Integer_val(sp_RbVal v, sp_int base, int raise) {
     return sp_box_nil();
   }
   if (v.tag == SP_TAG_INT || v.tag == SP_TAG_BIGINT) return v;
-  if (v.tag == SP_TAG_FLT) return isnan(v.v.f) || isinf(v.v.f) ? sp_box_nil() : sp_box_int((sp_int)v.v.f);
+  if (v.tag == SP_TAG_FLT) return isnan(v.v.f) || isinf(v.v.f) ? sp_box_nil() : sp_box_f_to_int(v.v.f);
   if (sp_rbval_is_string(v)) return sp_obj_conv_str_Integer(sp_rbval_string_bytes(v) ? sp_rbval_string_bytes(v) : sp_str_empty, 0, 0);
   /* a Rational truncates, as the strict form does */
   if (sp_poly_is_rat_kind(v)) {
@@ -9216,12 +9215,7 @@ sp_RbVal sp_poly_prec_n(sp_RbVal v, sp_int n, int op) {
   if (v.tag == SP_TAG_FLT) {
     double x = v.v.f;
     if (n > 0) return sp_box_float(sp_float_prec_op(x, n, op));
-    sp_poly_flo_domain_ck(x);
-    double f = pow(10, (double)(-n));
-    if (isinf(f)) return sp_box_int(0);
-    double q = x / f;
-    q = op == SP_PREC_FLOOR ? floor(q) : op == SP_PREC_CEIL ? ceil(q) : trunc(q);
-    return sp_box_int((sp_int)(q * f));
+    return sp_float_round_digits_v(op == SP_PREC_FLOOR ? 'f' : op == SP_PREC_CEIL ? 'c' : 't', x, n, -1);
   }
   /* the typed Integer path's helper, whose multiple may pass the word and
      be a Bignum (-1.floor(-19) is -10**19) */
@@ -13794,7 +13788,7 @@ sp_RbVal sp_enum_with_index_kept(sp_Enumerator *e, sp_PolyArray *items, sp_PolyA
   for (sp_int i = 0; i < items->len && i < mapped->len; i++)
     if (sp_poly_truthy(mapped->data[i]) == keep) sp_PolyArray_push(r, items->data[i]);
   sp_RbVal src = e->source;
-  if (src.tag == SP_TAG_OBJ && sp_poly_is_hash_kind(src.cls_id))
+  if (src.tag == SP_TAG_OBJ && sp_poly_is_hash_kind(src.cls_id) && strcmp(m, "find_all"))
     return sp_poly_to_h_m(sp_box_poly_array(r));
   return sp_box_poly_array(r);
 }
@@ -14351,7 +14345,7 @@ sp_RbVal sp_poly_range_pct(sp_RbVal a, sp_RbVal b) {
   return sp_box_obj(sp_aseq_new(a, b, sp_box_nil(), SP_ASEQ_RANGE | SP_ASEQ_PCT | 1), SP_BUILTIN_ENUMERATOR);
 }
 
-sp_RbVal sp_int_round_digits_v(int op, sp_int v, sp_int nd) {
+static sp_RbVal sp_int_round_digits_m(int op, sp_int v, sp_int nd, int mode) {
   if (op == 'r') sp_int_round_check_ndigits(nd);
   if (nd >= 0) return sp_box_int(v);
   /* (the largest power of ten an sp_int holds: 10**18, or 10**9 on a 32-bit word) */
@@ -14361,11 +14355,13 @@ sp_RbVal sp_int_round_digits_v(int op, sp_int v, sp_int nd) {
   if (op == 'c') k = r != 0 && v > 0 ? q + 1 : q;
   else if (op == 'f') k = r != 0 && v < 0 ? q - 1 : q;
   else if (op == 't') k = q;
-  else if (p < lim) k = v >= 0 ? (r >= f / 2 ? q + 1 : q) : (-r >= f / 2 ? q - 1 : q);
+  else if (p > lim) k = 0;
   else {
     /* (10**p / 2 is past every sp_int for p > lim; at p == lim it is 5 * 10**(lim - 1)) */
-    sp_int g = sp_ipow10(lim - 1);
-    k = p == lim && v / g >= 5 ? 1 : p == lim && v / g <= -5 ? -1 : 0;
+    sp_int h = p < lim ? f / 2 : 5 * sp_ipow10(lim - 1);
+    int tie_up = mode == 1 || (mode == 0 && q % 2 != 0);   /* 0 even / 1 up / 2 down */
+    if (r >= 0) k = r > h || (r == h && tie_up) ? q + 1 : q;
+    else k = r < -h || (r == -h && tie_up) ? q - 1 : q;
   }
   if (k == 0) return sp_box_int(0);
   sp_int m;
@@ -14374,6 +14370,8 @@ sp_RbVal sp_int_round_digits_v(int op, sp_int v, sp_int nd) {
   sp_Bigint *kb = sp_bigint_new_int(k); SP_GC_ROOT(kb);
   return sp_box_bigint(sp_bigint_mul(kb, pw));
 }
+sp_RbVal sp_int_round_digits_v(int op, sp_int v, sp_int nd) { return sp_int_round_digits_m(op, v, nd, 1); }
+sp_RbVal sp_int_round_half(sp_int v, sp_int nd, int mode) { return sp_int_round_digits_m('r', v, nd, mode); }
 
 void sp_poly_frozen_delete_scan(sp_PolyArray *a, sp_RbVal v, void *owner, sp_int cls) {
   SP_GC_ROOT(a); SP_GC_ROOT_RBVAL(v);
@@ -15656,6 +15654,18 @@ void sp_poly_arr_live_truncate(sp_RbVal a, sp_int n) {
     case SP_BUILTIN_STR_ARRAY:  ((sp_StrArray *)a.v.p)->len = n; return;
     case SP_BUILTIN_POLY_ARRAY: ((sp_PolyArray *)a.v.p)->len = n; return;
     case SP_BUILTIN_PTR_ARRAY:  ((sp_PtrArray *)a.v.p)->len = n; return;
+  }
+}
+
+void sp_poly_arr_live_grow(sp_RbVal a, sp_int n) {
+  if (a.tag != SP_TAG_OBJ || !a.v.p || n <= sp_poly_arr_len(a)) return;
+  switch (a.cls_id) {
+    case SP_BUILTIN_INT_ARRAY:
+    case SP_BUILTIN_SYM_ARRAY:  sp_IntArray_set_nil((sp_IntArray *)a.v.p, n - 1); return;
+    case SP_BUILTIN_FLT_ARRAY:  sp_FloatArray_set_nil((sp_FloatArray *)a.v.p, n - 1); return;
+    case SP_BUILTIN_STR_ARRAY:  sp_StrArray_set_e((sp_StrArray *)a.v.p, n - 1, NULL); return;
+    case SP_BUILTIN_POLY_ARRAY: sp_PolyArray_set((sp_PolyArray *)a.v.p, n - 1, sp_box_nil()); return;
+    case SP_BUILTIN_PTR_ARRAY:  sp_PtrArray_set_grow((sp_PtrArray *)a.v.p, n - 1, NULL); return;
   }
 }
 

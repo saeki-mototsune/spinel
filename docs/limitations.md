@@ -77,6 +77,7 @@ registry, or stack reification -- none of which exist in a flat compiled binary.
 | A `def to_ary` in a reopened builtin class (`class String`, `class Integer`) under an `if` or `unless` only the run time decides (`unless ARGV.any?; class String; def to_ary = [self, 2]; end; end`) | refused at compile time | the implicit conversions (a block's `\|x, y\|` destructuring) would not call it, answering as if the branch had not run. Define it unconditionally |
 | An `include` or `extend` of a builtin module (`Comparable`, `Enumerable`, `Kernel`) in a class or module body under an `if` or `unless` only the run time decides (`include Comparable if ARGV.empty?`), where the ancestry does not hold the module already as far as the class records tell | refused at compile time | the ancestry (`include?`, `is_a?`) and the module's methods (`==` through `<=>`, `clamp`) would answer as if it had not run. Include or extend it unconditionally. Where the ancestry holds the module already the mixin changes nothing, so it is allowed: Kernel in a class under Object, a module a superclass includes, Enumerable in an Array or Hash subclass, and for an `extend` the singleton side (Kernel always). `include ::Kernel if c` in a class under BasicObject is refused, since Kernel is not in its ancestry. An include of a module of the program under such a condition is told by a cell its statement sets |
 | An implicit conversion of a value of a builtin class whose conversion hook (`to_a`, `to_ary`, `to_str`, `to_hash`, `to_proc`) the program redefines in a reopening of the class, or of Object, Kernel or BasicObject: a splat (`[*5]` with `Integer#to_a`), a multiple assignment's or a block's destructuring (`a, b = 1.5`, `map { \|a, b\| }` with `Float#to_ary`), a `&` (`&:sym` with `Symbol#to_proc`), a `**` (with `Range#to_hash`), a String's `+` (with `Integer#to_str`) and an argument the other String methods and `File.join`, `File.basename`, `Regexp.escape`, `Regexp.union`, `String.new`, `String()` or an element `Array#join` convert to a String (`s.include?(5)`, `File.join("a", :b)`), also on a boxed value where the program redefines the hook for such a class (at a `&`, for any builtin class: a boxed operand is converted through no `to_proc` of the program's, Integer's and String's included) | refused at compile time, at the conversion | the conversion would not call the program's method, answering as if it were not there. Call the hook explicitly there (`[*5.to_a]`). Defining the hook, calling it, `respond_to?`, `Kernel#String` and a `&` of a program's object through `Object#to_proc` are not refused, and neither are the pairs the conversions do call: String's `to_ary`, `to_str` and `to_proc`, Integer's and Float's `to_proc`, Array's `to_a`, `to_ary` and `to_proc`, Hash's `to_a` and `to_hash`, NilClass's `to_a` and `to_hash`. Of those, `<<` and `concat` append an Integer as its codepoint, `String()` calls a Symbol's `to_str` and `Regexp.escape` takes its name, as in CRuby, and interpolation and `format` call `to_s`. `==` and `===` with an Array or a Symbol answer right (false, as their own `==` does) and are not refused |
+| A `puts` of an Array, or an `Array#join`, whose elements are of a builtin class whose `to_s` the program redefines in a reopening (`class Integer; def to_s(*) = "INT"; end`, then `puts [1, 2]` or `[1, 2].join(",")`) | refused at compile time, at the Array | the elements would be written by the builtin's own conversion, not the program's `to_s`. Map them explicitly there (`puts [1, 2].map(&:to_s)`). A value of such a class as an argument of `puts`, `print`, `IO#write` or `IO#<<`, or as a part of an interpolation, converts through the program's `to_s`, as in CRuby. A value whose class only the run time knows (boxed) is written by the builtin's `to_s` |
 | A class's singleton class (`Foo.singleton_class`, self in a `class << Foo` body, `class << Foo; self; end`): its superclass and ancestors (`superclass`, `ancestors`, `<`, `<=`, `include?`, `included_modules`), and its method table beyond `instance_methods(false)`, `method_defined?(:m)` and `public_method_defined?(:m)` (`instance_methods`, `instance_method`, `private_method_defined?`, ...) | refused at compile time where the receiver is seen to be one; for a singleton class held in a variable they raise NotImplementedError when they run | the singleton class is a value of its own: it prints as `#<Class:Foo>`, its `name` is nil, it is equal only to itself and is a Hash key of its own, `singleton_class?` is true, and `new` raises TypeError as in CRuby. Its ancestry (`#<Class:Foo>`, `#<Class:Object>`, ..., `Class`, `Module`, ...) is not modeled. The singleton class of an object other than a class (`obj.singleton_class`), and that of a singleton class, are still refused |
 | An instance variable of a Time (`@x = v` in a method added to Time, `t.instance_variable_set(:@x, v)`) | raises NotImplementedError when it runs | a Time is copied by value, so it has no one identity for the variable to live on. A String, an Array, a Hash, a Random, a Proc, an exception and a class value keep their instance variables, in a table keyed by the object (as CRuby's); a String's is keyed by the String object, and its `dup` and `clone` copy them; a class value's own class-level slots stay where its class methods read them, and its `instance_variables` lists those only its class methods wrote after the reflective sets. An Integer, a Float, a Symbol, nil, true, false and a Range read nil and raise FrozenError on a write, as in CRuby. An ivar of a builtin value as a multiple-assignment target (`@a, @b = x, y` in an Array method) is refused: assign each on its own |
 | A subclass of a builtin value class: `class Pattern < Regexp`, and likewise Proc, Method, UnboundMethod, Integer, Float, Symbol, Rational, Complex, NilClass, TrueClass, FalseClass, MatchData, Random, Enumerator, IO, File, Dir, Thread, Fiber, Mutex, Queue, SizedQueue, ConditionVariable, OpenStruct, BasicSocket, IPSocket, TCPSocket, TCPServer, UDPSocket, UNIXSocket, UNIXServer, Socket (these eight in a program that requires "socket"), or a class a package binds to C that does not declare `native_subclass`; also `Thread::Queue` | refused at compile time, naming the class | the subclass would be built as a plain object: none of the parent's methods reach it, its constructor takes none of the parent's arguments, and `p`, `to_s`, `==` and `respond_to?` answer as for an Object. Supporting it needs an instance that IS a Regexp (Integer, ...) with the subclass's methods dispatched on it, as an Array, a Hash, a String, a Time or a Range subclass's is (below); until then, keep the value in an instance variable of a class of your own. A subclass of Object, BasicObject, an exception, Struct / Data, Numeric, or a package class written in Ruby (Set, Date, BigDecimal) works, as does a class of the program's own that shares a builtin's name under a namespace (`Jobs::Queue`). So does a subclass of StringIO, whose instance is a StringIO with its own instance variables after it: StringIO's methods reach it, `super` in its methods reaches StringIO's, and its initialize must call `super` (one that does not is refused, where CRuby raises IOError on the first use). Its `dup` and `clone` raise NoMethodError, as StringIO's do |
@@ -201,16 +202,24 @@ between updates but the IV and how far into it they are.
 `OpenSSL::PKey.read` reads EC keys, private (SEC1 or PKCS#8) or public, from
 PEM or DER into a `PKey::EC`, and RSA keys (PKCS#1 or PKCS#8) into a
 `PKey::RSA`, which signs with `sign` and `sign_pss` when it has its private
-half and has no `n`, `d` or other BN readers; any other kind of key raises
-`PKeyError` naming EC and RSA as the kinds it reads, where CRuby answers a
-DSA or DH object.
+half and has no `n`, `d` or other BN readers, and Ed25519 keys, private
+(PKCS#8) or public (SubjectPublicKeyInfo), into a `PKey`; any other kind of
+key raises `PKeyError` naming EC, RSA and Ed25519 as the kinds it reads, where
+CRuby answers a DSA or DH object.
+`PKey::RSA.new` reads the same RSA keys from PEM or DER, and a bare PKCS#1
+public key too; it takes no passphrase, and `RSA.new(bits)` does not generate
+a key.
 EC keys expose `group.curve_name`, SPKI `public_to_der`, PKCS#8
 `private_to_der` / `private_to_pem`, and `dsa_sign_asn1` / `dsa_verify_asn1`
-over an already-computed digest with DER signatures. `EC::Group` supplies
+over an already-computed digest with DER signatures. `sign` / `verify` take the
+digest and the data, as CRuby's do, over the same DER signatures; the digest is
+SHA1, SHA256, SHA384 or SHA512. `EC::Group` supplies
 curve metadata only. `PKey.new_raw_private_key("ED25519", seed)` supports
-`sign(nil, data)` with a 32-byte seed on OpenSSL 1.1.1 or later; Ed25519
-verification, raw public-key extraction and import through `PKey.read`
-are not supported.
+`sign(nil, data)` with a 32-byte seed on OpenSSL 1.1.1 or later. An Ed25519
+key, from a seed or read, answers `verify(nil, signature, data)`, `oid` and
+`raw_public_key`; one read from a public key only verifies, and its `sign`
+raises `PKeyError` as CRuby's does. `raw_private_key` and import from raw
+public bytes (`new_raw_public_key`) are not supported.
 EC parameters with no key in them raise too, where CRuby answers a `PKey::EC`
 with neither half, and so does an encrypted PEM, since there is no passphrase
 argument.
@@ -520,7 +529,7 @@ Limited today, but additively fixable; listed roughly easiest-first.
 | The value of `super` in `initialize` (`c = super`, `super.frozen?`, `c = if f then super else [] end`) when the parent's `initialize` is the program's own, and the value of an explicit call of the program's `initialize` (`x = o.send(:initialize)`, `p o.initialize(2)` after `public :initialize`, `def reset = o.initialize`) unless that `initialize` answers nil | refused at compile time, naming the line | an `initialize` is compiled to return nothing, since `new` drops its value; one whose value a subclass's `super` or an explicit call asks for would return its last value instead. An explicit call made for its effect (`o.send(:initialize, 5)` as a statement) runs it, and one whose visibility refuses it (a private `initialize` called on another object, a protected one from outside its classes, `public_send(:initialize)`) raises NoMethodError as in CRuby. A call in a method the program never calls is not refused |
 | A call the program writes of a method an Array, a Hash, a String, an Integer, a Float, a Symbol or a Range has, on a value of that type, that the compiler has no route for (`h.transform_values` with no block) | refused at compile time, naming the class and the method; with `--defer-refusals` the call raises `NotImplementedError` where it runs. It used to raise `NoMethodError`, which CRuby does not | each such call is its own missing route, additive |
 | `Array#hash` (and arrays as hash keys) | unsupported | a builtin is additive, but array *keys* need the fundamental key-dispatch above |
-| `IO.popen` without a block, or with a mode that both reads and writes (`"r+"`) or is known only at run time | refused at compile time, naming it (a block with a read or a write mode is supported) | the bundled `open3` package's `Open3.popen3` / `popen2` / `popen2e` hold pipes open over a child, `Open3.capture2` / `capture3` (with `stdin_data:`) collect its output, and `Process.spawn` with pipes covers the rest; the method itself, an IO that is both the child's input and output, is not routed yet |
+| `IO.popen` without a block, or with a mode that both reads and writes (`"r+"`), is known only at run time, or names an encoding to convert to (`"w:UTF-16LE"`; UTF-8 and BINARY are taken) | refused at compile time, naming it (a block with a read or a write mode is supported) | the bundled `open3` package's `Open3.popen3` / `popen2` / `popen2e` hold pipes open over a child, `Open3.capture2` / `capture3` (with `stdin_data:`) collect its output, and `Process.spawn` with pipes covers the rest. They carry the bytes as they are: none converts to an encoding such as UTF-16LE (see *Mixed / non-UTF-8 encodings* under [Fundamental limits](#fundamental-limits-inherent-to-aot)). The method itself, an IO that is both the child's input and output, is not routed yet |
 | `File.read` with an options hash other than an encoding (`mode:`, `open_args:`, a transcoding encoding) | refused at compile time, naming it | `encoding:` / `external_encoding:` of UTF-8 reads as the call without it, and of BINARY / ASCII-8BIT as `File.binread`; `File.open` takes a mode |
 | Sockets | TCP / UDP / UNIX-domain, as IO handles -- see below | additive: each missing class and method is its own runtime binding |
 | A read-only `File.open` of a named pipe (FIFO) while another thread is alive | the open returns when the writer sends its first byte or (on Linux) closes, where CRuby's returns when the writer opens; on macOS a writer that closes without sending a byte leaves the open waiting | a green thread cannot sit in the blocking `open(2)`: that would stall every thread of its worker. It opens the FIFO non-blocking and sleeps in the scheduler until the descriptor is readable, and Linux reports a writer's open on the reader's descriptor only through the data or the hangup that follows it; macOS reports only the data. The reader is asleep for the whole wait (`Thread#status` is `"sleep"`, `Thread#kill` ends it), and reads nothing while it waits. On Linux a program differs only where the writer waits for the reader's open before it writes (the reader signals after `File.open` returns, the writer writes on that signal): both then wait. On macOS a program also differs where the writer opens and closes without writing (`: > fifo`): the open keeps waiting. With no other thread alive the open is the blocking one and returns as CRuby's does |
@@ -591,9 +600,12 @@ A parameter default that WRITES a local the method body READS -- the
 the call site, where the write could not reach the body: the parameter's
 default becomes the private symbol `:__sp_absent`, the locals are declared
 nil ahead of the body, and a guard binds the parameter from the original
-default when it sees the symbol. The parameter's inferred type therefore
-includes Symbol (a scalar parameter widens to a boxed one), and a caller
-passing that very symbol is taken as omitting the argument.
+default when it sees the symbol (compared by identity: an argument's own `==`
+is not called). A method whose defaults name `$_` runs every default that is
+not a literal the same way, in order, since `$_` there is the method's own.
+The parameter's inferred type therefore includes Symbol (a scalar parameter
+widens to a boxed one), and a caller passing that very symbol is taken as
+omitting the argument.
 
 A module method's optional parameter default is typed in the MODULE's own
 scope, which cannot see the including class's instance-variable types. A
@@ -2091,6 +2103,15 @@ Rational(1, 2) + Complex(1, 2)          # => (1.5+2i)         (CRuby: ((3/2)+2i)
 Complex(Rational(1, 2), Rational(1, 3)) # => (0.5+0.3333333333333333i)
                                         #                     (CRuby: ((1/2)+(1/3)*i))
 Rational(3, 4).i                        # => (0+0.75i)        (CRuby: (0+(3/4)*i))
+```
+
+The same float slot holds an `Integer` component exactly only up to 2**53; a
+larger one keeps its `Integer` class but rounds to the nearest double:
+
+```ruby
+12345678901234567.to_c                  # => (12345678901234568+0i)
+                                        #                     (CRuby: (12345678901234567+0i))
+Complex(2**60 + 1, 0).real == 2**60 + 1 # => false            (CRuby: true)
 ```
 
 `Rational` and `Complex` values box into heterogeneous (poly) arrays and hashes

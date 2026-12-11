@@ -739,6 +739,15 @@ static inline void *sp_gc_freeze(void *p) { if (p) ((sp_gc_hdr *)((char *)p - si
    pushed to again, so Ruby refuses it outright. Names the receiver the way
    CRuby's message does. */
 SP_NORETURN SP_COLD void sp_raise_cannot_freeze(const char *cls, void *p);
+/* Called at the head of a path only an object the class facts miss reaches
+   (a typed dispatch's fallback switch): cold and never inlined, so the C
+   compiler lays that path out of the hot one. (The empty asm keeps the
+   call.) */
+static SP_NOINLINE SP_COLD void sp_cold_path(void) {
+#if defined(__GNUC__)
+  __asm__ __volatile__("");
+#endif
+}
 /* marker-prefixed message: see sp_raise_frozen_array (lib/sp_alloc.h) */
 static SP_NOINLINE SP_COLD void sp_raise_frozen_hash(void){sp_raise_cls("FrozenError",(&("\xff" "can't modify frozen Hash")[1]));}
 /* Pool-aware alloc. The recycle hook is stored in the gc_hdr; sweep
@@ -1768,7 +1777,7 @@ static inline sp_int sp_int_shl(sp_int a, sp_int n) {
 }
 static inline sp_int sp_int_shr(sp_int a, sp_int n) {
   const sp_int w = (sp_int)(sizeof(sp_int) * 8);
-  if (n < 0) { sp_int s = -n; return s >= w ? 0 : (a << s); }
+  if (n < 0) return sp_int_shl(a, -n);
   return n >= w ? (a < 0 ? -1 : 0) : (a >> n);
 }
 /* A class known only by name (an exception's cls_name -- the id table covers
@@ -5749,6 +5758,47 @@ static SP_INLINE sp_int sp_poly_ndigits_f(sp_RbVal v, sp_float f) {
    then a Bignum. The multiple is q, q + 1 or q - 1 times 10**-nd, q the
    truncated quotient. */
 sp_RbVal sp_int_round_digits_v(int op, sp_int v, sp_int nd);
+/* Float#round/floor/ceil/truncate at a digit count <= 0 (op 'r', 'f',
+   'c', 't'; md the round's 0 even / 1 up / 2 down tie, -1 for none), as
+   CRuby answers it: the Integer the Float rounds to -- truncated for round
+   -- rounded as an Integer. Dividing by 10**-nd in double lost the low
+   digits of a value past 2**53. A Float past the word rounds as its
+   Bignum. */
+static sp_RbVal sp_float_round_digits_v(int op, double x, sp_int nd, int md) {
+  sp_poly_flo_domain_ck(x);
+  double t = op == 'f' ? floor(x) : op == 'c' ? ceil(x) : op == 't' || nd < 0 ? trunc(x)
+           : md == 0 ? sp_round_half_even(x) : md == 2 ? sp_round_half_down(x) : round(x);
+  if (t < -(sp_float)INTPTR_MIN && t >= (sp_float)INTPTR_MIN) {
+    sp_int v = (sp_int)t, p = -nd;
+    /* a tie (v ends in 5 followed by p - 1 zeros) goes toward zero for
+       half: :down, and for half: :even when the digit above it is even */
+    if (op == 'r' && (md == 0 || md == 2) && p >= 1 && p <= (sp_int)(sizeof(sp_int) >= 8 ? 19 : 10)) {
+      sp_int g = sp_ipow10(p - 1), d = v / g;
+      if (v % g == 0 && (d % 10 == 5 || d % 10 == -5) && (md == 2 || (d / 10) % 2 == 0)) op = 't';
+    }
+    return sp_int_round_digits_v(op, v, nd);
+  }
+  /* past the word the Float is already integral: round its Bignum (1 floor,
+     2 ceil, 0 half away from zero; truncate is the one toward zero) */
+  int bm = op == 'f' ? 1 : op == 'c' ? 2 : op == 't' ? (x < 0 ? 2 : 1) : 0;
+  if (op == 'r' && (md == 0 || md == 2) && nd >= -22) {
+    /* a tie is t = k * 10**(p - 1) with k = 5 (mod 10): t has exactly p - 1
+       factors of 2, and k is the mantissa's odd part over 5**(p - 1) */
+    int e, p = (int)-nd, z = 0;
+    uint64_t m = (uint64_t)ldexp(fabs(frexp(t, &e)), 53), f5 = 1;
+    for (; !(m & 1); m >>= 1) z++;
+    for (int i = 1; i < p; i++) f5 *= 5;
+    if (z + e - 53 == p - 1 && m % (f5 * 5) == 0 && (md == 2 || ((m / f5 - 5) / 10) % 2 == 0))
+      bm = x < 0 ? 2 : 1;
+  }
+  return sp_box_bigint(sp_bigint_round_prec(sp_bigint_new_double(t), nd, bm));
+}
+/* the same into an sp_int slot: past the word is sp_float_fit_i's RangeError */
+static sp_int sp_float_round_digits_i(int op, double x, sp_int nd, int md) {
+  sp_RbVal v = sp_float_round_digits_v(op, x, nd, md);
+  if (v.tag == SP_TAG_BIGINT) sp_raise_cls("RangeError", "float out of Integer range (Bignum promotion pending)");
+  return v.v.i;
+}
 /* Numeric#round(ndigits): a Float stays Float when n > 0 (rounded to n decimal
    places) and becomes Integer when n <= 0; an Integer is unchanged for n >= 0
    and rounded to a power of ten for n < 0. Mirrors the scalar Float#round(n)
@@ -5761,9 +5811,7 @@ static sp_RbVal sp_poly_round_n(sp_RbVal v, sp_int n) {
     /* the typed Float#round(n)'s own rounding, which corrects a tie the
        scaled product fell short of (1.005 * 100 is 100.49999999999999) */
     if (n > 0) return sp_box_float(sp_float_prec_op(x, n, SP_PREC_ROUND));
-    sp_poly_flo_domain_ck(x);
-    double f = pow(10, (double)(-n));
-    return isinf(f) ? sp_box_int(0) : sp_box_f_to_int(round(x / f) * f);
+    return sp_float_round_digits_v('r', x, n, -1);
   }
   /* exact, as the typed Integer#round(n) answers: a Double quotient lost
      the low digits of a value past 2**53 */
@@ -7016,9 +7064,9 @@ static sp_RbVal sp_obj_clamp_val_gone(sp_RbVal v, sp_RbVal range, const char *m)
    (CRuby-compatible: 2.0 ** -1 == 0.5). See docs/limitations.md. */
 /* Integer#round(ndigits, half: mode): mode 0 = :even (banker's),
    1 = :up (default), 2 = :down. Positive ndigits are a no-op for ints. */
-sp_int sp_int_round_half(sp_int v, sp_int nd, int mode) SP_UNUSED;
-/* sp_int_round_half: moved to lib/sp_cold.c */
-sp_int sp_int_round_half(sp_int v, sp_int nd, int mode);
+sp_RbVal sp_int_round_half(sp_int v, sp_int nd, int mode) SP_UNUSED;
+/* sp_int_round_half: moved to lib/sp_poly_cold.c */
+sp_RbVal sp_int_round_half(sp_int v, sp_int nd, int mode);
 /* abs rotated by ang * pi, as CRuby's rb_dbl_complex_new_polar_pi: a
    negative base raised to a fractional power. A half turn is an exact
    imaginary part and a whole turn a Float; cospi and sinpi as CRuby's
@@ -7919,6 +7967,8 @@ sp_RbVal sp_poly_fill(sp_RbVal recv, sp_RbVal v, int argc, sp_oint start, sp_oin
 void sp_poly_arr_live_set(sp_RbVal a, sp_int i, sp_RbVal v);
 /* ...and the length the filter cuts the original to at the end */
 void sp_poly_arr_live_truncate(sp_RbVal a, sp_int n);
+/* ...and the length a fill grows it to first, the new slots nil */
+void sp_poly_arr_live_grow(sp_RbVal a, sp_int n);
 /* The receiver of an Enumerable method reached through a boxed value: its
    elements (a hash's pairs, a range's members) as a poly array, and for a
    value that is no collection at all -- an Integer, a String, nil --
@@ -12654,7 +12704,7 @@ static double sp_round_half_c(double x, int md) {
   if (md == 2) return sp_round_half_down(x);
   return round(x);
 }
-sp_int sp_int_round_half(sp_int v, sp_int nd, int mode);
+sp_RbVal sp_int_round_half(sp_int v, sp_int nd, int mode);
 static sp_RbVal sp_poly_round_half(sp_RbVal v, sp_int n, sp_RbVal mode) {
   /* The mode is checked before anything answers: `2.round(0, half: :bogus)`
      is an ArgumentError in CRuby even though the Integer arm below returns
@@ -12666,7 +12716,7 @@ static sp_RbVal sp_poly_round_half(sp_RbVal v, sp_int n, sp_RbVal mode) {
     /* an Integer has a tie to break only below the decimal point, and the
        typed path's helper already knows the rule (0 even / 1 up / 2 down) */
     if (n >= 0) return v;
-    return sp_box_int(sp_int_round_half(v.v.i, n, md < 0 ? 1 : md));
+    return sp_int_round_half(v.v.i, n, md < 0 ? 1 : md);
   }
   /* a Rational was handed to sp_poly_round_n, which rounds half up at every
      precision: the mode was read, validated and then thrown away. The class
@@ -12685,12 +12735,10 @@ static sp_RbVal sp_poly_round_half(sp_RbVal v, sp_int n, sp_RbVal mode) {
      value rather than off the scaled product, exact past DBL_DIG digits */
   if (n > 0) return sp_box_float(sp_float_prec_op(x, n, md == 0 ? SP_PREC_HALF_EVEN
                                                     : md == 2 ? SP_PREC_HALF_DOWN : SP_PREC_ROUND));
-  sp_poly_flo_domain_ck(x);
-  double f = pow(10, (double)(-n));
-  /* sp_box_f_to_int, not sp_float_fit_i: the keyword-less sp_poly_round_n
+  /* the boxed answer, not sp_int's: the keyword-less sp_poly_round_n
      answers a Bignum past the machine word (#4688), and the tie-break mode
      cannot be what decides whether the same value is representable. */
-  return isinf(f) ? sp_box_int(0) : sp_box_f_to_int(sp_round_half_c(x / f, md) * f);
+  return sp_float_round_digits_v('r', x, n, md);
 }
 /* The value of the Symbol key `name` in the keyword Hash h, nil when h has
    no such key. Another key raises CRuby's ArgumentError, unknown keyword,
@@ -12723,14 +12771,13 @@ static sp_int sp_float_round_half_i(double x, sp_int nd, sp_RbVal mode) {
   if (isinf(x)) sp_raise_cls("FloatDomainError", x > 0 ? "Infinity" : "-Infinity");
   if (isnan(x)) sp_raise_cls("FloatDomainError", "NaN");
   if (nd == 0) return sp_float_fit_i(sp_round_half_c(x, md));
-  double f = pow(10, (double)(-nd));
-  return isinf(f) ? 0 : sp_float_fit_i(sp_round_half_c(x / f, md) * f);
+  return sp_float_round_digits_i('r', x, nd, md);
 }
 /* promote mode's answer for the no-digits form: an Integer too wide for the
    machine word widens to a Bignum rather than failing, exactly as the
    keyword-less `round` does (#4688). Only this shape widens -- a NEGATIVE
-   digit count still rounds by dividing and multiplying in double, which
-   loses bits past 2**53, so it keeps raising until that is done in Bignum. */
+   digit count answers through sp_float_round_digits_i, whose result past
+   the machine word still raises. */
 static sp_RbVal sp_float_round_half_p(double x, sp_RbVal mode) {
   int md = sp_round_half_code(mode);
   sp_poly_flo_domain_ck(x);
@@ -12767,7 +12814,7 @@ static sp_RbVal sp_rational_round_half_v(sp_Rational a, sp_int nd, sp_RbVal mode
    count is there, even where the rounding itself has no tie to break
    (`1.round(0, half: :bogus)` is an ArgumentError). The no-digits form is
    the one CRuby answers without looking at the keywords at all. */
-static sp_int sp_int_round_half_v(sp_int v, sp_int nd, sp_RbVal mode) {
+static sp_RbVal sp_int_round_half_v(sp_int v, sp_int nd, sp_RbVal mode) {
   sp_int_round_check_ndigits(nd);
   int md = sp_round_half_code(mode);
   return sp_int_round_half(v, nd, md < 0 ? 1 : md);
@@ -13967,6 +14014,7 @@ sp_StrArray *sp_dir_children(const char *path);
    left as-is. */
 /* File.expand_path (definition in lib/sp_cold.c). */
 const char *sp_file_expand_path(const char *path, const char *base);
+const char *sp_file_absolute_path(const char *path, const char *base);
 
 /* Read a file's bytes into a fresh IntArray. Distinct from
    `sp_str_bytes(sp_file_read(path))` because plain sp_str_bytes uses

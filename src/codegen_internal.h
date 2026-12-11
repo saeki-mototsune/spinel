@@ -520,10 +520,6 @@ typedef struct {
 
 typedef struct {
   int ie_poly_node;
-  int rto_nil_obj;
-  int rto_by_cls;
-  int rto_exc;
-  int rto_force_ia;
   int setter_value_inner;
   int cls_value_recv;
   int sn_proc_node;
@@ -543,10 +539,6 @@ typedef struct {
 extern CgEmitState g_cg;
 
 #define g_ie_poly_node                     (g_cg.arm.ie_poly_node)
-#define g_rto_nil_obj                      (g_cg.arm.rto_nil_obj)
-#define g_rto_by_cls                       (g_cg.arm.rto_by_cls)
-#define g_rto_exc                          (g_cg.arm.rto_exc)
-#define g_rto_force_ia                     (g_cg.arm.rto_force_ia)
 #define g_setter_value_inner               (g_cg.arm.setter_value_inner)
 #define g_cls_value_recv                   (g_cg.arm.cls_value_recv)
 #define g_sn_proc_node                     (g_cg.arm.sn_proc_node)
@@ -743,11 +735,15 @@ int call_targets_yielding_method(Compiler *c, int id);   /* codegen_iter.c */
    it is a temp the binder assigned before the binding is read
    (view_bind_temp; view_ran_first asks it); ARGOV_HELD, that temp is rooted
    for the binding's life (view_hold); ARGOV_HANDLE, it is a String handle
-   (view_hold_handle). */
-#define ARGOV_OINT 1u
-#define ARGOV_RAN  2u
-#define ARGOV_HELD 4u
-#define ARGOV_HANDLE 8u
+   (view_hold_handle); ARGOV_RETAINED, an outer emitter still reads that temp
+   after the inner call returns (view_retain / view_retained, e.g. a setter
+   assignment returning its RHS temp), so the bound node is aliased and not
+   fresh single-use storage. */
+#define ARGOV_OINT     1u
+#define ARGOV_RAN      2u
+#define ARGOV_HELD     4u
+#define ARGOV_HANDLE   8u
+#define ARGOV_RETAINED 16u
 typedef struct {
   int *node;
   char (*text)[ARGOV_TEXT_LEN];
@@ -1699,6 +1695,7 @@ void ran_first_unbind(int n);
 /* Bind node v to its value temp _t<t>, with th its handle's temp or -1
    (codegen_fold.c) */
 void ran_first_bind(int v, int t, int th);
+void ran_first_bind_o(int v, int t, int th, int to);
 void ran_first_bind_read(int v, int th);
 int ran_first_read_handle(int node);
 int reopen_override_block_ok(Compiler *c, int id);
@@ -3302,6 +3299,11 @@ void view_hold(int slot);
 void view_hold_handle(int slot);
 /* The node's latest binding is held, and its temp is a String handle. */
 int view_held_handle(int node);
+/* Mark the ran-first binding at `slot` as retained by an outer emitter after
+   the inner call returns (e.g. emit_setter_assign_value returning its RHS
+   temp): the value is aliased rather than single-use fresh storage. */
+void view_retain(int slot);
+int view_retained(int node);
 /* A constant receiver's read effect already ran for the enclosing emission. */
 int view_const_read_done(Compiler *c, int id);
 int view_push_const_read(Compiler *c, int id);
@@ -3724,7 +3726,6 @@ void emit_tail_recv_value(Compiler *c, int id, int rr, Buf *b);
 const char *op_assign_int_conv(TyKind slot, const char *op);
 void emit_cond(Compiler *c, int id, Buf *b);
 int static_isa_cond(Compiler *c, int pred);
-int static_respond_to_cond(Compiler *c, int pred);
 int call_on_builtin_class_missing(Compiler *c, int id);
 int static_block_given_cond(Compiler *c, int pred);
 void emit_if(Compiler *c, int id, Buf *b, int indent, int is_unless, int tail);
@@ -3811,6 +3812,7 @@ void emit_int_index_late(Compiler *c, int node, int tk, char *redo, size_t n, Bu
 int index_sum_lit(Compiler *c, int node, long long *lit);
 void emit_str_expr(Compiler *c, int node, Buf *b);
 void emit_path_expr(Compiler *c, int node, Buf *b);
+void emit_io_readlines_args(Compiler *c, const char *r, int path, const int *pos, int np, const char *chomp, Buf *b);
 void emit_to_s_expr(Compiler *c, int node, Buf *b);
 /* Converted String operands held across the call they enter (codegen.c).
    `guarded` declines the hold: the arm wrapped its body in a nil-receiver

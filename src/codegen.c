@@ -3579,6 +3579,10 @@ static int node_performs_match(Compiler *c, int id) {
   /* only when a regexp is actually involved: the receiver or an argument */
   int r = nt_ref(nt, id, "receiver");
   if (r >= 0 && repr_as_ty(c, r) == TY_REGEX) return 1;
+  /* a boxed receiver may be a Regexp: its =~, !~ and match set (or, for a
+     nil subject, clear) the registers, in a program that reads them */
+  if (g_reads_match_regs && r >= 0 && repr_as_ty(c, r) == TY_POLY &&
+      (sp_streq(nm, "=~") || sp_streq(nm, "!~") || sp_streq(nm, "match"))) return 1;
   int a = nt_ref(nt, id, "arguments");
   int an = 0; const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &an) : NULL;
   for (int k = 0; k < an && av; k++)
@@ -9934,6 +9938,16 @@ static int emit_thread_param_unbox(Compiler *c, LocalVar *lv, const char *bpn, c
   return 1;
 }
 
+/* strbuf_var_handle for a fiber body's last statement, which no statement
+   holds: an element read (`cfg.settings["k"]`) emits its receiver's
+   prelude into pre */
+static int fiber_tail_str_handle(Compiler *c, int last, Buf *pre, Buf *ref) {
+  CgPre sv = cg_pre_enter(pre, 1);
+  int ok = strbuf_var_handle(c, last, ref);
+  cg_pre_leave(sv);
+  return ok;
+}
+
 static void emit_fiber_new_here(Compiler *c, int id, Buf *b, int as_gen, int size_node) {
   nd_stamp(nt_ref(c->nt, id, "block"), ND_BLOCK_PROC);   /* the body is a function of its own */
   const NodeTable *nt = c->nt;
@@ -10409,6 +10423,7 @@ static void emit_fiber_new_here(Compiler *c, int id, Buf *b, int as_gen, int siz
       Repr lr = repr_of(c, last);
       TyKind lty = lr.as_ty;
       Buf sref_fb; memset(&sref_fb, 0, sizeof sref_fb);
+      Buf pre_fb; memset(&pre_fb, 0, sizeof pre_fb);
       if (as_gen && stmt_is_yielder_push(c, last, bp0)) {
         /* A generator ending in a bare `y << v` yields v, then terminates with
            the yielder as its result, which `<<` answers. */
@@ -10425,13 +10440,16 @@ static void emit_fiber_new_here(Compiler *c, int id, Buf *b, int as_gen, int siz
       }
       /* a String the rule shares is the thread's value
          itself (`Thread.new { s }.value << x` changes s): its handle, boxed */
-      else if ((ty_is_string(lty)) && strbuf_var_handle(c, last, &sref_fb)) {
+      else if ((ty_is_string(lty)) && fiber_tail_str_handle(c, last, &pre_fb, &sref_fb)) {
+        if (pre_fb.p) buf_puts(pb, pre_fb.p);
         buf_puts(pb, "    _fb->yielded_value = ");
         str_box_handle(pb, sref_fb.p);
         buf_puts(pb, ";\n");
         free(sref_fb.p);
+        free(pre_fb.p);
       }
       else {
+        free(pre_fb.p);
         Buf pre2 = {0}, vb = {0};
         CgPre sv2 = cg_pre_enter(&pre2, 1);
         /* an Integer / Float with its nil beside the value boxes as that oint */
@@ -23049,29 +23067,84 @@ static int types_json_return_nullable(Compiler *c, const Scope *s, int *nullable
    warning per method whose signature degraded to untyped. Positions come from
    the parser's node_line/node_col/node_file (the --debug machinery), so
    the driver enables it. */
+/* Whether --emit-types writes a record for node id, and the type it writes
+   in *t (and the parameter's slot in *param_slot for a parameter). */
+static int types_json_kept(Compiler *c, int id, TyKind *t, const LocalVar **param_slot) {
+  const NodeTable *nt = c->nt;
+  *t = comp_ntype_settled(c, id);
+  *param_slot = NULL;
+  /* A parameter is not an expression the typer stamps, so it had no record
+     and a consumer found no declaration to go to, and hover on it answered
+     the def's signature. Its type is the slot's, the one the signature
+     prints for it: untyped for a widened slot, so the parameter's own
+     record says what the warning on it says (#4557). */
+  { const char *pn = nt_is_param_kind(nt_kind(nt, id)) ? nt_str(nt, id, "name") : NULL;
+    if (pn && *pn && c->nscope && c->nscope[id] >= 0 && c->nscope[id] < c->nscopes) {
+      LocalVar *pl = scope_local(&c->scopes[c->nscope[id]], pn);
+      *t = (pl && pl->type != TY_UNKNOWN) ? pl->type : TY_POLY;
+      *param_slot = pl;
+    }
+    else if (ty_is_unknown_or_void(*t)) return 0; }
+  if (nt_int(nt, id, "node_line", 0) <= 0) return 0;
+  return !node_in_unwritten_method(c, id);
+}
+
+/* A record's place: the file's path (two ids can name one path, see
+   nt_file_path), the span and the kind. */
+typedef struct { const char *path; int ln, col, eln, ecol, id; const char *kind; } TypesJsonPlace;
+
+static int types_json_place_cmp(const void *x, const void *y) {
+  const TypesJsonPlace *a = x, *b = y;
+  int d = strcmp(a->path, b->path);
+  if (d) return d;
+  if (a->ln != b->ln) return a->ln < b->ln ? -1 : 1;
+  if (a->col != b->col) return a->col < b->col ? -1 : 1;
+  if (a->eln != b->eln) return a->eln < b->eln ? -1 : 1;
+  if (a->ecol != b->ecol) return a->ecol < b->ecol ? -1 : 1;
+  return strcmp(a->kind, b->kind);
+}
+
+/* The nodes whose record shares its place with another record: Spinel
+   analyzed the body they are in more than once (a module's method for the
+   module and for each class that includes it, a class method that calls
+   `new` for each subclass), and each analysis has a node there. A malloc'd
+   flag per node id, the caller frees. */
+static char *types_json_shared_places(Compiler *c) {
+  const NodeTable *nt = c->nt;
+  int n = nt->count < c->node_cap ? nt->count : c->node_cap;
+  char *shared = sp_xcalloc(n > 0 ? n : 1, 1);
+  TypesJsonPlace *ps = sp_xcalloc(n > 0 ? n : 1, sizeof *ps);
+  int np = 0;
+  for (int id = 0; id < n; id++) {
+    TyKind t; const LocalVar *slot;
+    if (!types_json_kept(c, id, &t, &slot)) continue;
+    TypesJsonPlace *p = &ps[np++];
+    p->path = emit_file_path(c, (int)nt_int(nt, id, "node_file", 0));
+    p->ln = (int)nt_int(nt, id, "node_line", 0);
+    p->col = (int)nt_int(nt, id, "node_col", 0);
+    p->eln = (int)nt_int(nt, id, "node_end_line", 0);
+    p->ecol = (int)nt_int(nt, id, "node_end_col", 0);
+    p->kind = nt_type(nt, id) ? nt_type(nt, id) : "";
+    p->id = id;
+  }
+  qsort(ps, np, sizeof *ps, types_json_place_cmp);
+  for (int i = 1; i < np; i++)
+    if (types_json_place_cmp(&ps[i - 1], &ps[i]) == 0)
+      shared[ps[i - 1].id] = shared[ps[i].id] = 1;
+  free(ps);
+  return shared;
+}
+
 static char *build_types_json(Compiler *c) {
   const NodeTable *nt = c->nt;
   Buf b; memset(&b, 0, sizeof b);
   buf_puts(&b, "{\n  \"types\": [\n");
   int tn = 0;
+  char *shared = types_json_shared_places(c);
   for (int id = 0; id < nt->count && id < c->node_cap; id++) {
-    TyKind t = comp_ntype_settled(c, id);
-    /* A parameter is not an expression the typer stamps, so it had no record
-       and a consumer found no declaration to go to, and hover on it answered
-       the def's signature. Its type is the slot's, the one the signature
-       prints for it: untyped for a widened slot, so the parameter's own
-       record says what the warning on it says (#4557). */
-    const LocalVar *param_slot = NULL;
-    { const char *pn = nt_is_param_kind(nt_kind(nt, id)) ? nt_str(nt, id, "name") : NULL;
-      if (pn && *pn && c->nscope && c->nscope[id] >= 0 && c->nscope[id] < c->nscopes) {
-        LocalVar *pl = scope_local(&c->scopes[c->nscope[id]], pn);
-        t = (pl && pl->type != TY_UNKNOWN) ? pl->type : TY_POLY;
-        param_slot = pl;
-      }
-      else if (ty_is_unknown_or_void(t)) continue; }
+    TyKind t; const LocalVar *param_slot;
+    if (!types_json_kept(c, id, &t, &param_slot)) continue;
     int ln = (int)nt_int(nt, id, "node_line", 0);
-    if (ln <= 0) continue;
-    if (node_in_unwritten_method(c, id)) continue;
     int col = (int)nt_int(nt, id, "node_col", 0);
     int fid = (int)nt_int(nt, id, "node_file", 0);
     if (tn > 0) buf_puts(&b, ",\n");
@@ -23105,6 +23178,17 @@ static char *build_types_json(Compiler *c) {
     { int nullable = 0;
       if (types_json_nullable(c, id, t, param_slot, &nullable))
         buf_puts(&b, nullable ? ",\"nullable\":true" : ",\"nullable\":false"); }
+    /* a record that shares its place with another one says whose analysis
+       it is: the class or module of the method it is in, as a def's record
+       says it (below) */
+    if (shared[id] && nt_kind(nt, id) != NK_DefNode &&
+        c->nscope && c->nscope[id] >= 0 && c->nscope[id] < c->nscopes) {
+      const Scope *s = &c->scopes[c->nscope[id]];
+      buf_puts(&b, ",\"owner\":\"");
+      json_escape_into(&b, s->class_id >= 0 ? c->classes[s->class_id].name : "Object");
+      buf_puts(&b, "\"");
+      if (s->is_cmethod) buf_puts(&b, ",\"singleton\":true");
+    }
     /* a def's `type` is the def expression's value (a Symbol); the method
        type it declares is the `signature`, the same text --emit-rbs writes
        for it, so a consumer needs no second pass for the inferred
@@ -23134,6 +23218,7 @@ static char *build_types_json(Compiler *c) {
     buf_puts(&b, "}");
     tn++;
   }
+  free(shared);
   buf_puts(&b, "\n  ],\n  \"diagnostics\": [\n");
   int dn = 0;
   /* the refusals, in the order the compile met them */

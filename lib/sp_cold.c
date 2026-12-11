@@ -92,7 +92,7 @@ char*b=sp_str_alloc((size_t)_sp_n);memcpy(b,src,(size_t)_sp_n);free(big);return 
    -2 for precision/body-size overflow). */
 static int fmt_binary_emit(const char *spec, size_t sl, char conv, int neg, int nonzero,
                            const char *digits0, int dn0, char *out, size_t osz) {
-  int base = (conv == 'o') ? 8 : (conv == 'x' || conv == 'X') ? 16 : 2;
+  int base = (conv == 'd' || conv == 'i') ? 10 : (conv == 'o') ? 8 : (conv == 'x' || conv == 'X') ? 16 : 2;
   int upper = (conv == 'X' || conv == 'B');
   char topd = (char)(base == 8 ? '7' : base == 2 ? '1' : (upper ? 'F' : 'f'));
   /* parse "%<flags><width>.<prec>b" out of spec[0..sl-1] (spec[sl-1] == conv) */
@@ -121,7 +121,7 @@ static int fmt_binary_emit(const char *spec, size_t sl, char conv, int neg, int 
       prec = (prec * 10) + d;
     }
   }
-  int twos = neg && !f_plus && !f_space;
+  int twos = neg && !f_plus && !f_space && base != 10;
   /* precision: minimum digit count. The ".." body counts as 2 toward it and pads
      with sign digits; signed magnitude pads with 0. */
   int t2 = 0;
@@ -143,7 +143,7 @@ static int fmt_binary_emit(const char *spec, size_t sl, char conv, int neg, int 
       else if ((t2 ? padc : digits0[0]) != '0') prefix0 = '0';
     }
   }
-  else if (f_hash && nonzero) {
+  else if (f_hash && nonzero && base != 10) {
     prefix0 = '0';
     prefix1 = (base == 2) ? (upper ? 'B' : 'b') : (upper ? 'X' : 'x');
   }
@@ -253,7 +253,7 @@ int sp_fmt_binary(const char *spec, size_t sl, char conv, long long val,
    a word of the number (mruby b9aa4d679). */
 int sp_fmt_binary_big(const char *spec, size_t sl, char conv, const char *mag,
                       char *out, size_t osz) {
-  int base = (conv == 'o') ? 8 : (conv == 'x' || conv == 'X') ? 16 : 2;
+  int base = (conv == 'd' || conv == 'i') ? 10 : (conv == 'o') ? 8 : (conv == 'x' || conv == 'X') ? 16 : 2;
   int upper = (conv == 'X' || conv == 'B');
   char topd = (char)(base == 8 ? '7' : base == 2 ? '1' : (upper ? 'F' : 'f'));
   int neg = mag[0] == '-';
@@ -264,7 +264,7 @@ int sp_fmt_binary_big(const char *spec, size_t sl, char conv, const char *mag,
     else if (spec[i] == ' ') f_space = 1;
     else if (spec[i] != '-' && spec[i] != '#' && spec[i] != '0') break;
   }
-  int twos = neg && !f_plus && !f_space;
+  int twos = neg && !f_plus && !f_space && base != 10;
   size_t ml_u = strlen(mag);
   if (ml_u > (size_t)(INT_MAX - 2)) return -2;
   int ml = (int)ml_u;
@@ -355,8 +355,9 @@ static char *sp_file_slashes(const char *s) {
 #endif
 
 /* File.expand_path(path[, base]): absolute, `.`/`..`/`//`-normalized path.
-   Depends only on sp_alloc.h + libc; no program-generated symbols. */
-const char *sp_file_expand_path(const char *path, const char *base) { sp_file_path_nil(path);
+   Depends only on sp_alloc.h + libc; no program-generated symbols.
+   File.absolute_path (tilde 0) keeps a leading "~" as a name. */
+static const char *sp_file_expand_path_tilde(const char *path, const char *base, int tilde) { sp_file_path_nil(path);
   const char *home = getenv("HOME");
 #if defined(_WIN32)
   /* Windows: a backslash separates too, and the answer spells it as a
@@ -376,11 +377,11 @@ const char *sp_file_expand_path(const char *path, const char *base) { sp_file_pa
      allocated. */
   const char *parts[5] = { NULL, NULL, NULL, NULL, NULL };
   char *cwd = NULL;
-  const char *urest, *uhome = sp_file_tilde_home(path, &urest);
+  const char *urest, *uhome = tilde ? sp_file_tilde_home(path, &urest) : NULL;
   if (uhome) {   /* ~user */
     parts[0] = uhome; parts[1] = urest;
   }
-  else if (path[0] == '~' && (path[1] == '\0' || path[1] == '/')) {
+  else if (tilde && path[0] == '~' && (path[1] == '\0' || path[1] == '/')) {
     parts[0] = home; parts[1] = path + 1;
   }
 #if defined(_WIN32)
@@ -392,11 +393,11 @@ const char *sp_file_expand_path(const char *path, const char *base) { sp_file_pa
   }
   else {
     if (base && base[0]) {
-      const char *brest, *bhome = sp_file_tilde_home(base, &brest);
+      const char *brest, *bhome = tilde ? sp_file_tilde_home(base, &brest) : NULL;
       if (bhome) {   /* ~user */
         parts[0] = bhome; parts[1] = brest;
       }
-      else if (base[0] == '~' && (base[1] == '\0' || base[1] == '/')) {
+      else if (tilde && base[0] == '~' && (base[1] == '\0' || base[1] == '/')) {
         parts[0] = home; parts[1] = base + 1;
       }
 #if defined(_WIN32)
@@ -479,6 +480,8 @@ const char *sp_file_expand_path(const char *path, const char *base) { sp_file_pa
 #endif
   return out;
 }
+const char *sp_file_expand_path(const char *path, const char *base) { return sp_file_expand_path_tilde(path, base, 1); }
+const char *sp_file_absolute_path(const char *path, const char *base) { return sp_file_expand_path_tilde(path, base, 0); }
 
 /* File.readlink(path): the symlink target as a fresh spinel string (#3005) */
 const char *sp_file_readlink(const char *path) {SP_GC_ROOT_STR(path); sp_file_path_nil(path);
@@ -519,6 +522,11 @@ static void sp_str_to_c_zero_den(const char *dp, double d) {
     sp_raise_cls("ZeroDivisionError", "divided by 0");
   }
 }
+/* A run of digits, a single '_' allowed between two of them ("1_000"). */
+static const char *sp_c_digits(const char *q) {
+  while (*q >= '0' && *q <= '9') { q++; if (*q == '_' && q[1] >= '0' && q[1] <= '9') q++; }
+  return q;
+}
 /* One number of a Complex string, by Ruby's syntax: digits, a fraction
    (".5" too) and an exponent. strtod also reads "nan", "inf", "infinity",
    hex ("0x10") and a trailing "." ("1."), none of which Ruby's Complex()
@@ -527,18 +535,19 @@ static double sp_c_num(const char *p, char **end) {
   const char *q = p;
   if (*q == '+' || *q == '-') q++;
   const char *d = q;
-  while (*q >= '0' && *q <= '9') q++;
-  if (*q == '.' && q[1] >= '0' && q[1] <= '9') { q++; while (*q >= '0' && *q <= '9') q++; }
+  q = sp_c_digits(q);
+  if (*q == '.' && q[1] >= '0' && q[1] <= '9') q = sp_c_digits(q + 1);
   else if (q == d) { *end = (char *)p; return 0.0; }
   if (*q == 'e' || *q == 'E') {
     const char *e = q + 1;
     if (*e == '+' || *e == '-') e++;
-    if (*e >= '0' && *e <= '9') { while (*e >= '0' && *e <= '9') e++; q = e; }
+    if (*e >= '0' && *e <= '9') q = sp_c_digits(e);
   }
-  size_t n = (size_t)(q - p);
+  size_t n = (size_t)(q - p), k = 0;
   char sb[64], *buf = n < sizeof sb ? sb : (char *)malloc(n + 1);
   if (!buf) sp_raise_cls("NoMemoryError", "failed to allocate memory");
-  memcpy(buf, p, n); buf[n] = '\0';
+  for (const char *c = p; c < q; c++) if (*c != '_') buf[k++] = *c;
+  buf[k] = '\0';
   double v = strtod(buf, NULL);
   if (buf != sb) free(buf);
   *end = (char *)q;
@@ -2342,21 +2351,6 @@ sp_int sp_poly_cmp_int_arrays(sp_RbVal a, sp_RbVal b, sp_bool *comparable) {
   return (x->len > y->len) - (x->len < y->len);
 }
 
-sp_int sp_int_round_half(sp_int v, sp_int nd, int mode) {
-  if (nd >= 0) return v;
-  sp_int f = 1;
-  for (sp_int i = 0; i < -nd; i++) f *= 10;
-  sp_int q = v / f, rem = v % f;
-  sp_int arem = rem < 0 ? -rem : rem;
-  sp_int half = f / 2;
-  int up;
-  if (arem > half) up = 1;
-  else if (arem < half) up = 0;
-  else up = mode == 1 ? 1 : mode == 2 ? 0 : (q % 2 != 0);  /* :even ties to even */
-  if (up) q += (v < 0 ? -1 : 1);
-  return q * f;
-}
-
 sp_RbVal sp_poly_replace(sp_RbVal recv, sp_RbVal src);
 const char *sp_poly_class_name(sp_RbVal v);   /* lib/sp_poly_cold.c */
 
@@ -2883,6 +2877,14 @@ const char *sp_file_basename(const char *path) {SP_GC_ROOT_STR(path); sp_file_pa
   buf[n] = 0;
   return buf;
 }
+/* The extension of the n-byte name at base: where its last dot is, past the
+   dots it leads with (".a", "..", "...a" have none); n when it has none. */
+static size_t sp_file_ext_at(const char *base, size_t n) {
+  size_t i = 0, e = n;
+  while (i < n && base[i] == '.') i++;
+  for (; i < n; i++) if (base[i] == '.') e = i;
+  return e;
+}
 /* File.basename(path, suffix): ".*" strips the (non-leading) last extension,
    any other suffix strips a literal tail match (#2774). */
 const char *sp_file_basename2(const char *path, const char *suffix) {
@@ -2897,11 +2899,7 @@ const char *sp_file_basename2(const char *path, const char *suffix) {
   while (start > 0 && path[start - 1] != '/') start--;
   size_t n = end - start;
   const char *base = path + start;
-  if (suffix && strcmp(suffix, ".*") == 0) {
-    for (size_t i = n; i-- > 1; ) {
-      if (base[i] == '.') { n = i; break; }
-    }
-  }
+  if (suffix && strcmp(suffix, ".*") == 0) n = sp_file_ext_at(base, n);
   else if (suffix && suffix[0]) {
     size_t sl = strlen(suffix);
     if (n > sl && memcmp(base + n - sl, suffix, sl) == 0) n -= sl;
@@ -2913,16 +2911,20 @@ const char *sp_file_basename2(const char *path, const char *suffix) {
 }
 
 const char *sp_file_extname(const char *path) {SP_GC_ROOT_STR(path); sp_file_path_nil(path);
-  /* (the extension is copied out of the path after the copy allocates) */
-  const char *base = strrchr(path, '/');
-  base = base ? base + 1 : path;
-  const char *dot = strrchr(base, '.');
-  /* CRuby: leading-dot files (".bashrc") return "". Trailing-dot
-     paths ("foo.") keep the dot since Ruby 2.7. */
-  if (!dot || dot == base) return sp_str_empty;
-  size_t n = strlen(dot);
+  /* (the extension is copied out of the path after the copy allocates)
+     CRuby: leading-dot files (".bashrc") return "". Trailing-dot
+     paths ("foo.") keep the dot since Ruby 2.7. Trailing slashes are
+     not part of the name ("x.rb/" is ".rb"). */
+  size_t end = strlen(path);
+  while (end > 0 && path[end - 1] == '/') end--;
+  size_t start = end;
+  while (start > 0 && path[start - 1] != '/') start--;
+  size_t e = start + sp_file_ext_at(path + start, end - start);
+  if (e == end) return sp_str_empty;
+  size_t n = end - e;
   char *buf = sp_str_alloc(n);
-  memcpy(buf, dot, n + 1);
+  memcpy(buf, path + e, n);
+  buf[n] = 0;
   return buf;
 }
 
@@ -6930,6 +6932,16 @@ sp_int sp_process_kill1(sp_RbVal sig, sp_int pid) {SP_GC_ROOT_RBVAL(sig);
   if (SP_ATOMIC_LOAD(&sp_sig_pending_flag, __ATOMIC_ACQUIRE)) sp_sig_run_pending();
   return 1;
 }
+/* These searches can stop at their first hit, so CRuby gives their
+   Enumerator no size; neither gsub's nor gsub!'s Enumerator has one. */
+sp_bool sp_enum_meth_sizeless(const sp_Enumerator *e) {
+  return e->meth && (strcmp(e->meth, "bsearch") == 0 ||
+                     strcmp(e->meth, "index") == 0 || strcmp(e->meth, "rindex") == 0 ||
+                     strcmp(e->meth, "find_index") == 0 || strcmp(e->meth, "find") == 0 ||
+                     strcmp(e->meth, "detect") == 0 || strcmp(e->meth, "take_while") == 0 ||
+                     strcmp(e->meth, "drop_while") == 0 ||
+                     strncmp(e->meth, "gsub(", 5) == 0 || strncmp(e->meth, "gsub!(", 6) == 0);
+}
 sp_RbVal sp_Enumerator_size(sp_Enumerator *e) {SP_GC_ROOT(e);
   if (!e) return sp_box_nil();
   /* the chunk family (chunk, chunk_while, slice_when, slice_before,
@@ -6939,13 +6951,7 @@ sp_RbVal sp_Enumerator_size(sp_Enumerator *e) {SP_GC_ROOT(e);
   if (e->size_nil) return sp_box_nil();
   /* an argless cycle is endless unless there is nothing to repeat */
   if (e->endless) return (e->items && e->items->len > 0) ? sp_box_float(1.0 / 0.0) : sp_box_int(0);
-  /* These searches can stop at their first hit, so CRuby gives their
-     Enumerator no size; neither gsub's nor gsub!'s Enumerator has one. */
-  if (e->meth && (strcmp(e->meth, "bsearch") == 0 ||
-                  strcmp(e->meth, "index") == 0 || strcmp(e->meth, "rindex") == 0 ||
-                  strcmp(e->meth, "find_index") == 0 ||
-                  strncmp(e->meth, "gsub(", 5) == 0 || strncmp(e->meth, "gsub!(", 6) == 0))
-    return sp_box_nil();
+  if (sp_enum_meth_sizeless(e)) return sp_box_nil();
   /* over a String handle, the String's count now */
   if (SP_UNLIKELY(e->live)) return sp_enum_live_size(e);
   if (e->items) return sp_box_int(e->items->len);

@@ -6279,7 +6279,8 @@ int desugar_hash_iter_with_index(Compiler *c) {
     TyKind st = infer_type(c, src);
     int pair = ty_is_hash(st) &&
                (sp_streq(m, "select") || sp_streq(m, "filter") || sp_streq(m, "reject") ||
-                sp_streq(m, "filter_map") || sp_streq(m, "each") || sp_streq(m, "each_pair"));
+                sp_streq(m, "find_all") || sp_streq(m, "filter_map") || sp_streq(m, "each") ||
+                sp_streq(m, "each_pair"));
     /* (a boxed receiver too: a Hash at run time, since no method of the
        program can take the name; not through `&.`) */
     int transform = sp_streq(m, "transform_values") || sp_streq(m, "transform_keys");
@@ -14216,21 +14217,58 @@ static int interp_part_of_core(TyKind t, int cn) {
   }
   return 0;
 }
-int desugar_interp_reopened_to_s(Compiler *c) {
-  if (g_infer_optimistic) return 0;
-  /* true and false: either class's own to_s makes the part a call, which
-     picks the side by value (cplan_bool_sides). An Array, a Hash, a Range
-     and nil convert by their class's to_s too (`class Array; def to_s`). */
-  static const int names[] = { CORE_INTEGER, CORE_FLOAT, CORE_SYMBOL, CORE_TRUECLASS, CORE_FALSECLASS,
-                               CORE_ARRAY, CORE_HASH, CORE_RANGE, CORE_NILCLASS };
-  enum { NOWN = (int)(sizeof names / sizeof *names) };
-  int own[NOWN], any = 0;
+/* true and false: either class's own to_s makes the part a call, which
+   picks the side by value (cplan_bool_sides). An Array, a Hash, a Range
+   and nil convert by their class's to_s too (`class Array; def to_s`). */
+static const int interp_names[] = { CORE_INTEGER, CORE_FLOAT, CORE_SYMBOL, CORE_TRUECLASS, CORE_FALSECLASS,
+                                    CORE_ARRAY, CORE_HASH, CORE_RANGE, CORE_NILCLASS };
+enum { NOWN = (int)(sizeof interp_names / sizeof *interp_names) };
+/* Which of interp_names the program reopens with its own to_s; any at all? */
+static int interp_reopened_to_s_owners(Compiler *c, int *own) {
+  int any = 0;
   for (int k = 0; k < NOWN; k++) {
-    int ci = comp_core_class(c, names[k]);
+    int ci = comp_core_class(c, interp_names[k]);
     own[k] = ci >= 0 && call_target(c, -1, ci, "to_s", CT_METHODS | CT_SHARED, NULL) >= 0;
     any |= own[k];
   }
-  if (!any) return 0;
+  return any;
+}
+/* Is a value of static type t one whose class's reopened to_s converts it?
+   An Array only where `arr` (puts writes an Array's elements, not its to_s). */
+static int interp_owned_type(const int *own, TyKind t, int arr) {
+  for (int j = 0; j < NOWN; j++)
+    if (own[j] && (arr || interp_names[j] != CORE_ARRAY) && interp_part_of_core(t, interp_names[j])) return 1;
+  return 0;
+}
+/* Is call id a writer that converts its arguments by to_s: Kernel's puts or
+   print (not one of the program's), or puts, print, write or << on an IO
+   ($stdout, STDERR)? 2 for puts. */
+static int interp_to_s_writer(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  const char *nm = nt_str(nt, id, "name");
+  int recv = nt_ref(nt, id, "receiver");
+  if (!nm || nt_ref(nt, id, "block") >= 0) return 0;
+  int put = sp_streq(nm, "puts");
+  if (!put && !sp_streq(nm, "print") && (recv < 0 || (!sp_streq(nm, "write") && !sp_streq(nm, "<<")))) return 0;
+  if (recv < 0 ? std_stream_bare_call_own(c, id, nm) : infer_type(c, recv) != TY_IO) return 0;
+  return put ? 2 : 1;
+}
+/* `<expr>.to_s`, a new call in expr's scope */
+static int interp_to_s_of(Compiler *c, NodeTable *nt, int expr) {
+  int tsc = nt_new_node(nt, "CallNode");
+  if (tsc < 0) return -1;
+  nt_node_set_str(nt, tsc, "name", "to_s");
+  nt_node_set_ref(nt, tsc, "receiver", expr);
+  nt_node_set_ref(nt, tsc, "arguments", -1);
+  nt_node_set_ref(nt, tsc, "block", -1);
+  comp_grow_node_arrays(c);
+  c->nscope[tsc] = c->nscope[expr];
+  return tsc;
+}
+int desugar_interp_reopened_to_s(Compiler *c) {
+  if (g_infer_optimistic) return 0;
+  int own[NOWN];
+  if (!interp_reopened_to_s_owners(c, own)) return 0;
   NodeTable *nt = (NodeTable *)c->nt;
   int changed = 0;
   NT_FOREACH_KIND(nt, NK_InterpolatedStringNode, id) {
@@ -14243,18 +14281,9 @@ int desugar_interp_reopened_to_s(Compiler *c) {
       const int *body = st >= 0 ? nt_arr(nt, st, "body", &bn) : NULL;
       int expr = bn > 0 ? body[bn - 1] : -1;
       if (expr < 0) continue;
-      TyKind t = infer_type(c, expr);
-      int hit = 0;
-      for (int j = 0; j < NOWN; j++) if (own[j] && interp_part_of_core(t, names[j])) hit = 1;
-      if (!hit) continue;
-      int tsc = nt_new_node(nt, "CallNode");
+      if (!interp_owned_type(own, infer_type(c, expr), 1)) continue;
+      int tsc = interp_to_s_of(c, nt, expr);
       if (tsc < 0) continue;
-      nt_node_set_str(nt, tsc, "name", "to_s");
-      nt_node_set_ref(nt, tsc, "receiver", expr);
-      nt_node_set_ref(nt, tsc, "arguments", -1);
-      nt_node_set_ref(nt, tsc, "block", -1);
-      comp_grow_node_arrays(c);
-      c->nscope[tsc] = c->nscope[expr];
       int *nb = sp_xmalloc(sizeof *nb * (size_t)bn);
       memcpy(nb, body, sizeof *nb * (size_t)bn);
       nb[bn - 1] = tsc;
@@ -14263,7 +14292,63 @@ int desugar_interp_reopened_to_s(Compiler *c) {
       changed = 1;
     }
   }
+  /* puts, print, IO#write and IO#<< convert an argument by its to_s the
+     same way: such an argument becomes `<arg>.to_s` (an Array argument of
+     puts is not one: puts writes its elements) */
+  NT_FOREACH_KIND(nt, NK_CallNode, id) {
+    int w = interp_to_s_writer(c, id), args = nt_ref(nt, id, "arguments");
+    if (!w || args < 0) continue;
+    int an = 0;
+    const int *av = nt_arr(nt, args, "arguments", &an);
+    int *na = NULL;
+    for (int a = 0; a < an; a++) {
+      NodeKind ak = nt_kind(nt, av[a]);
+      if (ak == NK_SplatNode || ak == NK_KeywordHashNode || ak == NK_BlockArgumentNode) continue;
+      if (!interp_owned_type(own, infer_type(c, av[a]), w == 1)) continue;
+      int tsc = interp_to_s_of(c, nt, av[a]);
+      if (tsc < 0) continue;
+      if (!na) { na = sp_xmalloc(sizeof *na * (size_t)an); memcpy(na, av, sizeof *na * (size_t)an); }
+      na[a] = tsc;
+    }
+    if (!na) continue;
+    nt_node_set_arr(nt, args, "arguments", na, an);
+    free(na);
+    changed = 1;
+  }
   return changed;
+}
+/* An argument of puts, or the receiver of a join, that is an Array whose
+   elements puts writes or join converts, where an element is of a builtin
+   class whose to_s the program reopens. Refused: the conversion would not
+   call the reopening's to_s. */
+void refuse_reopened_to_s_writers(Compiler *c) {
+  int own[NOWN];
+  if (!interp_reopened_to_s_owners(c, own)) return;
+  const NodeTable *nt = c->nt;
+  int cnt = 0;
+  const int *ids = nt_nodes_of_kind(nt, NK_CallNode, &cnt);
+  for (int i = 0; i < cnt; i++) {
+    int id = ids[i], w = interp_to_s_writer(c, id), recv = nt_ref(nt, id, "receiver");
+    const char *nm = nt_str(nt, id, "name");
+    int join = !w && nm && sp_streq(nm, "join") && recv >= 0 && nt_ref(nt, id, "block") < 0;
+    if (w != 2 && !join) continue;
+    int an = 1;
+    const int *av = join ? &recv : nt_call_args(nt, id, &an);
+    for (int a = 0; a < an; a++) {
+      TyKind t = comp_ntype(c, av[a]);
+      if (t == TY_UNKNOWN) t = infer_type(c, av[a]);
+      TyKind e = t;
+      for (int d = 0; d < 8 && (ty_is_array(e) || ty_is_obj_array(e)); d++) e = ty_array_elem(e);
+      if (e == t || !interp_owned_type(own, e, 0)) continue;
+      const char *cn = builtin_class_of_type(e);
+      char msg[512];
+      snprintf(msg, sizeof msg, "%s of an Array of %s values, where the program reopens %s#to_s, is not supported: "
+               "it would not call the reopening's to_s; call to_s explicitly here (see docs/limitations.md)",
+               nm, cn ? cn : "builtin", cn ? cn : "their class's");
+      unsupported_feature_collect(c, av[a], msg);
+      break;
+    }
+  }
 }
 
 /* Is part p of an interpolation a literal with no text: an empty String
@@ -14636,22 +14721,82 @@ int desugar_argv_global(Compiler *c) {
 /* A print with no arguments prints $_ (Kernel#print, IO#print): it is
    given the read, `print($_)`, so the frame reads $_ as a `$_` spelled
    there does (the gets rewrite, a method's own $_). Not in a program that
-   may define its own print, which may take none: a def named print, or a
-   symbol or string spelling print (alias, alias_method, define_method,
-   as bare_gets_scan reads them), or an interpolated symbol. Not one with a
-   block. The call is given its argument, so it is rewritten once. */
+   may define its own print, which may take none, and not one with a block.
+   The call is given its argument, so it is rewritten once. */
+/* does name spell print? a Symbol or String literal that says so, or a name
+   not known until run time (an interpolated one, a variable), which may */
+static int ppd_names_print(const NodeTable *nt, int n) {
+  if (n < 0) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_SymbolNode || k == NK_StringNode) {
+    const char *v = nt_str(nt, n, k == NK_SymbolNode ? "value" : "content");
+    if (!v) v = nt_str(nt, n, "unescaped");
+    return v && sp_streq(v, "print");
+  }
+  return !(k == NK_IntegerNode || k == NK_FloatNode || k == NK_NilNode ||
+           k == NK_TrueNode || k == NK_FalseNode || k == NK_HashNode ||
+           k == NK_KeywordHashNode || k == NK_BlockArgumentNode);
+}
+/* The arguments of a call that name methods it defines, from *from on: the
+   name of define_method / define_singleton_method / alias_method (the
+   first), every name of the attr family and of Struct.new / Data.define,
+   the method names a delegator takes after its accessor, and delegate's
+   names. A send is that of the method its first argument names. -1: no
+   definer. */
+static int ppd_definer_from(const NodeTable *nt, int call, const char *cn, int *upto) {
+  int recv = nt_ref(nt, call, "receiver");
+  const char *rn = recv >= 0 && nt_kind(nt, recv) == NK_ConstantReadNode ? nt_str(nt, recv, "name") : NULL;
+  *upto = 1 << 30;
+  if (sp_streq(cn, "define_method") || sp_streq(cn, "define_singleton_method") ||
+      sp_streq(cn, "alias_method")) { *upto = 1; return 0; }
+  if (sp_streq(cn, "attr") || sp_streq(cn, "attr_reader") || sp_streq(cn, "attr_accessor") ||
+      sp_streq(cn, "delegate")) return 0;
+  if ((sp_streq(cn, "new") && rn && sp_streq(rn, "Struct")) ||
+      (sp_streq(cn, "define") && rn && sp_streq(rn, "Data"))) return 0;
+  if (sp_streq(cn, "def_delegator") || sp_streq(cn, "def_instance_delegator") ||
+      sp_streq(cn, "def_single_delegator")) return 1;
+  if (sp_streq(cn, "def_delegators") || sp_streq(cn, "def_instance_delegators") ||
+      sp_streq(cn, "def_single_delegators")) return 1;
+  return -1;
+}
+/* Does the program define a method named print? A def, an alias to it, or
+   a call that defines methods by name (ppd_definer_from) naming it, or
+   naming a method by a value known only at run time; a send of such a call
+   by a name that may be one of them counts as that call. A "print" that
+   defines nothing (a String, an argument to puts) leaves print Kernel's. */
 static int program_may_define_print(const NodeTable *nt) {
   for (int i = 0; i < nt->count; i++) {
     NodeKind k = nt_kind(nt, i);
-    const char *v = NULL;
-    if (k == NK_DefNode) v = nt_str(nt, i, "name");
-    else if (k == NK_SymbolNode || k == NK_StringNode) {
-      if (nt_int(nt, i, "send_named", 0)) continue;   /* the call names it now */
-      v = nt_str(nt, i, k == NK_SymbolNode ? "value" : "content");
-      if (!v) v = nt_str(nt, i, "unescaped");
+    if (k == NK_DefNode) {
+      const char *nm = nt_str(nt, i, "name");
+      if (nm && sp_streq(nm, "print")) return 1;
     }
-    else if (k == NK_InterpolatedSymbolNode) return 1;
-    if (v && sp_streq(v, "print")) return 1;
+    else if (k == NK_AliasMethodNode) {
+      if (ppd_names_print(nt, nt_ref(nt, i, "new_name"))) return 1;
+    }
+    else if (k == NK_CallNode) {
+      const char *cn = nt_str(nt, i, "name");
+      if (!cn) continue;
+      int ac = 0; const int *av = nt_call_args(nt, i, &ac);
+      int shift = 0;
+      if (sp_streq(cn, "send") || sp_streq(cn, "__send__") || sp_streq(cn, "public_send")) {
+        if (ac < 1) continue;
+        NodeKind k0 = nt_kind(nt, av[0]);
+        if (k0 != NK_SymbolNode && k0 != NK_StringNode) {
+          /* a method chosen at run time may be a definer: any name after it */
+          for (int j = 1; j < ac; j++) if (ppd_names_print(nt, av[j])) return 1;
+          continue;
+        }
+        cn = nt_str(nt, av[0], k0 == NK_SymbolNode ? "value" : "content");
+        if (!cn) cn = nt_str(nt, av[0], "unescaped");
+        if (!cn) continue;
+        shift = 1;
+      }
+      int upto, from = ppd_definer_from(nt, i, cn, &upto);
+      if (from < 0) continue;
+      for (int j = shift + from; j < ac && j < shift + upto; j++)
+        if (ppd_names_print(nt, av[j])) return 1;
+    }
   }
   return 0;
 }
@@ -19837,7 +19982,7 @@ static int enum_via_to_a_name(const char *n) {
   static const char *always[] = {
     "chunk_while", "slice_when",
     "slice_before", "slice_after", "sort", "minmax", "zip",
-    "find_index", "uniq", NULL
+    "find_index", "uniq", "compact", NULL
   };
   static const char *with_block[] = {
     "each_slice", "each_cons", "each_entry", "cycle", NULL
@@ -19866,6 +20011,8 @@ int desugar_enumerable_via_to_a(Compiler *c) {
     if (rnm && sp_streq(rnm, "to_a")) continue;
     TyKind rt = comp_ntype(c, recv);
     if (!ty_is_hash(rt) && rt != TY_RANGE) continue;
+    /* Hash#compact is the Hash's own: it drops the nil values */
+    if (ty_is_hash(rt) && sp_streq(nm, "compact")) continue;
     /* A blockless `.each` receiver is an Enumerator, whatever the chain rules
        type it as; the with-block group answers that Enumerator, and routing it
        through to_a answered the elements instead (#3857). */
@@ -44872,7 +45019,7 @@ int desugar_object_method_builtin_overrides(Compiler *c) {
    sees the symbol:
      def m(p = :__sp_absent)
        no_default = nil
-       p = (no_default = true) if p == :__sp_absent
+       p = (no_default = true) if :__sp_absent == p
        ...
    The parameter's type widens by the symbol; a default whose locals the
    body never reads keeps the call-site model. */
@@ -44909,45 +45056,73 @@ static int pdl_body_reads(const NodeTable *nt, int id, const char **names, int n
   }
   return 0;
 }
+/* The guard of a moved default, `p = v if :__sp_absent == p`: the symbol is
+   the receiver, so Symbol#== (identity) tells an omitted argument, and an
+   argument's own == is never called; the call is the builtin's (bs_bcall),
+   so a program that reopens Symbol#== does not reach it either. */
+static int pdl_absent_guard(BsB *b, const char *pname, int v, long long line) {
+  int sym2 = bs_new(b, "SymbolNode");
+  if (sym2 < 0) return -1;
+  nt_node_set_str(b->nt, sym2, "value", "__sp_absent");
+  int rd = bs_read(b, pname);
+  int pred = bs_bcall(b, sym2, "==", &rd, 1);   /* the builtin's, not a reopened Symbol#== */
+  int bind = bs_write(b, pname, v);
+  int guard = bs_if(b, pred, &bind, 1, NULL, 0);
+  if (!b->ok || rd < 0 || pred < 0 || bind < 0 || guard < 0) return -1;
+  nt_node_set_int(b->nt, pred, "node_line", line);
+  nt_node_set_int(b->nt, bind, "node_line", line);
+  nt_node_set_int(b->nt, guard, "node_line", line);
+  return guard;
+}
+/* a default whose value is a literal: no side effect, so where it runs does
+   not matter, and it stays at the call site */
+static int ll_literal_default(const NodeTable *nt, int v) {
+  switch (nt_kind(nt, v)) {
+  case NK_IntegerNode: case NK_FloatNode: case NK_RationalNode: case NK_ImaginaryNode:
+  case NK_NilNode: case NK_TrueNode: case NK_FalseNode: case NK_SymbolNode:
+    return 1;
+  default:
+    return 0;
+  }
+}
 /* desugar_lastline_frame_local's form of the above for a method whose
    defaults name $_ (now its local, loc): every optional parameter's default
-   runs in the method, in the parameters' order, so a default that writes $_
-   keeps its place beside the others, and loc is nil once before them:
+   but a literal runs in the method, in the parameters' order, so a default
+   that writes $_ keeps its place beside the others, and loc is nil once
+   before them:
      def m(x = ($_ = a), y = b)
        -> def m(x = :__sp_absent, y = :__sp_absent)
             loc = nil
-            x = ($_ = a) if x == :__sp_absent
-            y = b if y == :__sp_absent */
+            x = ($_ = a) if :__sp_absent == x
+            y = b if :__sp_absent == y
+   The parameters take their symbol only once the new body is built: a
+   failure leaves the method as it was. */
 static int ll_move_defaults(NodeTable *nt, int def, const char *loc) {
   int ps[256]; int np = rd_params(nt, def, ps, 256);
-  int pro[128]; int npro = 0;
+  int pro[257]; int npro = 0;
+  int moved[256], syms[256]; int nmoved = 0;
   BsB b = { nt, 1, def };
   int init = bs_write(&b, loc, bs_new(&b, "NilNode"));
   if (init < 0) return 0;
   pro[npro++] = init;
-  for (int i = 0; i < np && npro < 120; i++) {
+  for (int i = 0; i < np; i++) {
     if (nt_kind(nt, ps[i]) != NK_OptionalParameterNode &&
         nt_kind(nt, ps[i]) != NK_OptionalKeywordParameterNode) continue;
     int v = nt_ref(nt, ps[i], "value");
     const char *pname = nt_str(nt, ps[i], "name");
-    if (v < 0 || !pname) continue;
+    if (v < 0 || !pname || ll_literal_default(nt, v)) continue;
     long long line = nt_int(nt, ps[i], "node_line", 0);
     int sym = bs_new(&b, "SymbolNode");
-    if (sym >= 0) nt_node_set_str(nt, sym, "value", "__sp_absent");
-    int sym2 = bs_new(&b, "SymbolNode");
-    if (sym2 >= 0) nt_node_set_str(nt, sym2, "value", "__sp_absent");
-    int pred = bs_call(&b, bs_read(&b, pname), "==", &sym2, 1);
-    int bind = bs_write(&b, pname, v);
-    int guard = bs_if(&b, pred, &bind, 1, NULL, 0);
-    if (!b.ok || sym < 0 || pred < 0 || bind < 0 || guard < 0) return 0;
-    nt_node_set_int(nt, pred, "node_line", line);
-    nt_node_set_int(nt, bind, "node_line", line);
-    nt_node_set_int(nt, guard, "node_line", line);
+    if (sym < 0) return 0;
+    nt_node_set_str(nt, sym, "value", "__sp_absent");
+    int guard = pdl_absent_guard(&b, pname, v, line);
+    if (guard < 0) return 0;
     pro[npro++] = guard;
-    nt_node_set_ref(nt, ps[i], "value", sym);
+    moved[nmoved] = ps[i]; syms[nmoved++] = sym;
   }
   int nbody = bs_prepend(&b, def, pro, npro);
   if (nbody < 0 || !b.ok) return 0;
+  for (int k = 0; k < nmoved; k++) nt_node_set_ref(nt, moved[k], "value", syms[k]);
   nt_node_set_ref(nt, def, "body", nbody);
   return 1;
 }
@@ -44982,15 +45157,8 @@ int desugar_param_default_assigns_local_at(Compiler *c, LowerCtx *lc, int id) {
     }
     int sym = bs_new(&b, "SymbolNode");
     if (sym >= 0) nt_node_set_str(nt, sym, "value", "__sp_absent");
-    int sym2 = bs_new(&b, "SymbolNode");
-    if (sym2 >= 0) nt_node_set_str(nt, sym2, "value", "__sp_absent");
-    int pred = bs_call(&b, bs_read(&b, pname), "==", &sym2, 1);
-    int bind = bs_write(&b, pname, v);
-    int guard = bs_if(&b, pred, &bind, 1, NULL, 0);
-    if (!b.ok || sym < 0 || pred < 0 || bind < 0 || guard < 0) continue;
-    nt_node_set_int(nt, pred, "node_line", line);
-    nt_node_set_int(nt, bind, "node_line", line);
-    nt_node_set_int(nt, guard, "node_line", line);
+    int guard = pdl_absent_guard(&b, pname, v, line);
+    if (sym < 0 || guard < 0) continue;
     pro[npro++] = guard;
     nt_node_set_ref(nt, ps[i], "value", sym);
   }

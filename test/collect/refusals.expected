@@ -646,6 +646,18 @@ spinel: 1 refusal, nothing written
 == test/reject/class_macro_after_a_method_of_to_proc_called.rb [promote] rc=1
 spinel: test/reject/class_macro_after_a_method_of_to_proc_called.rb:6: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_a_program_require_that_defines.rb [default] rc=1
+spinel: test/reject/class_macro_after_a_program_require_that_defines.rb:4: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_a_program_require_that_defines.rb [promote] rc=1
+spinel: test/reject/class_macro_after_a_program_require_that_defines.rb:4: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_a_require_of_a_symbol_on_kernel.rb [default] rc=1
+spinel: test/reject/class_macro_after_a_require_of_a_symbol_on_kernel.rb:10: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_a_require_of_a_symbol_on_kernel.rb [promote] rc=1
+spinel: test/reject/class_macro_after_a_require_of_a_symbol_on_kernel.rb:10: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
 == test/reject/class_macro_after_a_stored_define_singleton_method.rb [default] rc=1
 spinel: test/reject/class_macro_after_a_stored_define_singleton_method.rb:5: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
@@ -717,6 +729,30 @@ spinel: test/reject/class_macro_after_an_own_load_a_subclass_undefines.rb:13: Mo
 spinel: 1 refusal, nothing written
 == test/reject/class_macro_after_an_own_load_a_subclass_undefines.rb [promote] rc=1
 spinel: test/reject/class_macro_after_an_own_load_a_subclass_undefines.rb:13: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_an_own_load_beside_a_comparable_that_is_kernel.rb [default] rc=1
+spinel: test/reject/class_macro_after_an_own_load_beside_a_comparable_that_is_kernel.rb:13: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_an_own_load_beside_a_comparable_that_is_kernel.rb [promote] rc=1
+spinel: test/reject/class_macro_after_an_own_load_beside_a_comparable_that_is_kernel.rb:13: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_an_own_load_beside_a_const_missing.rb [default] rc=1
+spinel: test/reject/class_macro_after_an_own_load_beside_a_const_missing.rb:10: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_an_own_load_beside_a_const_missing.rb [promote] rc=1
+spinel: test/reject/class_macro_after_an_own_load_beside_a_const_missing.rb:10: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_an_own_load_beside_a_const_set_comparable.rb [default] rc=1
+spinel: test/reject/class_macro_after_an_own_load_beside_a_const_set_comparable.rb:15: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_an_own_load_beside_a_const_set_comparable.rb [promote] rc=1
+spinel: test/reject/class_macro_after_an_own_load_beside_a_const_set_comparable.rb:15: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_an_own_load_beside_a_prepend_features.rb [default] rc=1
+spinel: test/reject/class_macro_after_an_own_load_beside_a_prepend_features.rb:10: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_an_own_load_beside_a_prepend_features.rb [promote] rc=1
+spinel: test/reject/class_macro_after_an_own_load_beside_a_prepend_features.rb:10: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
 == test/reject/class_macro_after_an_own_load_defined_after_the_call.rb [default] rc=1
 spinel: test/reject/class_macro_after_an_own_load_defined_after_the_call.rb:11: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
@@ -804,6 +840,70 @@ spinel: 1 refusal, nothing written
 == test/reject/class_macro_after_inject_of_a_defining_name.rb [promote] rc=1
 spinel: test/reject/class_macro_after_inject_of_a_defining_name.rb:6: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_core_class_method.rb [default] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_core_class_method.rb:21: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_core_class_method.rb:14: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_core_class_method.rb [promote] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_core_class_method.rb:21: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_core_class_method.rb:14: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_macro_method.rb [default] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_macro_method.rb:25: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_macro_method.rb:18: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_macro_method.rb [promote] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_macro_method.rb:25: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_macro_method.rb:18: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_macro_method_missing.rb [default] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_macro_method_missing.rb:25: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_macro_method_missing.rb:18: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_macro_method_missing.rb [promote] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_macro_method_missing.rb:25: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_macro_method_missing.rb:18: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_made_method.rb [default] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_made_method.rb:24: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_made_method.rb:17: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_made_method.rb [promote] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_made_method.rb:24: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_made_method.rb:17: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_queue.rb [default] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_queue.rb:23: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_queue.rb:16: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_queue.rb [promote] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_queue.rb:23: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_queue.rb:16: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_rest_keyword.rb [default] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_rest_keyword.rb:24: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_rest_keyword.rb:17: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_rest_keyword.rb [promote] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_rest_keyword.rb:24: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_rest_keyword.rb:17: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_sent_parameters.rb [default] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_sent_parameters.rb:22: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_sent_parameters.rb:15: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_sent_parameters.rb [promote] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_sent_parameters.rb:22: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_sent_parameters.rb:15: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_super_keyword.rb [default] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_super_keyword.rb:25: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_super_keyword.rb:18: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_load_made_public_by_a_super_keyword.rb [promote] rc=1
+spinel: test/reject/class_macro_after_load_made_public_by_a_super_keyword.rb:25: undefined method 'load' for a Class: no class in the program defines a class method 'load' (NoMethodError)
+spinel: test/reject/class_macro_after_load_made_public_by_a_super_keyword.rb:18: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
 == test/reject/class_macro_after_load_on_a_constant_a_const_set_shadows.rb [default] rc=1
 spinel: test/reject/class_macro_after_load_on_a_constant_a_const_set_shadows.rb:8: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
@@ -1910,6 +2010,12 @@ spinel: test/reject/enumerator_own_with_object_reader.rb:16: Enumerator#with_obj
 spinel: test/reject/enumerator_with_object_builtin_alias.rb:17: Enumerator#with_object of the program's own (an Enumerator reopening, or a module it prepends or includes) is not supported
 == test/reject/enumerator_with_object_builtin_alias.rb [promote] rc=1
 spinel: test/reject/enumerator_with_object_builtin_alias.rb:17: Enumerator#with_object of the program's own (an Enumerator reopening, or a module it prepends or includes) is not supported
+== test/reject/eval_interpolated_constant_path.rb [default] rc=1
+spinel: test/reject/eval_interpolated_constant_path.rb:5: unsupported eval of a runtime string is not supported by AOT compilation (define the code statically): node N (CallNode `eval`) recv=-/ty-1 argc=1 arg0ty6
+spinel: 1 refusal, nothing written
+== test/reject/eval_interpolated_constant_path.rb [promote] rc=1
+spinel: test/reject/eval_interpolated_constant_path.rb:5: unsupported eval of a runtime string is not supported by AOT compilation (define the code statically): node N (CallNode `eval`) recv=-/ty-1 argc=1 arg0ty6
+spinel: 1 refusal, nothing written
 == test/reject/exception_ivar_set_nil_numeric_slot.rb [default] rc=1
 spinel: test/reject/exception_ivar_set_nil_numeric_slot.rb:10: unsupported instance_variable_set of a value that may be nil into an exception's Integer or Float ivar: node N (CallNode `instance_variable_set`) recv=LocalVariableReadNode/ty17 argc=2 arg0ty7
 spinel: 1 refusal, nothing written
@@ -2604,6 +2710,14 @@ spinel: 1 refusal, nothing written
 == test/reject/reopened_exception_self_new_keyword_super.rb [promote] rc=1
 spinel: test/reject/reopened_exception_self_new_keyword_super.rb:6: unsupported super in `self.new` of a Struct, Data, exception or native class: node N (ForwardingSuperNode)
 spinel: 1 refusal, nothing written
+== test/reject/reopened_to_s_join.rb [default] rc=1
+spinel: test/reject/reopened_to_s_join.rb:7: join of an Array of Integer values, where the program reopens Integer#to_s, is not supported: it would not call the reopening's to_s; call to_s explicitly here (see docs/limitations.md)
+== test/reject/reopened_to_s_join.rb [promote] rc=1
+spinel: test/reject/reopened_to_s_join.rb:7: join of an Array of Integer values, where the program reopens Integer#to_s, is not supported: it would not call the reopening's to_s; call to_s explicitly here (see docs/limitations.md)
+== test/reject/reopened_to_s_puts_array.rb [default] rc=1
+spinel: test/reject/reopened_to_s_puts_array.rb:8: puts of an Array of Integer values, where the program reopens Integer#to_s, is not supported: it would not call the reopening's to_s; call to_s explicitly here (see docs/limitations.md)
+== test/reject/reopened_to_s_puts_array.rb [promote] rc=1
+spinel: test/reject/reopened_to_s_puts_array.rb:8: puts of an Array of Integer values, where the program reopens Integer#to_s, is not supported: it would not call the reopening's to_s; call to_s explicitly here (see docs/limitations.md)
 == test/reject/require_relative_adjacent_literals.rb [default] rc=0
 spinel: test/reject/require_relative_adjacent_literals.rb:5: warning: uninitialized constant B_VALUE: defined nowhere in the program (raises NameError when reached)
 == test/reject/require_relative_adjacent_literals.rb [promote] rc=0

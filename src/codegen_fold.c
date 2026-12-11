@@ -1783,7 +1783,7 @@ int emit_poly_uniq_block(Compiler *c, int id, Buf *b) {
   int gather = (rr.elem == TY_POLY || rr.kind == RK_BOXED) && block_binds_gathered(c, block);
   /* a block that binds nothing (`uniq { 1 }`) keys every element the same */
   int bare = !p0 && !gather;
-  if ((bare && rr.elem != TY_POLY && rr.kind != RK_BOXED) || bn < 1) return 0;
+  if (bn < 1) return 0;
   int bang = sp_streq(name, "uniq!");
 
   /* Typed or poly array receiver (sp_<K>Array): dedup keeping the same element
@@ -1805,7 +1805,7 @@ int emit_poly_uniq_block(Compiler *c, int id, Buf *b) {
        element across its params; the survivor pushed is the element */
     char es[64]; typed_elem_getf(es, sizeof es, rt, rk, "_t%d, _t%d", trecv, ti);
     int np = 0; while (block_param_name(c, block, np)) np++;
-    int splat = gather || bare || (rr.elem == TY_POLY && np >= 2 && !block_param_is_multi(c, block, 0));
+    int splat = gather || (bare && (rr.elem == TY_POLY || rr.kind == RK_BOXED)) || (rr.elem == TY_POLY && np >= 2 && !block_param_is_multi(c, block, 0));
     int use_shadow = !splat && clv0 && clv0->type != et && et != TY_UNKNOWN;
     Buf rb; memset(&rb, 0, sizeof rb); emit_expr(c, recv, &rb);
     emit_indent(g_pre, g_indent);
@@ -1845,7 +1845,7 @@ int emit_poly_uniq_block(Compiler *c, int id, Buf *b) {
         emit_boxed_step_binds(c, block, vals, g_pre, din, 0);
         snprintf(es, sizeof es, "%s", sel);
       }
-      else if (bare) snprintf(es, sizeof es, "%s", sel);
+      else if (bare) { if (splat) snprintf(es, sizeof es, "%s", sel); }
       else if (!splat || !emit_iter_autosplat(c, block, rt, sel, din)) {
         splat = 0;
         emit_indent(g_pre, din); buf_printf(g_pre, "lv_%s = ", p0);
@@ -1859,10 +1859,15 @@ int emit_poly_uniq_block(Compiler *c, int id, Buf *b) {
     Buf kb; memset(&kb, 0, sizeof kb); emit_iter_step_tail(c, &st, &kb); g_indent = save;
     emit_indent(g_pre, din); buf_printf(g_pre, "sp_RbVal _t%d = %s;\n", tkey, kb.p ? kb.p : "sp_box_nil()"); free(kb.p);
     emit_indent(g_pre, din);
-    int keep_nil = !splat && bp_slot_oint(c, block, BP0(c, block), rk);
-    if (splat) {
+    int keep_nil = !splat && (bare ? (sp_streq(rk, "Int") || sp_streq(rk, "Float")) : bp_slot_oint(c, block, BP0(c, block), rk));
+    if (splat || (bare && !keep_nil)) {
       buf_printf(g_pre, "if (sp_eqlset_insert(&_t%d, _t%d)) { ", tseen, tkey);
       emit_kind_push(c, g_pre, rk, tres, es); buf_puts(g_pre, "; }\n");
+    }
+    else if (bare) {
+      buf_printf(g_pre, "if (sp_eqlset_insert(&_t%d, _t%d)) ", tseen, tkey);
+      emit_elem_entry(g_pre, 0, rt, rk, "push", "_o");
+      buf_printf(g_pre, "(_t%d, sp_%sArray_oget(_t%d, _t%d));\n", tres, rk, trecv, ti);
     }
     /* (the parameter may hold the handle or its bytes: the String Array holds the handle) */
     else if (rk && typed_elem_is_handle(array_kind_ty(rk)) && !keep_nil) {
@@ -3260,14 +3265,13 @@ static int emit_chunk_family_runs(Compiler *c, int ck, int *array_result) {
   int bn = 0; const int *bb = body >= 0 ? nt_arr(nt, body, "body", &bn) : NULL;
   if (bn < 1) return -1;
   const char *p0n = block_param_name(c, block, 0);
-  if (!p0n) return -1;
-  const char *p1n = block_param_name(c, block, 1);
-  if (adjacent && !p1n) return -1;
-  const char *p0 = rename_local(p0n);
+  if (!p0n && !adjacent) return -1;
+  const char *p1n = p0n ? block_param_name(c, block, 1) : NULL;
+  const char *p0 = p0n ? rename_local(p0n) : NULL;
   const char *p1 = p1n ? rename_local(p1n) : NULL;
 
   Scope *bsc = comp_scope_of(c, block);
-  LocalVar *lva = bsc ? scope_local(bsc, p0n) : NULL;
+  LocalVar *lva = (bsc && p0n) ? scope_local(bsc, p0n) : NULL;
   LocalVar *lvb = (bsc && p1n) ? scope_local(bsc, p1n) : NULL;
   TyKind pta = lva ? lva->type : TY_UNKNOWN, ptb = lvb ? lvb->type : TY_UNKNOWN;
   /* A poly receiver pins the params poly for the body emission. A typed
@@ -3463,14 +3467,18 @@ static int emit_chunk_family_runs(Compiler *c, int ck, int *array_result) {
     }
     emit_indent(g_pre, g_indent + 1);
     buf_printf(g_pre, "if (_t%d > 0) {\n", ti);
-    emit_indent(g_pre, g_indent + 2);
-    buf_printf(g_pre, "lv_%s = ", p0);
-    chunk_param_unbox(c, lva, at0, prev_value, g_pre);
-    buf_puts(g_pre, ";\n");
-    emit_indent(g_pre, g_indent + 2);
-    buf_printf(g_pre, "lv_%s = ", p1);
-    chunk_param_unbox(c, lvb, at1, curr_value, g_pre);
-    buf_puts(g_pre, ";\n");
+    if (p0) {
+      emit_indent(g_pre, g_indent + 2);
+      buf_printf(g_pre, "lv_%s = ", p0);
+      chunk_param_unbox(c, lva, at0, prev_value, g_pre);
+      buf_puts(g_pre, ";\n");
+    }
+    if (p1) {
+      emit_indent(g_pre, g_indent + 2);
+      buf_printf(g_pre, "lv_%s = ", p1);
+      chunk_param_unbox(c, lvb, at1, curr_value, g_pre);
+      buf_puts(g_pre, ";\n");
+    }
     Buf cb; memset(&cb, 0, sizeof cb);
     if (!emit_block_cond_next(c, block, g_indent + 2, &cb)) {
       emit_iter_step_lead(c, body, bn - 1, g_pre, g_indent + 2);
@@ -7084,7 +7092,7 @@ int emit_collect_expr(Compiler *c, int id, Buf *b) {
        falsy only when NULL (nil). Mirrors emit_cond. */
     if (cond_poly)         buf_printf(g_pre, "if (%ssp_poly_truthy(_t%d)) ", is_rej ? "!" : "", tv);
     else if (ty_is_int_or_float(cty)) buf_printf(g_pre, "if (%s1) ", is_rej ? "!" : "");
-    else                   buf_printf(g_pre, "if (%s(_t%d)) ", is_rej ? "!" : "", tv);
+    else { buf_printf(g_pre, "if (%s", is_rej ? "!" : ""); emit_slot_truthy(cty, tvbuf, g_pre); buf_puts(g_pre, ") "); }
     if (te_split >= 0) {
       char pv[32]; snprintf(pv, sizeof pv, "_t%d", te_split);
       emit_kind_push(c, g_pre, rk, tres, pv); buf_puts(g_pre, ";\n");
@@ -8605,7 +8613,7 @@ static void emit_arg_or_default_fill(Compiler *c, Scope *m, int idx, int provide
        new array is storage nobody else holds, and the rest are refused
        rather than miscompiled. */
     if (pt == TY_POLY && c->store_misfit_arg && provided < c->node_cap && c->store_misfit_arg[provided] &&
-        !is_fresh_array(c, provided)) {
+        (view_retained(provided) || !is_fresh_array(c, provided))) {
       Repr ar = repr_of(c, provided);
       if (ar.elem == TY_INT || ar.elem == TY_STRING || ar.elem == TY_FLOAT) {
         const char *ek = ar.elem == TY_INT ? "Integer" : ar.elem == TY_STRING ? "String" : "Float";
@@ -8697,7 +8705,7 @@ static void emit_arg_or_default_fill(Compiler *c, Scope *m, int idx, int provide
       NodeKind pty_node_k = nt_kind(c->nt, provided);
       int is_empty_arr = pty_node_k == NK_ArrayNode &&
                          (nt_arr(c->nt, provided, "elements", &nen), nen == 0);
-      if (is_empty_arr && ty_is_array(pt) && pt != TY_INT_ARRAY) {
+      if (!arg_ran_first(provided, 0) && is_empty_arr && ty_is_array(pt) && pt != TY_INT_ARRAY) {
         if (pt == TY_POLY_ARRAY) buf_puts(out, "sp_PolyArray_new()");
         else { const char *k = array_kind(pt); if (k) buf_printf(out, "sp_%sArray_new()", k); else emit_expr(c, provided, out); }
       }
@@ -8707,7 +8715,7 @@ static void emit_arg_or_default_fill(Compiler *c, Scope *m, int idx, int provide
         int phn = 0;
         int is_empty_hash = (nt_is_hash_kind(pty_node_k)) &&
                              (nt_arr(c->nt, provided, "elements", &phn), phn == 0);
-        if (is_empty_hash && at == TY_UNKNOWN && ty_is_hash(pt)) {
+        if (!arg_ran_first(provided, 0) && is_empty_hash && at == TY_UNKNOWN && ty_is_hash(pt)) {
           const char *hn = ty_hash_cname(pt);
           if (hn) { buf_printf(out, "sp_%sHash_new()", hn); return; }
         }
@@ -8810,7 +8818,7 @@ static void emit_arg_or_default_fill(Compiler *c, Scope *m, int idx, int provide
              same, perhaps after the method hands it back as its value. */
           int direct = 0;
           if (m && idx >= 0 && idx < m->nparams && m->pnames[idx] &&
-              nt_kind(c->nt, provided) != NK_ArrayNode && !is_fresh_array(c, provided) &&
+              (view_retained(provided) || (nt_kind(c->nt, provided) != NK_ArrayNode && !is_fresh_array(c, provided))) &&
               ((direct = scope_mutates_array_local(c, (int)(m - c->scopes), m->pnames[idx], 0)) ||
                (p && p->push_widened))) {
             char msg[512];
@@ -10061,9 +10069,8 @@ int kwh_out_of_order(Compiler *c, Scope *m, int kwh) {
    the temp holding its shared handle, or -1 (ran_first_handle answers it).
    A handle that is itself the value is t == th. */
 /* ...with `to`: the temp holds the value's oint (view_bind_o) */
-static void ran_first_bind_o(int v, int t, int th, int to);
 void ran_first_bind(int v, int t, int th) { ran_first_bind_o(v, t, th, 0); }
-static void ran_first_bind_o(int v, int t, int th, int to) {
+void ran_first_bind_o(int v, int t, int th, int to) {
   /* every argument, however many: past the table's first MAX_ARG_OVERRIDE
      entries the rest never ran where a static check refuses the call, or ran
      at their slots, after the ones that follow them */
@@ -14066,9 +14073,25 @@ static void emit_dispatch_miss_default(Compiler *c, int cid, int miss_id, const 
    expressions sit inside the arms, so only the entered one evaluates them;
    the default arm runs them before its miss raise (emit_dispatch_miss_default). */
 static int disp_no_self(Compiler *c, int k);
+/* The classes the switch of call id's dispatch of name on cid takes its
+   hot arms for (cplan_dispatch_held), one flag per class; NULL where every
+   class below cid takes its arm in the one switch. The caller frees it. */
+static unsigned char *disp_held_new(Compiler *c, int id, int cid, const char *name) {
+  if (id < 0) return NULL;
+  int *ks = sp_xmalloc(sizeof *ks * (size_t)c->nclasses);
+  int nk = cplan_dispatch_held(c, id, cid, name, ks);
+  unsigned char *held = NULL;
+  if (nk >= 0) {
+    held = sp_xmalloc((size_t)c->nclasses);
+    memset(held, 0, (size_t)c->nclasses);
+    for (int i = 0; i < nk; i++) held[ks[i]] = 1;
+  }
+  free(ks);
+  return held;
+}
 static void emit_dispatch_per_arm(Compiler *c, int cid, int miss_id, const char *name, const char *selfptr,
                                   int argsNode, int blk_node, int mi, int defcls,
-                                  TyKind ret, TyKind disp_ret, int disp_h, Buf *b) {
+                                  TyKind ret, TyKind disp_ret, int disp_h, const unsigned char *held, Buf *b) {
   int want_blk = 0;
   for (int k = 0; k < c->nclasses && !want_blk; k++) {
     if (!is_descendant(c, k, cid) || disp_no_self(c, k)) continue;
@@ -14085,22 +14108,37 @@ static void emit_dispatch_per_arm(Compiler *c, int cid, int miss_id, const char 
   buf_printf(b, " _t%d; switch (", rtmp);
   emit_obj_dispatch_key(c, cid, selfptr, b);
   buf_puts(b, ") {");
-  ArmText *at = NULL;
-  int nat = 0, cat = 0;
-  for (int k = 0; k < c->nclasses; k++) {
-    if (!is_descendant(c, k, cid) || disp_no_self(c, k)) continue;
-    MethodLookup ml = { .def_class = -1 };
-    int kmi0 = call_target(c, g_nd_call_id, k, name, 0, &ml);
-    int kmi = dispatch_arm_scope(c, kmi0);
-    if (kmi < 0) continue;
-    nd_callee(c, g_nd_call_id, kmi0, ml.def_class, 1);
-    at = arm_text_next(at, &nat, &cat, k);
-    Buf *ab = &at[nat - 1].t;
-    buf_printf(ab, " case %d: ", k);
-    emit_dispatch_arm_call(c, ml.def_class, kmi, selfptr, argsNode, blk_tmp, ret, disp_ret, disp_h, rtmp, ab);
+  /* The classes the plan lets in (cplan_dispatch_held) take the switch's
+     arms; every other class takes its arm in a switch of its own in the
+     default, which only an object the class facts miss reaches. That one
+     is cold (sp_cold_path), so the C compiler keeps it off the hot path,
+     and an object the facts miss still runs its own method. */
+  int cold = 0;
+  for (int pass = 0; pass < (held ? 2 : 1); pass++) {
+    ArmText *at = NULL;
+    int nat = 0, cat = 0;
+    for (int k = 0; k < c->nclasses; k++) {
+      if (!is_descendant(c, k, cid) || disp_no_self(c, k) || (held && (pass ? held[k] : !held[k]))) continue;
+      MethodLookup ml = { .def_class = -1 };
+      int kmi0 = call_target(c, g_nd_call_id, k, name, 0, &ml);
+      int kmi = dispatch_arm_scope(c, kmi0);
+      if (kmi < 0) continue;
+      nd_callee(c, g_nd_call_id, kmi0, ml.def_class, 1);
+      at = arm_text_next(at, &nat, &cat, k);
+      Buf *ab = &at[nat - 1].t;
+      buf_printf(ab, " case %d: ", k);
+      emit_dispatch_arm_call(c, ml.def_class, kmi, selfptr, argsNode, blk_tmp, ret, disp_ret, disp_h, rtmp, ab);
+    }
+    /* (no cold switch where no class is left for it) */
+    if (pass && nat) {
+      buf_puts(b, " default: sp_cold_path(); switch (");
+      emit_obj_dispatch_key(c, cid, selfptr, b);
+      buf_puts(b, ") {");
+      cold = 1;
+    }
+    arm_texts_flush(at, nat, b);
+    free(at);
   }
-  arm_texts_flush(at, nat, b);
-  free(at);
   buf_puts(b, " default: ");
   int dmi = mi >= 0 && dispatch_arm_scope(c, mi) >= 0 ? dispatch_arm_scope(c, mi) : mi;
   int oci = comp_core_class(c, CORE_OBJECT);
@@ -14115,6 +14153,7 @@ static void emit_dispatch_per_arm(Compiler *c, int cid, int miss_id, const char 
     emit_dispatch_arm_call(c, defcls, dmi, selfptr, argsNode, blk_tmp, ret, disp_ret, disp_h, rtmp, b);
   else
     emit_dispatch_miss_default(c, cid, miss_id, name, selfptr, argsNode, NULL, 0, rtmp, ret, disp_ret, b);
+  if (cold) buf_puts(b, " }");
   buf_printf(b, " } _t%d; })", rtmp);
 }
 
@@ -14574,7 +14613,9 @@ static void emit_dispatch_in(Compiler *c, int cid, const char *name,
               nt_str(nt, g_nd_call_id, "name") && sp_streq(nt_str(nt, g_nd_call_id, "name"), name) &&
               repr_opt_producer(c, g_nd_call_id);
   if (virtual && form == CP_PER_ARM) {
-    emit_dispatch_per_arm(c, cid, miss_id, name, selfptr, argsNode, blk_node, mi, defcls, ret, disp_ret, disp_h, b);
+    unsigned char *held = disp_held_new(c, miss_id, cid, name);
+    emit_dispatch_per_arm(c, cid, miss_id, name, selfptr, argsNode, blk_node, mi, defcls, ret, disp_ret, disp_h, held, b);
+    free(held);
     return;
   }
 
@@ -15079,32 +15120,44 @@ else {
   buf_printf(b, " _t%d; switch (", rtmp);
   emit_obj_dispatch_key(c, cid, selfptr, b);
   buf_puts(b, ") {");
-  ArmText *at = NULL;
-  int nat = 0, cat = 0;
-  for (int k = 0; k < c->nclasses; k++) {
-    if (!is_descendant(c, k, cid) || disp_no_self(c, k)) continue;
-    MethodLookup ml = { .def_class = -1 };
-    int kmi = call_target(c, g_nd_call_id, k, name, 0, &ml);
-    if (kmi < 0) continue;
-    /* A `case` arm calling an override with no standalone definition (DCE-pruned
-       or yield-inlined) would reference an absent symbol and dangle at link; the
-       class can't be the receiver here anyway. Same guard as the poly-dispatch
-       loops in codegen_call.c (issue #1583). */
-    if (!scope_has_callable_symbol(c, kmi)) continue;
-    nd_callee(c, g_nd_call_id, kmi, ml.def_class, 1);
-    Buf _ac; memset(&_ac, 0, sizeof _ac);
-    buf_printf(&_ac, "%s((sp_%s *)%s", mc_method(c, &c->scopes[kmi]), c->classes[ml.def_class].c_name, selfptr);
-    for (int a = 0; a < np; a++) emit_arm_arg(c, &c->scopes[kmi], a, atmp[a], atmp_ty[a], atmp_h[a], atmp_o[a], &_ac);
-    buf_puts(&_ac, ")");
-    at = arm_text_next(at, &nat, &cat, k);
-    Buf *ab = &at[nat - 1].t;
-    buf_printf(ab, " case %d: { ", k);
-    emit_disp_arm_assign(c, &c->scopes[kmi], _ac.p, ret, disp_ret, disp_h, rtmp, ab);
-    buf_puts(ab, "break; }");
-    free(_ac.p);
+  /* (the classes the plan lets in take the arms, the rest a cold switch
+     of their own in the default, as emit_dispatch_per_arm's) */
+  unsigned char *held = disp_held_new(c, miss_id, cid, name);
+  int cold = 0;
+  for (int pass = 0; pass < (held ? 2 : 1); pass++) {
+    ArmText *at = NULL;
+    int nat = 0, cat = 0;
+    for (int k = 0; k < c->nclasses; k++) {
+      if (!is_descendant(c, k, cid) || disp_no_self(c, k) || (held && (pass ? held[k] : !held[k]))) continue;
+      MethodLookup ml = { .def_class = -1 };
+      int kmi = call_target(c, g_nd_call_id, k, name, 0, &ml);
+      if (kmi < 0) continue;
+      /* A `case` arm calling an override with no standalone definition (DCE-pruned
+         or yield-inlined) would reference an absent symbol and dangle at link; the
+         class can't be the receiver here anyway. Same guard as the poly-dispatch
+         loops in codegen_call.c (issue #1583). */
+      if (!scope_has_callable_symbol(c, kmi)) continue;
+      nd_callee(c, g_nd_call_id, kmi, ml.def_class, 1);
+      Buf _ac; memset(&_ac, 0, sizeof _ac);
+      buf_printf(&_ac, "%s((sp_%s *)%s", mc_method(c, &c->scopes[kmi]), c->classes[ml.def_class].c_name, selfptr);
+      for (int a = 0; a < np; a++) emit_arm_arg(c, &c->scopes[kmi], a, atmp[a], atmp_ty[a], atmp_h[a], atmp_o[a], &_ac);
+      buf_puts(&_ac, ")");
+      at = arm_text_next(at, &nat, &cat, k);
+      Buf *ab = &at[nat - 1].t;
+      buf_printf(ab, " case %d: { ", k);
+      emit_disp_arm_assign(c, &c->scopes[kmi], _ac.p, ret, disp_ret, disp_h, rtmp, ab);
+      buf_puts(ab, "break; }");
+      free(_ac.p);
+    }
+    if (pass && nat) {
+      buf_puts(b, " default: sp_cold_path(); switch (");
+      emit_obj_dispatch_key(c, cid, selfptr, b);
+      buf_puts(b, ") {");
+      cold = 1;
+    }
+    arm_texts_flush(at, nat, b);
+    free(at);
   }
-  arm_texts_flush(at, nat, b);
-  free(at);
   /* When the method is defined only in descendants (m == NULL), the base class
      has no implementation: self of a class with none (the base's own
      instance, another descendant, an object a singleton definition did not
@@ -15113,6 +15166,8 @@ else {
   if (!m) {
     buf_puts(b, " default: ");
     emit_dispatch_miss_default(c, cid, miss_id, name, selfptr, -1, atmp, np, rtmp, ret, disp_ret, b);
+    if (cold) buf_puts(b, " }");
+    free(held);
     buf_printf(b, " } _t%d; })", rtmp);
     free(atmp); free(atmp_ty); free(atmp_h); free(atmp_o); arg_layout_free(&L);
     return;
@@ -15128,6 +15183,8 @@ else {
     buf_puts(b, "break; }");
     free(_dc.p);
   }
+  if (cold) buf_puts(b, " }");
+  free(held);
   buf_printf(b, " } _t%d; })", rtmp);
   free(atmp); free(atmp_ty); free(atmp_h); free(atmp_o); arg_layout_free(&L);
 }

@@ -1,3 +1,4 @@
+# spinel: not-cruby -- the default mode raises RangeError for a Float past int64 where CRuby answers the Bignum
 # A Float whose integer value escapes int64, on its way into a slot that holds
 # sp_int. The bare cast is C UB, and not the harmless kind: it saturated at
 # -O0 and, from -O1, the optimizer took the UB as a promise and deleted the
@@ -23,7 +24,7 @@ begin; big.to_i;       rescue => e; puts "to_i direct: #{e.class}"; end
 begin; Integer(big);   rescue => e; puts "Integer(): #{e.class}"; end
 begin; big.floor(-1);  rescue => e; puts "floor(-1): #{e.class}"; end
 n = -1
-begin; big.round(n);   rescue => e; puts "round(runtime -1): #{e.class}"; end
+begin; p big.round(n);  rescue => e; puts "round(runtime -1): #{e.class}"; end
 begin; big.div(1.0);   rescue => e; puts "div: #{e.class}"; end
 begin; big.divmod(1.0); rescue => e; puts "divmod: #{e.class}"; end
 begin; poly(big).floor;    rescue => e; puts "poly floor: #{e.class}"; end

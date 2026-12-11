@@ -3020,6 +3020,7 @@ int an_adjacent_predicate_mode(Compiler *c, int id) {
   if (recv < 0 || an_chunk_family_to_a(c, id) || an_reopen_owner(c, id, CORE_ARRAY) >= 0) return 0;
   switch (infer_type(c, recv)) {
     case TY_INT_ARRAY: case TY_FLOAT_ARRAY: case TY_POLY_ARRAY: case TY_STR_ARRAY: return mode;
+    case TY_RANGE: return range_enum_redispatch(c, id) ? mode : 0;
     default: return 0;
   }
 }
@@ -18421,8 +18422,11 @@ static int desugar_enum_method_recv(Compiler *c) {
          (#3604) */
       int enum_regroup = blk < 0 && demr_is_enum_regroup_name(nm);
       /* (a blockless window of a window, `a.each_slice(2).each_cons(2)`,
-         regroups the windows the receiver yields: no chain arm reads it) */
-      if ((!recv_is_index_enum || ((enum_regroup || (is_each_name(nm) && blk >= 0)) && recv_is_slice_enum)) &&
+         regroups the windows the receiver yields: no chain arm reads it; nor
+         does one read a window or a cycle of the [element, index] pairs,
+         `a.each_with_index.each_slice(2)`, with a block or without) */
+      if ((!recv_is_index_enum || enum_regroup || (blk >= 0 && is_each_window(nm) && !recv_is_slice_enum) ||
+           (is_each_name(nm) && blk >= 0 && recv_is_slice_enum)) &&
           !enum_lazy_driven && !sp_streq(nm, "to_a") && !sp_streq(nm, "entries") &&
           !an_enum_prog_method(c, nm) &&   /* a program's Enumerable method answers an Enumerator */
           (blk >= 0 || enum_terminal || enum_regroup)) {
@@ -19138,11 +19142,18 @@ static const LowerRow *popen_block_site(const NodeTable *nt, int id) {
   if (!r) return NULL;
   /* only a read or a write: the mode, when given, is a literal "r", "wb", ...
      A mode of both ("r+") or one known only at run time keeps the compile-time
-     refusal (#7199) rather than a NotImplementedError when it runs. */
+     refusal (#7199) rather than a NotImplementedError when it runs. So does an
+     encoding suffix the pipe would have to convert to (`"w:UTF-16LE"`): only
+     one that takes the bytes as they are (UTF-8, BINARY / ASCII-8BIT, the
+     second binmode) is read or written. An access mode it does not know is
+     the shim's ArgumentError. */
   int an; const int *av = nt_call_args(nt, id, &an);
   if (an >= 2 && nt_kind(nt, av[1]) != NK_KeywordHashNode) {
     const char *mode = nt_kind(nt, av[1]) == NK_StringNode ? nt_str(nt, av[1], "content") : NULL;
     if (!mode || (mode[0] != 'r' && mode[0] != 'w') || strchr(mode, '+')) return NULL;
+    const char *enc = strchr(mode, ':');
+    if (enc && strcasecmp(enc + 1, "UTF-8") != 0 && strcasecmp(enc + 1, "BINARY") != 0 &&
+        strcasecmp(enc + 1, "ASCII-8BIT") != 0) return NULL;
   }
   return r;
 }
@@ -50935,6 +50946,7 @@ static int an_latch_range_self_boxed(Compiler *c) {
   return 1;
 }
 
+static int lower_pty_spawn_block(Compiler *c);
 static void an_phase_infer_fixpoint(Compiler *c) {
   g_fixpoint_rounds = 0;
   g_fixpoint_capped = 0;
@@ -51147,6 +51159,7 @@ static void an_phase_infer_fixpoint(Compiler *c) {
     ch |= AN_PASS("desugar_print_last_line", desugar_print_last_line(c));           /* print -> print($_) */
     ch |= AN_PASS("desugar_gets_sets_lastline", desugar_gets_sets_lastline(c));     /* io.gets where $_ is read -> ($_ = io.gets) */
     ch |= AN_PASS("desugar_lastline_frame_local", desugar_lastline_frame_local(c)); /* $_ in a def (and its blocks) -> the def's local __ll_<def> */
+    ch |= AN_PASS("lower_pty_spawn_block", lower_pty_spawn_block(c));               /* PTY.spawn(...) { } -> PTY.__spawn_block(...) { } */
     ch |= AN_PASS("desugar_call_or_write_reopen", desugar_call_or_write_reopen(c, 0));     /* r.x ||= v on a reopened builtin with a def writer, or on a poly r -> the two calls */
     ch |= AN_PASS("desugar_index_op_write_user", desugar_index_op_write_user(c));      /* obj[k] ||= v on a user [] / []= -> the calls */
     ch |= AN_PASS("desugar_index_assign_value", desugar_index_assign_value(c));       /* x = (obj[k] = v) on a program []= -> (v1 = v; obj[k] = v1; v1) */
@@ -56527,25 +56540,43 @@ static void an_finalize_slots_pre_seal(Compiler *c) {
 
 /* `PTY.spawn(...) { }` is the package's own method for it, __spawn_block: the
    two forms answer an Array and nil, and one method answering either would
-   box every caller's reader and writer (packages/pty/pty.rb). Before anything
-   reads the calls; only where the package is loaded. */
-static void lower_pty_spawn_block(Compiler *c) {
+   box every caller's reader and writer (packages/pty/pty.rb). Only the
+   bundled package's PTY (its __spawn_block is defined in packages/pty/pty.rb,
+   the file require "pty" reached as a pre-installed package),
+   and only a call whose receiver names that module -- through parentheses
+   or a constant alias (`P = PTY`), as the constant resolves; another PTY,
+   or one the program writes itself, is left alone. The call is renamed, so
+   it is rewritten once. */
+static int lower_pty_spawn_block(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
-  int have = 0;
-  NT_FOREACH_KIND(nt, NK_DefNode, d) if (nt_str(nt, d, "name") && sp_streq(nt_str(nt, d, "name"), "__spawn_block")) have = 1;
-  if (!have) return;
-  NT_FOREACH_KIND(nt, NK_CallNode, id) {
-    int recv = nt_ref(nt, id, "receiver"), blk = nt_ref(nt, id, "block");
-    if (recv < 0 || blk < 0 || nt_kind(nt, blk) != NK_BlockNode || !sp_streq(nt_str(nt, id, "name"), "spawn")) continue;
-    if (!nt_is_const_ref_kind(nt_kind(nt, recv)) || !sp_streq(nt_str(nt, recv, "name"), "PTY")) continue;
-    if (nt_kind(nt, recv) == NK_ConstantPathNode && nt_ref(nt, recv, "parent") >= 0) continue;   /* (another module's PTY) */
-    nt_node_set_str(nt, id, "name", "__spawn_block");
+  int pty = -1;
+  for (int si = 0; si < c->nscopes && pty < 0; si++) {
+    Scope *sc = &c->scopes[si];
+    int d = sc->def_node;
+    if (d < 0 || nt_kind(nt, d) != NK_DefNode || !nt_str(nt, d, "name") || !sp_streq(nt_str(nt, d, "name"), "__spawn_block")) continue;
+    /* the file the resolver found as the pre-installed package, not one of
+       the program's own whose path ends the same way */
+    int fid = (int)nt_int(nt, d, "node_file", -1);
+    const char *fp = nt_file_path(nt, fid);
+    size_t fl = fp ? strlen(fp) : 0;
+    if (nt_file_tier(nt, fid) == SP_LIB_PACKAGE && fl >= 20 && sp_streq(fp + fl - 20, "/packages/pty/pty.rb") &&
+        sc->class_id >= 0) pty = sc->class_id;
   }
+  if (pty < 0) return 0;
+  int changed = 0;
+  for (int id = an_calls_named_first(c, "spawn"); id >= 0; id = an_calls_named_next(id)) {
+    int recv = nt_ref(nt, id, "receiver"), blk = nt_ref(nt, id, "block");
+    if (recv < 0 || blk < 0 || nt_kind(nt, blk) != NK_BlockNode) continue;
+    recv = nt_paren_single(nt, recv);
+    if (!nt_is_const_ref_kind(nt_kind(nt, recv)) || const_node_class_index(c, recv) != pty) continue;
+    nt_node_set_str(nt, id, "name", "__spawn_block");
+    changed = 1;
+  }
+  return changed;
 }
 
 void analyze_program(Compiler *c) {
   c->parsed_nodes = c->nt->count;
-  lower_pty_spawn_block(c);
   /* Lower `&:name` -> `{ |_spx| _spx.name }` and `def m(...)` with bare
      `super` in Hash/Array subclasses on the NodeTable before any analysis
      pass inspects the AST, so written-name/symbol tracking and pruning see
@@ -56580,6 +56611,7 @@ void analyze_program(Compiler *c) {
   refuse_self_singleton_calls(c);   /* (on the settled receiver types, #11157) */
   refuse_bigint_values(c);   /* --no-bigint, on the settled types */
   refuse_conv_hook_sites(c);   /* (on the settled types) */
+  refuse_reopened_to_s_writers(c);   /* (on the settled types) */
   { char ex[64]; snprintf(ex, sizeof ex, " rounds=%d%s", g_fixpoint_rounds, g_fixpoint_capped ? " capped=1" : ""); sp_timing_end(tm_fp, "analysis_fixpoint", ex); }
   an_pass_report();
   an_shadow_report();
