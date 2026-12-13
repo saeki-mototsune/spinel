@@ -937,6 +937,7 @@ int ty_recv_builtin_result(const char *name, int argc, TyKind arg0, TyKind arg1,
    forward mapping would cascade the nested type through the fixpoint and
    destabilize it). */
 
+int (*g_ty_obj_lca)(int a, int b);
 TyKind ty_unify(TyKind a, TyKind b) {
   if (a == b) return a;
   if (a == TY_UNKNOWN) return b;
@@ -989,13 +990,26 @@ TyKind ty_unify(TyKind a, TyKind b) {
      to poly stripped every IO method from an `h = nil; h = <accept>` slot. */
   if (a == TY_NIL && b == TY_IO) return b;
   if (b == TY_NIL && a == TY_IO) return a;
+  if (g_ty_obj_lca && ty_is_object(a) && ty_is_object(b)) {
+    int k = g_ty_obj_lca(ty_object_class(a), ty_object_class(b));
+    if (k >= 0) return ty_object(k);
+  }
   return TY_POLY;
 }
 
-/* Numeric accumulator promotion: a fold accumulator seeded with one numeric
-   type but reassigned to another (e.g. `[1.5].reduce(0){|a,x| a+x}` -- an int
-   seed folded over floats) takes the wider numeric type (float > bigint > int)
-   rather than widening to poly. Non-numeric mixes fall back to ty_unify. */
+/* A fold passes the seed, then the previous block result. An object
+   returned by the block can be a nullable element, even when it has
+   the seed's class. Keep the boxed parameter and slot in agreement. */
+TyKind fold_accumulator_type(TyKind seed, TyKind value) {
+  if (seed == TY_NIL || value == TY_POLY || ty_is_object(value) ||
+      value == TY_RATIONAL || value == TY_COMPLEX) return TY_POLY;
+  if (ty_is_numeric(value) || ty_is_object(seed)) return ty_unify(seed, value);
+  return seed;
+}
+
+/* Numeric operands of an arithmetic operation promote to the wider type
+   (float > bigint > int). A block accumulator instead takes successive
+   Ruby values, so its slot uses ty_unify. */
 TyKind ty_promote_numeric(TyKind a, TyKind b) {
   if (a == b) return a;
   if (a == TY_UNKNOWN) return b;

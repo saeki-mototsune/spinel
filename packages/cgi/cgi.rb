@@ -4,17 +4,18 @@
 # since CRuby split the library: on Ruby 4.0 the feature answers with
 # `escape`, `unescape`, `escapeHTML`, `unescapeHTML`,
 # `escapeURIComponent`, `unescapeURIComponent`, their snake_case
-# aliases and `h`, and nothing else. The request/response object, and
-# `CGI.parse` with it, moved to `cgi/core`. So this package is not a
-# subset of the library chosen to fit a compiler -- it IS the feature,
-# minus the two methods named below.
+# aliases and `h`, `escapeElement` and `unescapeElement`, and nothing
+# else. The request/response object, and `CGI.parse` with it, moved to
+# `cgi/core`. So this package is not a subset of the library chosen to
+# fit a compiler -- it IS the feature.
 #
-# `escapeElement` and `unescapeElement` are the two left out. They take
-# a list of tag names, build a pattern from it and escape everything
-# but those elements; the pattern is the method, and writing it without
-# one would be a different function wearing the name. Nothing here
-# needs them, and a caller that does is better served by the refusal
-# than by an approximation.
+# `escapeElement` and `unescapeElement` are CRuby's own: the pattern
+# built from the tag names is the method, and Spinel compiles it the
+# same way.
+#
+# An unescape names its result in the encoding given (UTF-8 by default,
+# CRuby's accept_charset); Spinel's Strings are UTF-8 or binary, so
+# another encoding is refused where the String is made.
 #
 # EVERY RULE BELOW IS CRuby'S, READ OFF CRuby. The unreserved set is
 # the 66 bytes `CGI.escape` returns unchanged (`-.0-9A-Z_a-z~`, which
@@ -78,7 +79,7 @@ class CGI
     -1
   end
 
-  def self.percent_unescape(string, plus_as_space)
+  def self.percent_unescape(string, plus_as_space, enc)
     out = +""
     i = 0
     n = string.bytesize
@@ -105,22 +106,33 @@ class CGI
     end
     # The bytes went in one `Integer#chr` at a time, and a byte past 0x7F
     # is ASCII-8BIT, so the result is binary until it is named. CRuby
-    # names it UTF-8 (its default accept_charset), and keeps the
-    # argument's encoding where the bytes are not valid UTF-8.
-    out.force_encoding(Encoding::UTF_8)
+    # names it in the encoding asked for (UTF-8, its accept_charset, by
+    # default), and keeps the argument's encoding where the bytes are not
+    # valid in it.
+    out.force_encoding(enc)
     out.valid_encoding? ? out : out.force_encoding(string.encoding)
   end
 
-  def self.unescape(string)
-    percent_unescape(string, true)
+  # The String an argument converts to, as CRuby's implicit conversion
+  # takes it: a String, or anything with #to_str.
+  def self.string_arg(string)
+    return string if string.is_a?(String)
+    unless string.respond_to?(:to_str)
+      raise TypeError, "no implicit conversion of #{string.nil? ? "nil" : string.class} into String"
+    end
+    string.to_str
   end
 
-  def self.unescapeURIComponent(string)
-    percent_unescape(string, false)
+  def self.unescape(string, encoding = Encoding::UTF_8)
+    percent_unescape(string_arg(string), true, Encoding.find(encoding))
   end
 
-  def self.unescape_uri_component(string)
-    percent_unescape(string, false)
+  def self.unescapeURIComponent(string, encoding = Encoding::UTF_8)
+    percent_unescape(string_arg(string), false, Encoding.find(encoding))
+  end
+
+  def self.unescape_uri_component(string, encoding = Encoding::UTF_8)
+    percent_unescape(string_arg(string), false, Encoding.find(encoding))
   end
 
   # The five CRuby writes. `'` is `&#39;` and not `&apos;` -- the named
@@ -128,24 +140,32 @@ class CGI
   # the numeric one is read by everything.
   def self.escapeHTML(string)
     out = +""
+    n = string.bytesize
+    start = 0
     i = 0
-    n = string.length
     while i < n
-      c = string[i]
-      if c == "&"
-        out << "&amp;"
-      elsif c == "\""
-        out << "&quot;"
-      elsif c == "<"
-        out << "&lt;"
-      elsif c == ">"
-        out << "&gt;"
-      elsif c == "'"
-        out << "&#39;"
-      else
-        out << c
+      b = string.getbyte(i)
+      if b == 38 || b == 34 || b == 60 || b == 62 || b == 39
+        out << string.byteslice(start, i - start) if i > start
+        if b == 38
+          out << "&amp;"
+        elsif b == 34
+          out << "&quot;"
+        elsif b == 60
+          out << "&lt;"
+        elsif b == 62
+          out << "&gt;"
+        else
+          out << "&#39;"
+        end
+        start = i + 1
       end
       i += 1
+    end
+    if start == 0
+      out << string
+    elsif start < n
+      out << string.byteslice(start, n - start)
     end
     out
   end
@@ -180,72 +200,135 @@ class CGI
     out.force_encoding(Encoding::UTF_8)
   end
 
-  # The body of an entity -- what stood between "&" and ";" -- decoded,
-  # or nil where it names nothing. Passing nil back rather than "" is
-  # what lets `&#0;` decode to a NUL and still be told apart from an
-  # entity that did not decode at all.
-  def self.decode_entity(body)
-    return "&" if body == "amp"
-    return "\"" if body == "quot"
-    return "<" if body == "lt"
-    return ">" if body == "gt"
-    return "'" if body == "apos"
-    return nil if body.length < 2 || body[0] != "#"
-    digits = body[1, body.length - 1]
-    hex = digits[0] == "x" || digits[0] == "X"
-    digits = digits[1, digits.length - 1] if hex
-    return nil if digits.empty?
-    cp = 0
-    i = 0
-    while i < digits.length
-      v = hex_value(digits.getbyte(i))
-      return nil if v < 0 || (!hex && v > 9)
-      cp = cp * (hex ? 16 : 10) + v
-      # Past the last codepoint there is nothing to decode to, and
-      # CRuby leaves "&#999999999;" standing as it was written.
-      return nil if cp > 0x10FFFF
-      i += 1
+  def self.decode_named_entity(string, pos, len)
+    if len == 2
+      b0 = string.getbyte(pos)
+      b1 = string.getbyte(pos + 1)
+      return "<" if b0 == 108 && b1 == 116
+      return ">" if b0 == 103 && b1 == 116
+    elsif len == 3
+      return "&" if string.getbyte(pos) == 97 && string.getbyte(pos + 1) == 109 && string.getbyte(pos + 2) == 112
+    elsif len == 4
+      b0 = string.getbyte(pos)
+      b1 = string.getbyte(pos + 1)
+      b2 = string.getbyte(pos + 2)
+      b3 = string.getbyte(pos + 3)
+      return "\"" if b0 == 113 && b1 == 117 && b2 == 111 && b3 == 116
+      return "'" if b0 == 97 && b1 == 112 && b2 == 111 && b3 == 115
     end
-    utf8_append(+"", cp)
+    nil
   end
 
   def self.unescapeHTML(string)
     out = +""
+    n = string.bytesize
+    start = 0
     i = 0
-    n = string.length
     while i < n
-      c = string[i]
-      if c != "&"
-        out << c
+      if string.getbyte(i) != 38
         i += 1
         next
       end
-      # The ";" that ends it, if there is one within reach. CRuby's
-      # pattern bounds the name, and an "&" with no ";" after it -- the
-      # bare "&" of "a & b" -- is just an ampersand.
       j = i + 1
+      if j < n && string.getbyte(j) == 35
+        k = j + 1
+        hex = false
+        if k < n
+          xb = string.getbyte(k)
+          if xb == 120 || xb == 88
+            hex = true
+            k += 1
+          end
+        end
+        dstart = k
+        cp = 0
+        valid = true
+        while k < n
+          b = string.getbyte(k)
+          break if b == 59
+          v = hex_value(b)
+          if v < 0 || (!hex && v > 9)
+            valid = false
+            break
+          end
+          cp = cp * (hex ? 16 : 10) + v
+          if cp > 0x10FFFF
+            valid = false
+            break
+          end
+          k += 1
+        end
+        if valid && k > dstart && k < n && string.getbyte(k) == 59
+          out << string.byteslice(start, i - start) if i > start
+          if cp < 0x80
+            out << cp.chr
+          else
+            out << utf8_append(+"", cp)
+          end
+          i = k + 1
+          start = i
+          next
+        end
+        i += 1
+        next
+      end
       semi = -1
-      while j < n && j - i <= 12
-        if string[j] == ";"
+      limit = i + 5
+      limit = n - 1 if limit >= n
+      while j <= limit
+        if string.getbyte(j) == 59
           semi = j
-          j = n
-        else
-          j += 1
+          break
+        end
+        j += 1
+      end
+      if semi >= 0
+        decoded = decode_named_entity(string, i + 1, semi - i - 1)
+        unless decoded.nil?
+          out << string.byteslice(start, i - start) if i > start
+          out << decoded
+          i = semi + 1
+          start = i
+          next
         end
       end
-      decoded = semi < 0 ? nil : decode_entity(string[i + 1, semi - i - 1])
-      if decoded.nil?
-        out << c
-        i += 1
-      else
-        out << decoded
-        i = semi + 1
-      end
+      i += 1
+    end
+    if start == 0
+      out << string
+    elsif start < n
+      out << string.byteslice(start, n - start)
     end
     out
   end
 
   def self.unescape_html(string)
     unescapeHTML(string)
+  end
+
+  # Escape the elements named (a list, or one Array of them) and leave the
+  # rest of the markup alone -- CRuby's definition, pattern and all.
+  def self.escapeElement(string, *elements)
+    elements = elements[0] if elements[0].kind_of?(Array)
+    return string if elements.empty?
+    string.gsub(/<\/?(?:#{elements.join("|")})(?!\w)(?:.)*?>/i) do
+      CGI.escapeHTML($&)
+    end
+  end
+
+  def self.unescapeElement(string, *elements)
+    elements = elements[0] if elements[0].kind_of?(Array)
+    return string if elements.empty?
+    string.gsub(/&lt;\/?(?:#{elements.join("|")})(?!\w)(?:.)*?&gt;/i) do
+      CGI.unescapeHTML($&)
+    end
+  end
+
+  def self.escape_element(string, *elements)
+    escapeElement(string, *elements)
+  end
+
+  def self.unescape_element(string, *elements)
+    unescapeElement(string, *elements)
   end
 end

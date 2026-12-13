@@ -112,6 +112,11 @@ from the same `spin.toml`. The result is a binary of spinel alone.
   `xpin build` prints the count of such methods, and `xpin check` lists
   them. There is one limit. Such a method cannot write an instance
   variable.
+- **A method of the top level is one of the interpreter too.** spinel
+  does not export such a method, so the interpreter runs its own copy
+  from the source. It has no copy of a method that names a global
+  variable or an instance variable of the top level, and `xpin check`
+  lists such a method.
 - **`xpin check` shows the next step.** It prints the step of the project,
   the files of the native part, each line that spinel cannot compile, and
   the count of the parameters and returns that have no type.
@@ -197,7 +202,7 @@ The version has four commands. They are one binary:
 | `xpin status` | Show the progress of a build in the background. |
 | `xpin console [-- ARGS]` | Open IRB with the native part loaded. `ARGS` are options of IRB. |
 | `xpin doctor` | Check the C compiler and the files that a build needs. |
-| `xpin compile [--with-irb] FILE [-o OUT]` | Make one binary from a Ruby file. It needs no `spin.toml`. |
+| `xpin compile [--select] [--with-irb] FILE [-o OUT]` | Make one binary from a Ruby file. It needs no `spin.toml`. |
 
 `xpin compile` gives the file to spinel first. A program that spinel
 compiles is a binary of spinel, with no interpreter. When spinel refuses a
@@ -216,6 +221,42 @@ The binary takes no option of `ruby`: each argument goes to `ARGV`. It
 reads no file of the program and no file of Fluxpinel when it runs, so a
 copy of the binary runs in each directory. The interpreter runs all of
 the program in such a binary.
+
+With `--select`, the interpreter runs only the places that spinel
+refuses, and spinel compiles the rest of the program. The command tells
+each such place:
+
+```console
+$ xpin compile --select bin/plug.rb -o plug
+xpin: bin/plug.rb:12: the interpreter runs the load
+xpin: lib/deep.rb:4: the interpreter runs the load
+xpin: built plug with the interpreter for those 2 places in 29.3 s
+```
+
+- The option has a rule for two kinds of place:
+  - a `load` of a path that the program makes when it runs
+  - a `define_method` that spinel refuses, such as one with a name that
+    the program makes when it runs
+- The interpreter alone has a method that such a `define_method`
+  defines. Code that the interpreter runs calls the method. The compiled
+  part does not see it, and the command tells that limit on the line of
+  the place.
+- For a program with any other refused place, the command tells the
+  reason. The binary is then the one of a compile with no `--select`.
+- A file that the interpreter runs reads the constants of the program
+  and calls the methods of its top level. For the constants, the
+  command adds a call of `Fluxpinel.constant` after each assignment of a
+  constant.
+- The native part of the binary has the Integer of the interpreter
+  (`--int-overflow promote` of spinel). When spinel compiles all of the
+  program with that option, the binary is one of spinel, with no
+  interpreter.
+- `--rewritten DIR` keeps the files that spinel compiled in the new
+  directory `DIR`.
+- `--dry-run` tells the same lines on stdout and makes no binary. It
+  takes about a second.
+- `docs/design.md`, section 3.3.22, has the way of the choice and its
+  limits.
 
 `--with-irb` puts IRB in the binary with the interpreter. The binary runs
 the program as before. With `--irb` as its first argument, it loads the
@@ -380,9 +421,11 @@ Fluxpinel cannot yet:
 
 - see the locals of a compiled method (`eval` with a binding)
 - take a call that the compiled code cannot resolve (dynamic dispatch)
-- see a global variable that compiled code assigns, or a constant of
-  compiled code that is not a class or a module (a special global of
+- see a global variable that compiled code assigns (a special global of
   the runtime, such as `$LOAD_PATH`, is the same on the two sides)
+- see a constant of compiled code that is not a class or a module,
+  unless the compiled code gives it with `Fluxpinel.constant`
+  (`xpin compile --select` adds that call)
 - replace a method that compiled code calls directly
 - run as fast as CRuby: the interpreter is for the flexible parts of a
   program, and the native part is for its hot paths
@@ -601,6 +644,10 @@ make oracle
   binary. With `KERNEL_MAIN=App.main`, the binary takes no script and
   calls `App.main` with `ARGV`. See [examples/calc](examples/calc), the
   smallest one, and [examples/textkit](examples/textkit).
+  With `KERNEL_PROGRAM=1`, the kernel is the whole program. The binary
+  runs the top level of the kernel with `ARGV` and takes no script.
+  In that form, the body of a top-level `if __FILE__ == $0` statement
+  does not run, and `$0` is the empty String.
   `KERNEL_FLAGS` passes more flags to spinel for the kernel, such as the
   flags that `spin flags` prints for a spin project. `HOST_LIBS` adds
   libraries to the link, such as `-lsqlite3`. `KERNEL_EXT_CLASS` names

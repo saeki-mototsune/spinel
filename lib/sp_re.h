@@ -107,6 +107,7 @@ sp_int sp_re_group_nth(sp_int n);
 void sp_re_set_captures(const char *str, int *caps, int ncaps);
 extern int sp_re_track_last;   /* gsub / sub / scan record `$~` (sp_re.c) */
 void sp_re_clear_last_match(void);
+void sp_re_assign_last_match(sp_RbVal v);   /* `$~ = v` */
 /* ArgumentError for a UTF-8 subject that is not valid UTF-8, as CRuby's search */
 void sp_re_check_subject(const char *str);
 void sp_re_set_last_match(const mrb_regexp_pattern *pat, const char *str, const int *caps, int n);
@@ -214,6 +215,9 @@ typedef struct {
   int nroots;   /* sp_gc_nroots before sp_re_frame_push rooted the saved strings */
 } sp_re_frame;
 void sp_re_frame_push(sp_re_frame *f);
+/* A method's own frame: saves the caller's registers as sp_re_frame_push
+   does, then clears them, so the method starts with no match ($~ nil). */
+void sp_re_frame_push_fresh(sp_re_frame *f);
 void sp_re_frame_pop(sp_re_frame *f);
 /* The match registers of one green thread across a switch: `$~` is
    thread-local in Ruby, and the registers are per worker, so the thread that

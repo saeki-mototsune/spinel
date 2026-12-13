@@ -748,23 +748,154 @@ char *dm_eval_name(Compiler *c, int node, const char *bv, int lit) {
   return NULL;
 }
 
-/* TyKind of an int/string/symbol literal node (for the unrolled method's
-   subst-var type and return type). */
+/* TyKind of an int/frozen-string/symbol literal node (for the unrolled
+   method's subst-var type and return type). Only frozen String literals
+   (`fzl != 0`) are substituted, so every cloned read resolves to the single
+   shared frozen String handle rather than allocating a new String per read. */
 static TyKind dm_lit_type(Compiler *c, int lit) {
   const char *ty = nt_type(c->nt, lit);
   NodeKind k = nt_kind(c->nt, lit);
   if (!ty) return TY_UNKNOWN;
   if (k == NK_IntegerNode) return TY_INT;
-  if (k == NK_StringNode)  return TY_STRING;
+  if (k == NK_StringNode)  return nt_int(c->nt, lit, "fzl", 0) ? TY_STRING : TY_UNKNOWN;
   if (k == NK_SymbolNode)  return TY_SYMBOL;
   return TY_UNKNOWN;
 }
 
+/* Does parameter subtree `node` declare a parameter or block-local named `nm`?
+   Default-value expressions (e.g. `|x = n|`) are not declarations and do not shadow `nm`. */
+static int dm_params_bind(const NodeTable *nt, int node, const char *nm) {
+  if (node < 0 || !nm) return 0;
+  switch (nt_kind(nt, node)) {
+  case NK_RequiredParameterNode:
+  case NK_OptionalParameterNode:
+  case NK_RestParameterNode:
+  case NK_RequiredKeywordParameterNode:
+  case NK_OptionalKeywordParameterNode:
+  case NK_KeywordRestParameterNode:
+  case NK_BlockParameterNode:
+  case NK_BlockLocalVariableNode:
+  case NK_LocalVariableTargetNode: {
+    const char *pn = nt_str(nt, node, "name");
+    return pn && sp_streq(pn, nm);
+  }
+  case NK_BlockParametersNode:
+  case NK_ParametersNode:
+  case NK_MultiTargetNode:
+  case NK_SplatNode: {
+    int ch;
+    for (NtChildIter ci = nt_children(nt, node); nt_child_next(nt, &ci, &ch); )
+      if (dm_params_bind(nt, ch, nm)) return 1;
+    return 0;
+  }
+  default:
+    return 0;
+  }
+}
+
+/* Does `node`'s subtree contain an unshadowed local write to `nm`? */
+static int dm_writes_var(const NodeTable *nt, int node, const char *nm) {
+  if (node < 0 || !nm) return 0;
+  NodeKind k = nt_kind(nt, node);
+  if (k == NK_DefNode || k == NK_ClassNode || k == NK_ModuleNode) return 0;
+  if (k == NK_SingletonClassNode) return dm_writes_var(nt, nt_ref(nt, node, "expression"), nm);
+  if (nt_is_block_kind(k) && dm_params_bind(nt, nt_ref(nt, node, "parameters"), nm)) return 0;
+  if (nt_is_lvar_write_kind(k)) {
+    const char *wn = nt_str(nt, node, "name");
+    if (wn && sp_streq(wn, nm)) return 1;
+  }
+  int ch;
+  for (NtChildIter ci = nt_children(nt, node); nt_child_next(nt, &ci, &ch); )
+    if (dm_writes_var(nt, ch, nm)) return 1;
+  return 0;
+}
+
+static int dm_is_defined_var(NodeTable *nt, int ch, const char *nm) {
+  if (ch < 0 || nt_kind(nt, ch) != NK_DefinedNode) return 0;
+  int v = nt_paren_single(nt, nt_ref(nt, ch, "value"));
+  if (v < 0 || nt_kind(nt, v) != NK_LocalVariableReadNode) return 0;
+  const char *rn = nt_str(nt, v, "name");
+  return rn && sp_streq(rn, nm);
+}
+
+static int dm_make_local_var_str(NodeTable *nt) {
+  int s = nt_new_node(nt, "StringNode");
+  nt_node_set_str(nt, s, "content", "local-variable");
+  nt_node_set_int(nt, s, "fzl", 1);
+  return s;
+}
+
+/* Replace every unshadowed LocalVariableReadNode of `nm` in `node`'s subtree
+   with a fresh clone of literal `lit`, and fold direct `defined?(nm)` /
+   `defined?((nm))` to the frozen String `"local-variable"` so nested lambdas
+   or blocks do not retain an uncaptured read of the unrolled loop variable.
+   Stops at inner defs/classes/modules and at blocks/lambdas whose parameters
+   bind `nm`. */
+static void dm_subst_var(NodeTable *nt, int node, const char *nm, int lit) {
+  if (node < 0 || !nm || lit < 0) return;
+  NodeKind k = nt_kind(nt, node);
+  if (k == NK_DefNode || k == NK_ClassNode || k == NK_ModuleNode) return;
+  if (k == NK_SingletonClassNode) {
+    int expr = nt_ref(nt, node, "expression");
+    if (expr >= 0) {
+      if (dm_is_defined_var(nt, expr, nm)) { nt_replace_child(nt, node, expr, dm_make_local_var_str(nt)); return; }
+      if (nt_kind(nt, expr) == NK_LocalVariableReadNode) {
+        const char *rn = nt_str(nt, expr, "name");
+        if (rn && sp_streq(rn, nm)) { nt_replace_child(nt, node, expr, nt_clone_subtree(nt, lit)); return; }
+      }
+      dm_subst_var(nt, expr, nm, lit);
+    }
+    return;
+  }
+  if (nt_is_block_kind(k) && dm_params_bind(nt, nt_ref(nt, node, "parameters"), nm)) return;
+  int nr = nt_num_refs(nt, node);
+  for (int j = 0; j < nr; j++) {
+    int ch = nt_ref_at(nt, node, j);
+    if (ch < 0) continue;
+    if (dm_is_defined_var(nt, ch, nm)) {
+      nt_replace_child(nt, node, ch, dm_make_local_var_str(nt));
+      continue;
+    }
+    if (nt_kind(nt, ch) == NK_LocalVariableReadNode) {
+      const char *rn = nt_str(nt, ch, "name");
+      if (rn && sp_streq(rn, nm)) {
+        nt_replace_child(nt, node, ch, nt_clone_subtree(nt, lit));
+        continue;
+      }
+    }
+    dm_subst_var(nt, ch, nm, lit);
+  }
+  int na = nt_num_arrs(nt, node);
+  for (int j = 0; j < na; j++) {
+    int an = 0; const int *ids0 = nt_arr_at(nt, node, j, &an);
+    if (an <= 0) continue;
+    int *ids = sp_xmalloc(sizeof(int) * (size_t)an);
+    memcpy(ids, ids0, sizeof(int) * (size_t)an);
+    for (int m = 0; m < an; m++) {
+      int ch = ids[m];
+      if (ch < 0) continue;
+      if (dm_is_defined_var(nt, ch, nm)) {
+        nt_replace_child(nt, node, ch, dm_make_local_var_str(nt));
+        continue;
+      }
+      if (nt_kind(nt, ch) == NK_LocalVariableReadNode) {
+        const char *rn = nt_str(nt, ch, "name");
+        if (rn && sp_streq(rn, nm)) {
+          nt_replace_child(nt, node, ch, nt_clone_subtree(nt, lit));
+          continue;
+        }
+      }
+      dm_subst_var(nt, ch, nm, lit);
+    }
+    free(ids);
+  }
+}
+
 /* Detect `[lit, ...].each { |v| define_method("m_#{v}") { body } }` in a
    class body and synthesize one method scope per literal element, each with
-   a compile-time substitution of `v`. In a Struct.new block class_id is
-   still -1; the load record's body gives the scopes their class
-   (lr_unrolled_owners). The loop itself still
+   `v` substituted by a clone of that element's literal in its block AST. In a
+   Struct.new block class_id is still -1; the load record's body gives the
+   scopes their class (lr_unrolled_owners). The loop itself still
    runs in the walk's scope, binding `v` to each element there, so `v` is a
    local of that scope too: a class body's is the program's, but a method's
    (a class method that defines them when called) had no such local. Returns
@@ -806,6 +937,9 @@ static int collect_dm_each_unroll(Compiler *c, int id, const WalkCtx *w) {
     int dkn0 = 0;
     if (dps0 >= 0) (void)nt_arr(nt, dps0, "keywords", &dkn0);
     if (dkn0 > 0) return 0; }
+  /* If the define_method block writes the loop variable (unshadowed), it
+     mutates a captured variable rather than reading a constant literal. */
+  if (dm_writes_var(nt, dblk, bv)) return 0;
   /* A block in a def's body that closes over that def's locals is a scope of its own that reads them through the
      environment its definer stores (scope_env_link), one definer a method each: the unrolled copies have no
      definer of their own to store it, so such a loop is left to the refusal */
@@ -838,22 +972,29 @@ static int collect_dm_each_unroll(Compiler *c, int id, const WalkCtx *w) {
     names[k] = mname;
   }
   if (scope_idx >= 0 && scope_idx < c->nscopes) scope_local_intern(&c->scopes[scope_idx], bv);
+  /* Snapshot element node ids and variable name before mutating NodeTable.
+     Clone dblk for k > 0 BEFORE substituting into kblks[0] == dblk so every
+     method starts from the untouched template and no orphaned AST remains. */
+  int *el = sp_xmalloc(sizeof(int) * (size_t)en);
+  memcpy(el, elems, sizeof(int) * (size_t)en);
+  char *bv_copy = sp_xstrdup(bv);
+  int *kblks = sp_xmalloc(sizeof(int) * (size_t)en);
+  kblks[0] = dblk;
+  for (int k = 1; k < en; k++) kblks[k] = nt_clone_subtree((NodeTable *)nt, dblk);
+  for (int k = 0; k < en; k++) dm_subst_var((NodeTable *)nt, kblks[k], bv_copy, el[k]);
+  comp_grow_node_arrays(c);
+  free(el);
+  free(bv_copy);
   for (int k = 0; k < en; k++) {
     /* each method gets its own copy of the block: the methods' bodies are
        typed apart (`|v| options[n] = v` stores an Integer in one and false
        in the next) */
-    int kblk = dblk;
-    if (k > 0) {
-      kblk = nt_clone_subtree((NodeTable *)nt, dblk);
-      comp_grow_node_arrays(c);
-    }
+    int kblk = kblks[k];
     int kbody = nt_ref(nt, kblk, "body");
     Scope *ms = comp_scope_new(c, names[k], dc);
     free(names[k]);
     { ms->body = kbody; comp_touch_scope(ms->idx); }
     { ms->class_id = class_id; comp_touch_scope_shape(c, ms->idx); }
-    ms->dm_subst_name = sp_xstrdup(bv);
-    ms->dm_subst_node = elems[k];
     /* the define_method block's parameters are the method's, as for a
        literal name (`|*args|`, `|w, fill = "-"|`): left out, the body read
        parameters the method did not have */
@@ -864,15 +1005,12 @@ static int collect_dm_each_unroll(Compiler *c, int id, const WalkCtx *w) {
       if (dps >= 0) (void)nt_arr(nt, dps, "requireds", &drn);
       ms->nrequired = drn;
     }
-    /* the loop var reads inside the body resolve to the literal type */
-    LocalVar *lv = scope_local_intern(ms, bv);
-    lv_set_type(lv, dm_lit_type(c, elems[k]));
-    lv->is_param = 1;  /* not a real C param, but keeps it out of decls */
     int ms_idx = c->nscopes - 1;
     if (kbody >= 0) walk_scope_from(c, kbody, w, (ElabPos){ .e = -1 }, ms_idx, class_id, 0);
     /* the body is a method's: its `next` is a `return` */
     method_body_next_to_return((NodeTable *)nt, kbody);
   }
+  free(kblks);
   free(names);
   return 1;
 }
@@ -4144,8 +4282,14 @@ static int sg_single_new_write(Compiler *c, const char *name, int bk,
                                Scope *owner_scope, int use, int *out_ci) {
   const NodeTable *nt = c->nt;
   int write = -1, ci = -1, count = 0;
+  /* $_ is a method frame's own (desugar_lastline_frame_local): a write in
+     another frame is another variable's, and a `def $_.m` at the top level
+     and one in a method each trace their own frame's one `new` */
+  int *ll_par = bk == SG_GVAR && (sp_streq(name, "$_") || sp_streq(name, "$LAST_READ_LINE")) ? an_parent_map(nt) : NULL;
+  int ll_frame = ll_par ? ll_frame_def(nt, ll_par, use) : -1;
   for (int w = 0; w < nt->count; w++) {
     NodeKind k = nt_kind(nt, w);
+    if (ll_par && sg_var_write_kind(bk, k) && ll_frame_def(nt, ll_par, w) != ll_frame) continue;
     if (bk == SG_CONST) { if (k != NK_ConstantWriteNode) continue; }
     else if (bk == SG_IVAR && k == NK_CallNode) {
       if (sg_call_writes_ivar(c, w, name, owner_scope->class_id)) { count++; write = w; }
@@ -4165,6 +4309,7 @@ static int sg_single_new_write(Compiler *c, const char *name, int bk,
     count++;
     write = w;
   }
+  free(ll_par);
   if (count != 1) return -1;
   if (bk == SG_LOCAL && nt_kind(nt, write) != NK_LocalVariableWriteNode) return -1;
   if (bk == SG_IVAR && nt_kind(nt, write) != NK_InstanceVariableWriteNode) return -1;
@@ -4291,7 +4436,7 @@ static void sg_retarget(Compiler *c, int wnode, const char *snm, int ci) {
 }
 
 /* wnode -> synthesized subclass index map, so every singleton def/extend on
-   one binding shares one subclass. comp_class_index cannot be trusted mid-pass
+   one binding shares one subclass. A lookup by name cannot be trusted mid-pass
    (its index excludes classes added during this pass). */
 typedef struct { int *wkey, *wci, n, cap, seq; } SgMap;
 /* The subclass a binding currently ends at, or -1. */
@@ -4447,18 +4592,6 @@ void scope_copy_method_shape(Scope *dst, Scope *src) {
       lv_set_wname(lv, sb ? sb->wname : NULL);
       lv_set_type(lv, TY_PROC);
     }
-  }
-  /* A method unrolled from `[lits].each { |v| define_method(..) { .. } }`
-     reads v as its literal (collect_dm_each_unroll): the copy reads the same
-     literal node, which sits in the class body and not in the cloned method
-     body, and v stays a typed non-C local as in the original. */
-  if (src->dm_subst_name) {
-    dst->dm_subst_name = sp_xstrdup(src->dm_subst_name);
-    dst->dm_subst_node = src->dm_subst_node;
-    LocalVar *sv = scope_local(src, src->dm_subst_name);
-    LocalVar *lv = scope_local_intern(dst, dst->dm_subst_name);
-    lv->is_param = 1;
-    if (sv) lv_set_type(lv, sv->type);
   }
   { dst->nparams = src->nparams; comp_touch_scope(dst->idx); }
   /* the posts after a rest are part of the layout: a copy without them laid
@@ -5834,17 +5967,23 @@ void settle_object_builtin_aliases(Compiler *c) {
    name no subclass defines. (An inherited body is not copied: its super
    would start from k rather than from the class that defines it.) */
 static const char *alias_body_copy(Compiler *c, int k, int want, const char *od) {
-  int si = -1;
+  int si = -1, other = -1;
   for (int s = 1; s < c->nscopes && si < 0; s++) {
     Scope *sc = &c->scopes[s];
-    if (sc->class_id == k && !sc->is_cmethod && sc->def_node == want && sc->name &&
-        sp_streq(comp_scope_user_name(sc), od)) si = s;
+    if (sc->class_id != k || sc->is_cmethod || sc->def_node != want || !sc->name) continue;
+    if (sp_streq(comp_scope_user_name(sc), od)) si = s;
+    else if (other < 0) other = s;
   }
+  /* (od may itself be an alias, `alias to_a children; alias parts to_a`:
+     the body is then the def's own scope, under the def's name) */
+  if (si < 0) si = other;
   if (si < 0) return NULL;
-  char nm[256];
-  snprintf(nm, sizeof nm, "__inc %d %s", c->classes[k].prep_shadow_count++, od);
+  const char *un = comp_scope_user_name(&c->scopes[si]);
+  char nm[256], unb[256];
+  snprintf(unb, sizeof unb, "%s", un ? un : od);
+  snprintf(nm, sizeof nm, "__inc %d %s", c->classes[k].prep_shadow_count++, unb);
   int di = scope_clone_method(c, si, k, nm, 0, SCM_SET_REACHABLE);
-  comp_scope_set_shadow(c, di, SHADOW_INC, od);
+  comp_scope_set_shadow(c, di, SHADOW_INC, unb);
   Scope *src = &c->scopes[si], *dst = &c->scopes[di];
   dst->is_include_copy = src->is_include_copy;
   { dst->origin_module_ci = src->origin_module_ci; comp_touch_scope(dst->idx); }
@@ -7007,6 +7146,11 @@ static unsigned native_share_kind(const char *kind) {
   return 0;
 }
 
+static int ffi_decl_in_package(Compiler *c, int node) {
+  int fid = (int)nt_int(c->nt, node, "node_file", -1);
+  return nt_file_tier(c->nt, fid) == SP_LIB_PACKAGE;
+}
+
 void register_ffi_decls(Compiler *c) {
   const NodeTable *nt = c->nt;
   int ndk = 0; const NodeKind *dk = class_def_module_kinds(&ndk);
@@ -7562,6 +7706,7 @@ void register_ffi_decls(Compiler *c) {
         c->ffi_callbacks[ci].arg_specs = arg_specs;
         c->ffi_callbacks[ci].nargs     = en;
         c->ffi_callbacks[ci].ret_spec  = sp_xstrdup(ret_spec);
+        c->ffi_callbacks[ci].in_package = ffi_decl_in_package(c, s);
         continue;
       }
 
@@ -7630,14 +7775,52 @@ void register_ffi_decls(Compiler *c) {
       }
     }
   }
-  /* an offloaded call runs on another OS thread, where a callback from C
-     cannot run Ruby */
-  for (int fi = 0; c->n_ffi_callbacks > 0 && fi < c->n_ffi_funcs; fi++)
+  ffi_resolve_struct_specs(c);
+  bare_native_func_calls(c);
+}
+
+/* Determine whether any ffi_callback is active in the program: every callback
+   declared outside bundled packages/ files is active, and a callback declared
+   inside a bundled package (such as OpenSSL::AlpnCallback) is active once a
+   reachable call invokes an ffi_func taking a callback parameter. When active,
+   reject `offload: true` declarations because an offloaded call runs on
+   another OS thread where a callback from C cannot run Ruby. */
+void ffi_check_active_callbacks(Compiler *c) {
+  c->has_active_ffi_callback = 0;
+  if (c->n_ffi_callbacks > 0) {
+    for (int ci = 0; ci < c->n_ffi_callbacks; ci++) {
+      if (!c->ffi_callbacks[ci].in_package) {
+        c->has_active_ffi_callback = 1;
+        break;
+      }
+    }
+    if (!c->has_active_ffi_callback) {
+      const NodeTable *nt = c->nt;
+      NT_FOREACH_KIND(nt, NK_CallNode, id) {
+        Scope *encl = comp_scope_of(c, id);
+        if (encl && !encl->reachable) continue;
+        int recv = nt_ref(nt, id, "receiver");
+        if (recv < 0) continue;
+        if (!nt_is_const_ref_kind(nt_kind(nt, recv))) continue;
+        const char *rcmod = key_name(c, recv);
+        const char *name = nt_str(nt, id, "name");
+        if (!rcmod || !name) continue;
+        int fi = ffi_find_func(c, rcmod, name);
+        if (fi < 0) continue;
+        for (int ai = 0; ai < c->ffi_funcs[fi].nargs; ai++) {
+          if (ffi_find_callback(c, rcmod, c->ffi_funcs[fi].args[ai]) >= 0) {
+            c->has_active_ffi_callback = 1;
+            break;
+          }
+        }
+        if (c->has_active_ffi_callback) break;
+      }
+    }
+  }
+  for (int fi = 0; c->has_active_ffi_callback && fi < c->n_ffi_funcs; fi++)
     if (c->ffi_funcs[fi].offload)
       ffi_decl_error(c, c->ffi_funcs[fi].offload - 1, "`offload: true` in a program with an ffi_callback is not supported: "
                      "the C function runs on another OS thread, where a callback cannot run Ruby");
-  ffi_resolve_struct_specs(c);
-  bare_native_func_calls(c);
 }
 
 /* Resolve Module.<method> against ffi_struct declarations. See compiler.h. */
@@ -9010,6 +9193,11 @@ void resolve_parents(Compiler *c) {
     }
     if (p >= 0 && p != i) { c->classes[i].parent = p; comp_class_shape_changed(); }
   }
+  /* (a desugar ahead of this may have asked for a class's descendants
+     already, an inference of a splat call's receiver: those lists were
+     made before any parent link, and the class count, which alone renews
+     them, need not move again) */
+  comp_descendants_reset();
   mark_array_subclasses(c);
   /* A class whose chain reaches a native class that may be subclassed
      (native_subclass, #9269): its instances embed that class's struct */
@@ -9720,6 +9908,38 @@ static void mixin_copies_rename(Compiler *c, int ci, int own, const char *shadow
   }
 }
 
+/* Does the program remove a method by a form the class's own list (ClassInfo.removes) does not hold: a remove_method or
+   undef_method through send, __send__ or public_send, or with a splat or a name that is no literal? Where it does,
+   no class's copy can be proved to stay behind its removal. Answered once per program. */
+static int program_removes_dynamically(Compiler *c) {
+  static const NodeTable *seen;
+  static int answer;
+  if (seen == c->nt) return answer;
+  const NodeTable *nt = c->nt;
+  int dyn = 0;
+  NT_FOREACH_KIND(nt, NK_CallNode, id) {
+    const char *nm = nt_str(nt, id, "name");
+    if (!nm || dyn) continue;
+    int an = nt_ref(nt, id, "arguments"), n = 0;
+    const int *av = an >= 0 ? nt_arr(nt, an, "arguments", &n) : NULL;
+    if (sp_streq(nm, "send") || sp_streq(nm, "__send__") || sp_streq(nm, "public_send")) {
+      if (n < 1) continue;
+      NodeKind k = nt_kind(nt, av[0]);
+      if (k != NK_SymbolNode && k != NK_StringNode) continue;
+      const char *sn = nt_str(nt, av[0], "value");
+      if (!sn || sp_streq(sn, "remove_method") || sp_streq(sn, "undef_method")) dyn = 1;
+    }
+    else if (sp_streq(nm, "remove_method") || sp_streq(nm, "undef_method")) {
+      for (int i = 0; i < n; i++) {
+        NodeKind k = nt_kind(nt, av[i]);
+        if (k != NK_SymbolNode && k != NK_StringNode) dyn = 1;
+      }
+    }
+  }
+  seen = nt;
+  answer = dyn;
+  return dyn;
+}
 /* Copy module mod_id's instance methods into class ci, one clone per
    includer, as `include` does (process_include_body). guard: an include a
    reopening runs after the class's first body; the copy that becomes the
@@ -9773,6 +9993,20 @@ static void include_module_methods(Compiler *c, int ci, int mod_id, int guard, i
        of what the module includes; a top-level def is Object's own private
        method, main's singleton method is not) */
     int oc = -1, own = src->shadow ? -1 : comp_self_method_in_chain(c, ci, src->name, &oc), behind = -1;
+    /* (a hidden copy the module holds stands behind the module's method of its own name: where the class defines that
+       name itself and nothing reaches the module's version before the def, the class's def answers and the copies
+       are never reached, as a method of the module the def overrides is not) */
+    if (src->shadow && src->mixin_guarded) {
+      const char *un = comp_scope_user_name(src);
+      int uoc = -1, uown = comp_self_method_in_chain(c, ci, un, &uoc);
+      if (uoc == ci && uown >= 0 && !c->scopes[uown].is_include_copy && !c->scopes[uown].shadow &&
+          !elab_history_absent(c, ci, 0, un) && !mixin_reached_behind_own(c, ci, 0, uown, ms) &&
+          !module_aliases_name(&c->classes[mod_id], un) && !class_aliases_name(c, &c->classes[ci], un, NULL) &&
+          !scope_calls_super(c, uown) &&
+          !program_removes_dynamically(c) &&
+          !(c->classes[ci].nremoves && name_list_has(c->classes[ci].removes, c->classes[ci].nremoves, un)))   /* (a name the class removes leaves the copy the answer) */
+        continue;
+    }
     if (oc != ci) own = -1;
     if (own < 0 && !src->shadow && ci == comp_core_class(c, CORE_OBJECT)) {
       int top = comp_method_index(c, src->name);
@@ -10469,9 +10703,11 @@ void process_include_body(Compiler *c, int ci, int body_node, int only_stmt) {
      the core's methods are not the program's copies a guard entry can
      hold, Enumerable's above all, which is materialized on its own; so
      does a reopening of Class, the module Class__reopen every class
-     extends) */
+     extends, and one of Module, whose copies every class and module
+     takes, register_extends: an include a later reopening runs left its
+     copies under guarded hidden names, which no call on a class reached) */
   const char *cn = c->classes[ci].name;
-  int core = is_builtin_reopen_name(cn) || is_builtin_module_name(cn) || sp_streq(cn, CLASS_REOPEN_NAME);
+  int core = is_builtin_reopen_name(cn) || is_builtin_module_name(cn) || sp_streq(cn, CLASS_REOPEN_NAME) || ci == module_reopen_class(c);
   int unplaced = 0, late = core ? -1 : include_late_stmt(c, ci, body_node, only_stmt, &unplaced);
   int sc = class_def_super(nt, c->classes[ci].def_node);
   NodeKind sk = sc >= 0 ? nt_kind(nt, sc) : NK_NONE;
@@ -10694,12 +10930,14 @@ static void unbound_module_methods_away(Compiler *c) {
 /* An include or prepend of a class's or a module's body that may not run
    where its statement does (under a run-time condition of the body,
    LrMixin.cond; in a rescued `begin` or an iterator's block, may or not
-   applied) is among the ancestors only once it ran, as in CRuby:
+   applied), or one a query can run ahead of (in a reopening,
+   elab_mixin_anc_late), is among the ancestors only once it ran, as in CRuby:
    `include?`, `ancestors`, `is_a?` and `===` read a cell of its own, set
    where it runs (the call's node carries it, "mixin_anc_cell", for the
    ancestors walk). Only for a module of the program in a class or module
    of the program (not a builtin's reopening), the mixin in the list it runs
-   in (elab_conditional_mixin_list); any other stays as it was, one under a
+   in (elab_conditional_mixin_list, or its own statement list for one that
+   surely runs); any other stays as it was, one under a
    condition left out. */
 static void mixin_ancestry_cells(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
@@ -10710,11 +10948,13 @@ static void mixin_ancestry_cells(Compiler *c) {
     const LrMixin *mx = elab_class_mixins(c, ci, &nmx);
     for (int i = 0; i < nmx; i++) {
       const LrMixin *m = &mx[i];
-      if ((m->kind != LR_INCLUDE && m->kind != LR_PREPEND) || !(m->cond || m->may || !m->applied) || (m->unplaced && !m->body) || m->node < 0 ||
+      if ((m->kind != LR_INCLUDE && m->kind != LR_PREPEND) || !elab_mixin_anc_late(c, ci, m) || (m->unplaced && !m->body) || m->node < 0 ||
           nt_int(nt, m->node, "mixin_anc_cell", 0)) continue;
       int mod = elab_mixin_module(c, m);
       if (mod < 0 || mod >= c->nclasses || !comp_class_is_module(c, &c->classes[mod])) continue;
-      int list = elab_conditional_mixin_list(c, m);
+      int list = elab_conditional_mixin_list(c, m), frame = -1;
+      if (list < 0 && !m->cond && !m->may && m->applied && (list = elab_stmt_list(c, m->node, &frame)) >= 0 && frame != m->open &&
+          (frame >= 0 || nt_is_class_or_mod_kind(nt_kind(nt, m->open)))) list = -1;
       if (list < 0 || !list_has_stmt(nt, list, m->node)) continue;
       int cell = 0;
       prepend_cell(c, &cell);
@@ -11657,9 +11897,11 @@ static int class_extends_module(Compiler *c, int ci, int mod_id) {
 
 /* The modules a module prepends in its bodies, front first, as the
    module's ancestors list them: `prepend A, B` puts A before B, and a later
-   `prepend C` goes in front of both. At most `max`; returns the count. */
+   `prepend C` goes in front of both; so does the `class Module` reopening,
+   a class whose prepends go in front of its copies on every class and
+   module (register_extends). At most `max`; returns the count. */
 static int module_prepend_list(Compiler *c, int mod_id, int *out, int max) {
-  if (mod_id < 0 || !comp_class_is_module(c, &c->classes[mod_id])) return 0;
+  if (mod_id < 0 || (!comp_class_is_module(c, &c->classes[mod_id]) && mod_id != module_reopen_class(c))) return 0;
   int n = 0, nmx = 0, nb = 0;
   const LrMixin *mx = elab_class_mixins(c, mod_id, &nmx);
   const LrOpen *ob = nmx ? elab_class_bodies(c, mod_id, &nb) : NULL;
@@ -11801,7 +12043,7 @@ static int body_extend_const_ref_ok(Compiler *c, int call_id, int ref, int depth
     if (par >= 0 && !body_extend_const_ref_ok(c, call_id, par, depth + 1)) return 0;
   }
   ConstReadEffect ce = an_const_read_effect(c, ref);
-  if (ce.class_presence || ce.autoload) return 1;
+  if (ce.class_presence) return 1;
   LocalVar *lv = comp_const_at(c, ref);
   LoadPoint mp = elab_point_from(c, ref);
   if (lv) {
@@ -12609,6 +12851,15 @@ static int cmethod_copy_behind_extend(Compiler *c, int mi, int def_cls, int ci, 
 /* ...the copy itself, as `as`, whatever ci holds of that name: a later
    version of a module's method an extend copies is a version of the
    earlier one's copy (mixin_prev_version) */
+/* Does a call of `new` on class ci reach a version of a program's class method `new` the run chooses: two or more
+   versions in the nearest history of ci's class-side chain that holds one (elab_chain_versions lists it first), or one
+   a call may run ahead of (a lambda's class body defines it)? */
+static int cmethod_new_versioned(Compiler *c, int ci) {
+  ElabVersion vs[16];
+  int n = elab_chain_versions(c, ci, 1, "new", vs, 16), near = 0;
+  while (near < n && vs[near].hist == vs[0].hist) near++;
+  return near >= 2 || (near == 1 && elab_versions_late(c, "new", vs, near) == 2);
+}
 static void cmethod_copy_into(Compiler *c, int mi, const char *as, int def_cls, int ci, int cell, int behind) {
   NodeTable *nt = (NodeTable *)c->nt;
   int has_new = 0;
@@ -12634,7 +12885,10 @@ static void cmethod_copy_into(Compiler *c, int mi, const char *as, int def_cls, 
      if n == 0` ahead of the `new` -- so ordinary inference joins the two;
      pinned, the copy answered its subclass's pointer type for the base
      instance, which the C compiler rejected: ruby/matrix's Matrix.diagonal) */
-  if (has_new && body_tail_is_bare_new(nt, new_body) && !nt_subtree_has_kind(nt, new_body, NK_ReturnNode)) {
+  /* (not where ci's class-side chain holds versions of `new`, cmethod_new_versioned: the call answers what the live
+     version does, as inference finds it) */
+  if (has_new && body_tail_is_bare_new(nt, new_body) && !nt_subtree_has_kind(nt, new_body, NK_ReturnNode) &&
+      !cmethod_new_versioned(c, ci)) {
     scope_set_ret(dst, ty_object(ci));
     dst->ret_specialized = 1;
   }
@@ -15910,7 +16164,11 @@ int poly_recv_defines(Compiler *c, int call, const char *name) {
   if (cplan_core_method(c, call, CORE_OBJECT, name) >= 0) return 1;   /* every value is an Object */
   for (int k = 0; k < c->nclasses; k++) {
     if (!c->classes[k].instantiated || is_builtin_reopen(c->classes[k].name)) continue;
-    if (poly_recv_may_be(c, call, k) && call_target(c, call, k, name, CT_METHODS, NULL) >= 0) return 1;
+    if (!poly_recv_may_be(c, call, k)) continue;
+    if (call_target(c, call, k, name, CT_METHODS, NULL) >= 0) return 1;
+    /* an attr_reader is the class's own method too */
+    MethodLookup ml = { .def_class = -1 };
+    if (call_attr_target(c, call, k, name, 0, &ml)) return 1;
   }
   return 0;
 }
@@ -16940,9 +17198,10 @@ int infer_ivar_types(Compiler *c) {
           only = family;
         }
         /* ...but a value no family's slot can hold as it is typed (a String
-           into a member set to Integers elsewhere) widens each, which ty_unify
-           only boxes: its dispatch arm was dropped, and the write raised
-           NoMethodError */
+           into a member set to Integers elsewhere, a Hash into one set to an
+           Array) widens each, which ty_unify only boxes: the receiver may be
+           any of them, and the write was dropped from its dispatch arm or
+           stored uncast */
         if (only == -2) {
           for (int ci2 = 0; ci2 < c->nclasses; ci2++) {
             ClassInfo *candidate = &c->classes[ci2];
@@ -16953,15 +17212,11 @@ int infer_ivar_types(Compiler *c) {
             if (iv < 0 || class_ivar_pinned(candidate, ivname) || candidate->ivar_types[iv] == TY_UNKNOWN) continue;
             TyKind cur = candidate->ivar_types[iv];
             TyKind merged = ty_unify(cur, empty_container_write(c, argv[0], vt, cur));
-            int str_v = ty_is_string(vt), str_c = ty_is_string(cur);
-            int scal_v = ty_is_numeric(vt) || vt == TY_BOOL || vt == TY_SYMBOL;
-            int scal_c = ty_is_numeric(cur) || cur == TY_BOOL || cur == TY_SYMBOL;
-            /* (only a String against a scalar, or one scalar kind against
-               another -- a Float into a member set to Integers elsewhere --:
-               other kinds keep their slots, as the distinct families do) */
-            if (merged == TY_POLY && ((str_v && scal_c) || (scal_v && str_c) || (scal_v && scal_c && vt != cur))) {
-              ivar_set_type(candidate, iv, merged); changed = 1;
-            }
+            /* (an Array into an Array member, a Hash into a Hash one, keeps
+               its slot: an element of another kind widens the container
+               where it is stored, not the member to a box) */
+            int same_box = (ty_is_array(vt) && ty_is_array(cur)) || (ty_is_hash(vt) && ty_is_hash(cur));
+            if (merged == TY_POLY && cur != TY_POLY && !same_box) { ivar_set_type(candidate, iv, merged); changed = 1; }
           }
           continue;
         }
@@ -17001,7 +17256,7 @@ int infer_changed_store_types(Compiler *c, const NodeTypes *before) {
 /* ---- Bare constant reads CRuby's lookup cannot reach ----
 
    Classes, modules and constants live in one flat namespace keyed by the leaf
-   name (qualify_colliding_* splits a leaf only when two namespaces both define
+   name (elab_prov_apply splits a leaf only when two namespaces both define
    it), so a bare `X` bound to the one `A::X` the program defines wherever it
    was written:
 
@@ -17389,13 +17644,6 @@ static void bc_check(Bc *b, int id, int in_defined) {
   int r = bc_lookup(b, n, &hit);
   free(hit);
   if (r != 0) return;
-  /* a name an autoload registers, which the program defines only in scopes
-     the read does not look in: once the file runs, the read and defined?
-     would take the leaf's class from those scopes */
-  if (nt_autoload_named(nt, n)) {
-    unsupported_feature(b->c, id, "load model: an autoloaded constant the program defines only in another scope, for now");
-    return;
-  }
   if (in_defined) {
     /* defined?(X) answers nil, as for a name defined nowhere */
     nt_set_str((NodeTable *)nt, id, "name", "SpinelNoSuchConstant__");
@@ -17493,14 +17741,8 @@ static void bc_check_scoped(Bc *b, int v) {
   }
   char *p = bc_resolve(b, par);
   if (p && *p && p[0] != '?' && p[0] != '#' && bc_mod(b, p, 0) && bc_scoped_lookup(b, p, nm) == 0) {
-    if (!nt_autoload_named(nt, nm)) {
-      nt_set_str((NodeTable *)nt, v, "name", "SpinelNoSuchConstant__");
-      comp_node_set_class(b->c, v, CLASS_REF_NONE);
-    }
-    /* a registration of the leaf: refused where the leaf names a constant
-       elsewhere, as bc_check refuses a bare read */
-    else if (bc_has(&b->nested, nm) || bc_has(&b->defs, nm))
-      unsupported_feature(b->c, v, "load model: an autoloaded constant the program defines only in another scope, for now");
+    nt_set_str((NodeTable *)nt, v, "name", "SpinelNoSuchConstant__");
+    comp_node_set_class(b->c, v, CLASS_REF_NONE);
   }
   free(p);
 }

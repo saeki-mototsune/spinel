@@ -9,6 +9,7 @@
 #include "repr.h"
 #include "call_plan.h"
 #include "codegen_call_arms.h"
+#include "value_pos.h"
 #include <ctype.h>
 
 /* Table-driven lookup helpers for Object-protocol call arms. */
@@ -350,7 +351,9 @@ int emit_call_identity_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
       int defcls_b = ml_b.def_class;
       if (mi_b >= 0 && user_cmp_invalid_ret(c, id, recv, cid_b) != TY_UNKNOWN)
         unsupported_feature(c, id, "Comparable operator on an object whose #<=> returns a non-Integer (protocol requires Integer or nil)");
-      if (mi_b >= 0 && user_cmp_needs_check(c, id, recv, cid_b)) {
+      /* a String subclass's bounds are the String's own representation, not the class's:
+         the boxed comparison reaches its <=> with each argument converted */
+      if (mi_b >= 0 && (user_cmp_needs_check(c, id, recv, cid_b) || c->classes[cid_b].ary_str)) {
         /* nil-capable `<=>`: checked comparisons (incomparable raises) */
         int ts = hoist_boxed_rooted(c, recv);
         int tlo = hoist_boxed_rooted(c, argv[0]), thi = hoist_boxed_rooted(c, argv[1]);
@@ -656,6 +659,15 @@ int emit_call_identity_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
         buf_printf(b, ", \"%s\")", en ? en : cn);
         return 1;
       }
+      if (at2 == TY_METHOD && at2r.kind != RK_BOXED &&
+          (rci < 0 || class_is_builtin_class_reopen(c, rci)) &&
+          (sp_streq(cn, "Method") || sp_streq(cn, "UnboundMethod"))) {
+        int tm = ++g_tmp;
+        buf_printf(b, "({ sp_BoundMethod *_t%d = ", tm); emit_expr(c, argv[0], b);
+        buf_printf(b, "; (sp_bool)(_t%d && %s_t%d->unbound); })",
+                   tm, sp_streq(cn, "UnboundMethod") ? "" : "!", tm);
+        return 1;
+      }
       int yes = ty_matches_class(c, at2, cn, rci, 0);
       if (yes >= 0) {
         buf_puts(b, "((void)("); emit_expr_for_effect(c, argv[0], b); buf_printf(b, "), %d)", yes);
@@ -864,9 +876,9 @@ int emit_call_instance_eval_arms(Compiler *c, int id, Buf *b, const NodeTable *n
         /* (a default that reads self reads the receiver, as the body does) */
         char dselfb[32]; snprintf(dselfb, sizeof dselfb, "_t%d", tself);
         CgSelfBind sv_dsb = cg_self_bind(dselfb, is_cls_ie ? NULL : ".", g_emitting_class_id);
-        int *dsnap = ie_body_retype(c, nbody, -2 - id);
+        int dsnap = view_push_ie_body(c, nbody, -2 - id, -1, 0);
         emit_block_binds(c, nblk, niav, niac, &bb, g_indent, 0, nblk_fwd ? &nbi : NULL);
-        ie_body_restore(c, dsnap);
+        view_pop(c, dsnap);
         cg_self_unbind(sv_dsb);
         buf_drain_to(&bb, g_pre);
       }
@@ -900,10 +912,10 @@ int emit_call_instance_eval_arms(Compiler *c, int id, Buf *b, const NodeTable *n
         g_block_param_name = g_block_owner_param_name;
         g_block_owner_param_name = g_yield_block_fallback_param_name;
       }
-      int *nsnap = ie_body_retype(c, nbody, -2 - id);
+      int nsnap = view_push_ie_body(c, nbody, -2 - id, -1, 0);
       emit_block_lead(c, nbody, nbn - 1, g_pre, g_indent);
       if (nbn == 0) {
-        ie_body_restore(c, nsnap);
+        view_pop(c, nsnap);
         g_cg.yield = sv_nyield;
         if (nblk_fwd) { bi_method_side(&nbi); ren_copy_free(&nbi.k); }
         cg_self_unbind(sv_sb);
@@ -926,7 +938,7 @@ int emit_call_instance_eval_arms(Compiler *c, int id, Buf *b, const NodeTable *n
         emit_oint_expr(c, nbb[nbn - 1], nbt, &vb);
         emit_indent(g_pre, g_indent);
         buf_printf(g_pre, "%s _t%d = %s;\n", oint_ctype(nbt), tr, vb.p ? vb.p : oint_nil(nbt)); free(vb.p);
-        ie_body_restore(c, nsnap);
+        view_pop(c, nsnap);
         g_cg.yield = sv_nyield;
         if (nblk_fwd) { bi_method_side(&nbi); ren_copy_free(&nbi.k); }
         cg_self_unbind(sv_sb);
@@ -943,7 +955,7 @@ int emit_call_instance_eval_arms(Compiler *c, int id, Buf *b, const NodeTable *n
         if (nres_h) buf_printf(g_pre, " _t%d = %s; SP_GC_ROOT(_t%d);\n", tr, vb.p ? vb.p : "NULL", tr);
         else buf_printf(g_pre, " _t%d = %s;\n", tr, vb.p ? vb.p : "0");
         free(vb.p);
-        ie_body_restore(c, nsnap);
+        view_pop(c, nsnap);
         g_cg.yield = sv_nyield;
         if (nblk_fwd) { bi_method_side(&nbi); ren_copy_free(&nbi.k); }
         cg_self_unbind(sv_sb);
@@ -953,7 +965,7 @@ int emit_call_instance_eval_arms(Compiler *c, int id, Buf *b, const NodeTable *n
       }
       else {
         Buf vb = expr_buf(c, nbb[nbn - 1]);
-        ie_body_restore(c, nsnap);
+        view_pop(c, nsnap);
         g_cg.yield = sv_nyield;
         if (nblk_fwd) { bi_method_side(&nbi); ren_copy_free(&nbi.k); }
         cg_self_unbind(sv_sb);
@@ -1189,7 +1201,9 @@ int emit_call_instance_eval_arms(Compiler *c, int id, Buf *b, const NodeTable *n
             if (is_exec) {
               if (p < iac) {
                 int ve = !pdecl ? effect_view_open(c, iav[p]) : -1;
-                if (ppoly) emit_boxed(c, iav[p], g_pre); else emit_expr(c, iav[p], g_pre);
+                if (ppoly) emit_boxed(c, iav[p], g_pre);
+                else if (pdecl && repr_of_slot(c, plv).handle) emit_strbuf_handle_of(c, iav[p], g_pre);
+                else emit_expr(c, iav[p], g_pre);
                 effect_view_close(c, ve);
               }
               else emit_ie_param_default(c, plv ? plv->type : TY_POLY, g_pre);
@@ -1225,23 +1239,21 @@ int emit_call_instance_eval_arms(Compiler *c, int id, Buf *b, const NodeTable *n
           if (tramp_argc >= 0) {
             int an = ie_tramp_effective_arg(c, id, p);
             Buf eb; memset(&eb, 0, sizeof eb);
+            Repr plvr = plv ? repr_of_slot(c, plv) : (Repr){ .kind = RK_NONE, .as_ty = TY_UNKNOWN };
+            int str_an = an >= 0 && pdecl && !ppoly && ty_is_string(plvr.as_ty) && repr_of(c, an).kind != RK_BOXED;
             if (an >= 0) {
               int ve = !pdecl ? effect_view_open(c, an) : -1;
-              if (ppoly) emit_boxed(c, an, &eb); else emit_expr(c, an, &eb);
+              if (ppoly) emit_boxed(c, an, &eb);
+              else if (str_an) { if (plvr.handle) emit_strbuf_handle_of(c, an, &eb); else emit_str_expr(c, an, &eb); }
+              else emit_expr(c, an, &eb);
               effect_view_close(c, ve);
             }
             /* a parameter the trampoline passes nothing for is nil in its
                slot's own form: the `0` assigned an int to a boxed one */
             else if (pdecl) emit_ie_param_default(c, plv->type, &eb);
             else buf_puts(&eb, "0");
-            Repr plvr = plv ? repr_of_slot(c, plv) : (Repr){ .kind = RK_NONE, .as_ty = TY_UNKNOWN };
             if (an >= 0 && pscalar && repr_of(c, an).kind == RK_BOXED)
               emit_unbox_text_h(c, plvr.as_ty, plvr.handle, eb.p ? eb.p : "", g_pre);
-            /* (one representation: the argument of either face into the parameter's) */
-            else if (pdecl && eb.p && ty_is_string(plvr.as_ty)) {
-              buf_puts(g_pre, str_slot_face_open(plvr.handle));
-              buf_puts(g_pre, eb.p); buf_puts(g_pre, ")");
-            }
             else buf_puts(g_pre, eb.p ? eb.p : "0");
             free(eb.p);
           }
@@ -1281,7 +1293,7 @@ int emit_call_instance_eval_arms(Compiler *c, int id, Buf *b, const NodeTable *n
            loop to target: wrap the body in do{}while(0). `break <v>` captures
            into the result temp via g_loop_break_var; `next <v>` via
            g_ie_next_var. A `return` still returns from the enclosing function. */
-        int ie_bn_wrap = ie_body_has_break_next(c, blk_body);
+        int ie_bn_wrap = vp_first_jump(c->nt, blk_body, VJ_BREAK | VJ_NEXT) >= 0;
         CgLoopState sv_loop = ie_bn_wrap ? cg_loop_enter() : g_cg.loop;
         /* the splice body's break binds to the do/while(0) below, never to an
            enclosing valued-break scope */
@@ -1295,7 +1307,7 @@ int emit_call_instance_eval_arms(Compiler *c, int id, Buf *b, const NodeTable *n
         char bvbuf[32];
         if (ie_bn_wrap) {
           emit_indent(g_pre, g_indent); buf_puts(g_pre, "do {\n"); g_indent++;
-          if (scalar_res) { snprintf(bvbuf, sizeof bvbuf, "_t%d", tres); g_loop_break_var = bvbuf; g_ie_next_var = bvbuf; }
+          if (scalar_res) { snprintf(bvbuf, sizeof bvbuf, "_t%d", tres); g_loop_break_var = bvbuf; g_ie_next_var = bvbuf; g_loop_break_ty = body_ty; }
           else { g_loop_break_var = NULL; g_ie_next_var = NULL; }
         }
         /* A forwarded block's body runs in its definition site's block
@@ -1902,7 +1914,7 @@ int emit_call_freeze_dup_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
       Buf clref; memset(&clref, 0, sizeof clref);
       if (fdm == FDM_CLONE && strbuf_slot_text(c, recv, &clref)) {
         int th = ++g_tmp;
-        buf_printf(b, "({ sp_String *_t%d = SP_STR_HDL(%s); !_t%d ? (const char *)NULL :"
+        buf_printf(b, "({ sp_String *_t%d = %s; !_t%d ? (const char *)NULL :"
                       " sp_String_is_frozen(_t%d) ? sp_str_frozen_copy(sp_String_cstr(_t%d)) : sp_str_dup(sp_String_cstr(_t%d)); })",
                    th, clref.p, th, th, th, th);
         free(clref.p);
@@ -1942,15 +1954,10 @@ int emit_call_freeze_dup_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
       if (then_bn >= 1) {
         Scope *tsc = bp0 ? comp_scope_of(c, blk) : NULL;
         LocalVar *tlv0 = (tsc && bp0) ? scope_local(tsc, bp0) : NULL;
-        TyKind tsaved0 = tlv0 ? tlv0->type : TY_UNKNOWN;
         Repr tlvr = tlv0 ? repr_of_slot(c, tlv0) : (Repr){ .kind = RK_NONE, .as_ty = TY_UNKNOWN };
         int recv_h = (rtype == TY_STRING);
         int use_shadow_th = tlv0 && (tlvr.as_ty != rtype || tlvr.handle != recv_h) && rtype != TY_UNKNOWN;
-        /* Pin block param type early so body_ty is computed with correct cache */
-        if (use_shadow_th && tlv0) {
-          lv_set_storage_type(tlv0, rtype);
-          arm_body_infer(c, ARM_SITE_THEN, blk, rtype, then_bb, then_bn);
-        }
+        int then_view = use_shadow_th ? view_push_iteration(c, blk, rtype, -1) : -1;
         /* the tail's type as the arm typed it (the fact just applied), or
            as the analysis settled it */
         TyKind body_ty = repr_as_ty(c, then_bb[then_bn - 1]);
@@ -1981,7 +1988,7 @@ int emit_call_freeze_dup_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
         g_indent = save_ind;
         emit_indent(g_pre, bodyIndent); buf_printf(g_pre, "_t%d = %s;\n", tres, vb.p ? vb.p : "0"); free(vb.p);
         if (use_shadow_th) { emit_indent(g_pre, g_indent); buf_puts(g_pre, "}\n"); }
-        if (use_shadow_th && tlv0) lv_set_storage_type(tlv0, tsaved0);
+        if (then_view >= 0) view_pop(c, then_view);
         buf_printf(b, "_t%d", tres);
         return 1;
       }
@@ -2424,7 +2431,7 @@ int emit_call_safe_nav_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
           emit_strbuf_handle_of(c, nt_paren_single(c->nt, recv), &hb);
           tsh = ++g_tmp;
           emit_indent(g_pre, g_indent);
-          buf_printf(g_pre, "sp_String *_t%d = SP_STR_HDL(%s); SP_GC_ROOT(_t%d);\n", tsh, hb.p, tsh);
+          buf_printf(g_pre, "sp_String *_t%d = %s; SP_GC_ROOT(_t%d);\n", tsh, hb.p, tsh);
           buf_printf(&rsn, "_t%d ? sp_strbuf_read(_t%d) : (const char *)NULL", tsh, tsh);
           free(hb.p);
         }
@@ -2508,7 +2515,12 @@ int emit_call_safe_nav_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
           Buf vb; memset(&vb, 0, sizeof vb);
           /* an Integer / Float answer is the `&.`'s oint: the inner call's own
              form, or its plain value wrapped (the re-entry sees which) */
-          if (oint_kind(ret2)) emit_oint_expr(c, id, ret2, &vb); else emit_expr(c, id, &vb);
+          if (oint_kind(ret2)) emit_oint_expr(c, id, ret2, &vb);
+          else if (ret2_h && !sn_box) {
+            if (native_handle_wanted(c, id)) emit_expr(c, id, &vb);
+            else emit_strbuf_handle_of(c, id, &vb);
+          }
+          else emit_expr(c, id, &vb);
           if (vw >= 0) view_pop(c, vw);
           g_sn_skip = sv_skip;
           view_unbind(sn_base);
@@ -2516,6 +2528,7 @@ int emit_call_safe_nav_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
           else buf_puts(&vbs, vb.p ? vb.p : "");
           free(vb.p);
         }
+        else if (ret2_h) emit_strbuf_handle_of(c, recv, &vbs);
         else emit_expr(c, recv, &vbs);  /* override table full: degrade to unguarded */
         g_pre = sv_pre2;
         /* a method answering nothing has no C value to hold (a spliced one
@@ -2525,7 +2538,7 @@ int emit_call_safe_nav_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
         if ((!preb2.p || !preb2.p[0]) && no_value)
           buf_printf(b, "(%s ? %s : ((void)(%s), %s))", nilt, nilv, vbs.p ? vbs.p : "0", nilv);
         else if (!preb2.p || !preb2.p[0])
-          buf_printf(b, ret2_h ? "(%s ? %s : SP_STR_HDL(%s))" : "(%s ? %s : (%s))",
+          buf_printf(b, "(%s ? %s : (%s))",
                      nilt, nilv, vbs.p ? vbs.p : "");
         else if (no_value) {
           /* (the guarded call runs as a statement here) */
@@ -2551,9 +2564,7 @@ int emit_call_safe_nav_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
           buf_printf(g_pre, "if (!(%s)) {\n", nilt);
           buf_puts(g_pre, preb2.p);
           emit_indent(g_pre, g_indent);
-          /* (one-String mode: the handle slot takes the call's String in
-             either face) */
-          buf_printf(g_pre, ret2_h ? "  _snr%d = SP_STR_HDL(%s);\n" : "  _snr%d = (%s);\n",
+          buf_printf(g_pre, "  _snr%d = (%s);\n",
                      rsv, vbs.p ? vbs.p : "");
           emit_indent(g_pre, g_indent);
           buf_puts(g_pre, "}\n");
@@ -3413,11 +3424,11 @@ int emit_call_display_ivar_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
 /* The statements that put the names of the ivars of class k's object obj
    that are assigned into the Array arr (made here when create), in the
    order the class lists them: its rank order, or its static order. */
-void emit_ivar_list_fill(Compiler *c, int k, const char *obj, const char *arr, int create, Buf *b) {
+static void ivar_list_fill_impl(Compiler *c, int k, const char *obj, const char *arr, int create, int with_dyn, Buf *b) {
   ClassInfo *ivc = &c->classes[k];
   if (create) buf_printf(b, " %s = sp_PolyArray_new();", arr);
   /* a ranked class lists them in the order they were first assigned */
-  int ranked = ivar_ranked(c, k);
+  int ranked = (ivar_order(c, k) == IVAR_ORD_RANKS);
   if (ranked) {
     buf_puts(b, " ");
     emit_ivar_order_open(c, k, obj, b);
@@ -3437,8 +3448,15 @@ void emit_ivar_list_fill(Compiler *c, int k, const char *obj, const char *arr, i
   free(ord);
   if (ranked) emit_ivar_order_close(b);
   /* and the names a computed instance_variable_set put in its table (#8219) */
-  if (ivc->computed_ivar_set && !ivc->is_value_type)
+  if (with_dyn && ivc->computed_ivar_set && !ivc->is_value_type)
     buf_printf(b, " sp_bivar_names_into(%s, (const void *)%s);", arr, obj);
+}
+void emit_ivar_list_fill(Compiler *c, int k, const char *obj, const char *arr, int create, Buf *b) {
+  ivar_list_fill_impl(c, k, obj, arr, create, 1, b);
+}
+/* ...the declared ones alone: what sp_bivar_nstatic counts to place a new computed name among them */
+void emit_ivar_list_fill_declared(Compiler *c, int k, const char *obj, const char *arr, int create, Buf *b) {
+  ivar_list_fill_impl(c, k, obj, arr, create, 0, b);
 }
 
 /* A receiver typed as class cid may be an instance of a class below it, which
@@ -3447,13 +3465,13 @@ void emit_ivar_list_fill(Compiler *c, int k, const char *obj, const char *arr, i
    lists by rank in every class)? A `K.new` is an instance of K itself. */
 static int ivar_list_mixed(Compiler *c, int recv, int cid) {
   ClassInfo *ci = &c->classes[cid];
-  if (ci->is_value_type || ci->is_struct || class_is_exc_subclass(c, cid)) return 0;
+  if (ci->is_value_type || ci->is_struct) return 0;
   if (recv >= 0 && nt_kind(c->nt, recv) == NK_CallNode && is_new_name(nt_str(c->nt, recv, "name"))) {
     int r = nt_ref(c->nt, recv, "receiver");
     if (r >= 0 && nt_kind(c->nt, r) == NK_ConstantReadNode && const_node_class_index(c, r) == cid &&
         cplan_user_new(c, recv, cid) < 0) return 0;
   }
-  int ranked = ivar_ranked(c, cid);
+  int ranked = (ivar_order(c, cid) == IVAR_ORD_RANKS);
   int nbase, *base = ivar_listing_order_new(c, cid, &nbase), mixed = 0;
   for (int d = 0; d < c->nclasses && !mixed; d++) {
     if (d == cid || !is_descendant(c, d, cid) || !c->classes[d].instantiated) continue;
@@ -3465,6 +3483,12 @@ static int ivar_list_mixed(Compiler *c, int recv, int cid) {
   }
   free(base);
   return mixed;
+}
+
+/* The class id the exception that the C pointer text `p` holds is of
+   (sp_exc_user_cls_id): an exception's cls_id field is not its class's. */
+void emit_exc_user_cls_id(const char *p, Buf *b) {
+  buf_printf(b, "sp_exc_user_cls_id(sp_box_obj((void *)%s, SP_BUILTIN_EXCEPTION))", p);
 }
 
 /* A presence flag is read after allocating the result Array, so its receiver
@@ -3493,12 +3517,16 @@ int emit_object_ivar_list(Compiler *c, int recv, int ivcid, Buf *b) {
     int reads = 0;
     for (int d = 0; d < c->nclasses; d++) {
       if (d != ivcid && (!is_descendant(c, d, ivcid) || !c->classes[d].instantiated)) continue;
-      reads |= ivar_ranked(c, d) | c->classes[d].computed_ivar_set;
+      reads |= (ivar_order(c, d) == IVAR_ORD_RANKS) | c->classes[d].computed_ivar_set;
       for (int j = 0; j < c->classes[d].nivars; j++)
         if (comp_ivar_on(&c->classes[d], j, IVS_INST)) reads |= ivar_set_kind(c, d, c->classes[d].ivars[j]) & 1;
     }
     buf_printf(b, "({ sp_%s *_t%d = ", ivc->c_name, tro); emit_expr(c, recv, b);
-    buf_printf(b, "; int _t%dc = _t%d->cls_id;", tro, tro);
+    /* (an exception's own class is the one its name keys to) */
+    if (class_is_exc_subclass(c, ivcid))
+      { char xp[24]; snprintf(xp, sizeof xp, "_t%d", tro);
+        buf_printf(b, "; int _t%dc = ", tro); emit_exc_user_cls_id(xp, b); buf_puts(b, ";"); }
+    else buf_printf(b, "; int _t%dc = _t%d->cls_id;", tro, tro);
     if (reads) buf_printf(b, " SP_GC_ROOT(_t%d);", tro);
     buf_printf(b, " sp_PolyArray *_t%d = sp_PolyArray_new(); SP_GC_ROOT(_t%d); switch (_t%dc) {", tia, tia, tro);
     char an[32]; snprintf(an, sizeof an, "_t%d", tia);
@@ -3525,7 +3553,7 @@ int emit_object_ivar_list(Compiler *c, int recv, int ivcid, Buf *b) {
   if (tracked || tbl) buf_printf(b, " SP_GC_ROOT(_t%d);", tro);
   buf_printf(b, " sp_PolyArray *_t%d = sp_PolyArray_new(); SP_GC_ROOT(_t%d); ", tia, tia);
   /* a ranked class lists them in the order they were first assigned */
-  int ranked = ivar_ranked(c, ivcid);
+  int ranked = (ivar_order(c, ivcid) == IVAR_ORD_RANKS);
   if (ranked) {
     char ob[32]; snprintf(ob, sizeof ob, "_t%d", tro);
     emit_ivar_order_open(c, ivcid, ob, b);
@@ -3561,7 +3589,12 @@ static void ivar_remove_oint_result(Compiler *c, int id, TyKind t, int tv, Buf *
   else if (id >= 0 && repr_opt_producer(c, id)) buf_printf(b, "_t%d; })", tv);
   else buf_printf(b, "%s(_t%d); })", oint_arg(t), tv);
 }
-void emit_object_ivar_remove(Compiler *c, int id, int recv, TyKind rt, int cid, const char *sym, Buf *b) {
+/* (the receiver is node recv, or with `held` the C pointer text of one a
+   poly arm already holds) */
+static void ivar_remove_recv(Compiler *c, int recv, const char *held, Buf *b) {
+  if (held) buf_puts(b, held); else emit_expr(c, recv, b);
+}
+void emit_object_ivar_remove(Compiler *c, int id, int recv, const char *held, TyKind rt, int cid, const char *sym, Buf *b) {
   int val = comp_ty_value_obj(c, rt);
   int kind = val ? 2 : ivar_set_kind(c, cid, sym);
   int iv = comp_ivar_index(&c->classes[cid], sym);
@@ -3573,12 +3606,12 @@ void emit_object_ivar_remove(Compiler *c, int id, int recv, TyKind rt, int cid, 
       int to = ++g_tmp, tv = ++g_tmp;
       char objp[40]; snprintf(objp, sizeof objp, "_t%d->", to);
       char bt[320]; ivar_nilbit_test(c, cid, iv, objp, bt, sizeof bt);
-      buf_printf(b, "({ sp_%s *_t%d = ", c->classes[cid].c_name, to); emit_expr(c, recv, b);
+      buf_printf(b, "({ sp_%s *_t%d = ", c->classes[cid].c_name, to); ivar_remove_recv(c, recv, held, b);
       buf_printf(b, "; %s _t%d = ((%s){ _t%d->iv_%s, (%s) != 0 }); ", oint_ctype(t), tv, oint_ctype(t), to, iv_c(sym + 1), bt);
       ivar_remove_oint_result(c, id, t, tv, b);
       return;
     }
-    buf_puts(b, "("); emit_expr(c, recv, b);
+    buf_puts(b, "("); ivar_remove_recv(c, recv, held, b);
     buf_printf(b, ")%siv_%s", val ? "." : "->", iv_c(sym + 1));
     return;
   }
@@ -3587,7 +3620,7 @@ void emit_object_ivar_remove(Compiler *c, int id, int recv, TyKind rt, int cid, 
   char obj[32], ex[160], tb[256];
   snprintf(obj, sizeof obj, "_t%d", tr);
   snprintf(ex, sizeof ex, "_t%d->iv_%s", tr, iv_c(sym + 1));
-  buf_printf(b, "({ sp_%s *_t%d = ", c->classes[cid].c_name, tr); emit_expr(c, recv, b); buf_puts(b, "; ");
+  buf_printf(b, "({ sp_%s *_t%d = ", c->classes[cid].c_name, tr); ivar_remove_recv(c, recv, held, b); buf_puts(b, "; ");
   emit_frozen_obj_guard(c, cid, obj, b);
   buf_printf(b, "if (!%s) sp_raise_cls(\"NameError\", \"instance variable %s not defined\"); ",
              ivar_set_test(c, cid, sym, ex, tb, sizeof tb), sym);

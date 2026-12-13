@@ -73,7 +73,7 @@ registry, or stack reification -- none of which exist in a flat compiled binary.
 | `instance_method` of a name that only an include or prepend a class body may not run brings (under a condition, in a rescued `begin` or an iterator's block, or behind a part of its statement that may raise first), with no method of the program's behind the mixin's copy, on the class or a class below it: where a builtin's method answers behind it (`to_s`, `inspect`), or, in a program that binds an UnboundMethod held in a value that may also be of another kind (`u = (K.instance_method(:m) rescue nil); u.bind(o)`, a nullable variable, an Array's element, a method's answer), or that asks a class's ancestry that such a mixin changes (`ancestors`, `included_modules`, or the mixin's module named other than in a mixin: `K.include?(M)`, `is_a?(M)`, `M === o`) where one such mixin, of the class's chain or of any module, is one the ancestry cannot tell by a cell (one of a builtin class's reopening, one the record does not place, one outside the statement list it runs in) | refused at compile time | the method is there where the mixin ran, and the capture answers so, but a builtin's method behind the copy has no arm of its own in the capture, and `bind` and `bind_call` on an UnboundMethod held with another kind of value raise NoMethodError. An include or prepend of a class's or a module's body that may not run where its statement does (under a run-time condition, in a rescued `begin`, a loop or an iterator's block) is in the ancestry once it ran, by a cell its statement sets (`include?`, `ancestors`, `included_modules`, `is_a?`, `===`, `<`), with the modules it brings, also in the classes that mix such a module in; any other such mixin answers as if it had not run, so its ancestry stays refused here. A capture bound directly (`K.instance_method(:m).bind_call(o)`) or through a variable of UnboundMethods alone works, and so does one where a method behind the mixin's copy answers the name |
 | `source_location` of a Method of a name that only an include or prepend that may not run brings (under a condition in a class body, or in a reopening that may not run), where a builtin's method answers it until the mixin runs: for a class body's mixin always (`K.new.method(:to_s)` with `include M if cond`), and for a reopening's where CRuby writes the builtin in Ruby (`tap`) | refused at compile time | the Method is the builtin's where the mixin has not run. A reopening's answers `nil` where CRuby writes the builtin in C, but CRuby gives an `<internal:...>` pair for one it writes in Ruby, whose line no fact tells. A class body's stays refused as before: its `super_method` and `inspect` would answer as a builtin's Method's do, which is not CRuby's. Its `owner` is the builtin's, and its `call`, `name` and `arity` work |
 | A send whose name the run gives (`o.send(n, ...)`) that names `send`, `__send__` or `public_send`, in a program where a class's send, `__send__` or `public_send` comes from an include or prepend that may not run | `NotImplementedError` where it runs, with a compile-time warning | the run-time-name send dispatches over the names the program spells or defines, never the three sends; elsewhere it raises `NoMethodError` for them. A literal name (`o.send(:send, :class)`) answers |
-| `respond_to?`, `method_defined?` and its kin, `instance_method`, `method`, `public_method` naming a method that one `def` defines under an `if` or `unless` only the run time decides (`if ENV["X"]; def m ... end; end`), also in a `Class.new`, `Struct.new` or `Data.define` block, or that a `define_method` defines in a `Struct.new` or `Data.define` block in code that may not run, or naming a method only the run time knows, and `instance_methods` / `methods` and their kin on a receiver whose class, or a class above it, has such a def, or in a program with one at the top level, in Object or BasicObject, or in a module | refused at compile time | the method is called only when its branch ran (otherwise NoMethodError, as in CRuby), but its name answers from the start, so these would say true where CRuby says false when the branch did not run. For a method defined in code that may not run (an iterator's block, a `case`, a `rescue`) or by several versions, they answer as if a version had run. A block that never runs defines nothing, as in CRuby: the block a call on self in a class or module body (a statement of the body, under a condition or in an expression there) hands to one of the class's own class methods (its own, an extended module's, a superclass's), where no method the program defines by that name uses its block and the program takes the name away nowhere (`class_methods do ... end` under `def class_methods(&block) = nil`). A call of a method only such a block would have defined is then a call of a method the program defines nowhere, refused at compile time where it [cannot exist](#a-call-that-cannot-exist-is-refused-at-compile-time-not-raised-at-run-time). Other blocks that never run still answer as if they had: one handed over in a loop, an iterator's block or a `begin` with `rescue` clauses, in a `class << self` body or a `Struct.new` block, on another receiver or to a top-level method, by a name a builtin runs its block by (`loop`, `each`, `tap`, `class_eval`, `define_method`), or to a method that tests its block parameter or keeps the block without calling it. A `class_eval`, `class_exec`, `module_eval` or `module_exec` with a literal block and no argument is read as the defs it holds, under the conditions around its call, as a def directly under them is |
+| `respond_to?`, `method_defined?` and its kin, `instance_method`, `method`, `public_method` naming a method that one `def` defines under an `if` or `unless` only the run time decides (`if ENV["X"]; def m ... end; end`), also in a `Class.new`, `Struct.new` or `Data.define` block, or that a `define_method` defines in a `Struct.new` or `Data.define` block in code that may not run, or naming a method only the run time knows, and `instance_methods` / `methods` and their kin on a receiver whose class, or a class above it, has such a def, or in a program with one at the top level, in Object or BasicObject, or in a module | refused at compile time | the method is called only when its branch ran (otherwise NoMethodError, as in CRuby), but its name answers from the start, so these would say true where CRuby says false when the branch did not run. For a method defined in code that may not run (an iterator's block, a `case`, a `rescue`) or by several versions, they answer as if a version had run. On main, a receiverless `respond_to?` of a literal name and flag, and a `defined?` of a bare call, answer whether a top-level def (of any visibility) or a `def self.m` in an expression the run may skip (`ARGV.empty? && (def m = 1)`) has run, from its version cell; in a top-level method's body, on another receiver, and where a `respond_to_missing?` or `respond_to?` of the program's answers on main, they still answer as if it had. A block that never runs defines nothing, as in CRuby: the block a call on self in a class or module body (a statement of the body, under a condition or in an expression there) hands to one of the class's own class methods (its own, an extended module's, a superclass's), where no method the program defines by that name uses its block and the program takes the name away nowhere (`class_methods do ... end` under `def class_methods(&block) = nil`). A call of a method only such a block would have defined is then a call of a method the program defines nowhere, refused at compile time where it [cannot exist](#a-call-that-cannot-exist-is-refused-at-compile-time-not-raised-at-run-time). Other blocks that never run still answer as if they had: one handed over in a loop, an iterator's block or a `begin` with `rescue` clauses, in a `class << self` body or a `Struct.new` block, on another receiver or to a top-level method, by a name a builtin runs its block by (`loop`, `each`, `tap`, `class_eval`, `define_method`), or to a method that tests its block parameter or keeps the block without calling it. A `class_eval`, `class_exec`, `module_eval` or `module_exec` with a literal block and no argument is read as the defs it holds, under the conditions around its call, as a def directly under them is |
 | A `def to_ary` in a reopened builtin class (`class String`, `class Integer`) under an `if` or `unless` only the run time decides (`unless ARGV.any?; class String; def to_ary = [self, 2]; end; end`) | refused at compile time | the implicit conversions (a block's `\|x, y\|` destructuring) would not call it, answering as if the branch had not run. Define it unconditionally |
 | An `include` or `extend` of a builtin module (`Comparable`, `Enumerable`, `Kernel`) in a class or module body under an `if` or `unless` only the run time decides (`include Comparable if ARGV.empty?`), where the ancestry does not hold the module already as far as the class records tell | refused at compile time | the ancestry (`include?`, `is_a?`) and the module's methods (`==` through `<=>`, `clamp`) would answer as if it had not run. Include or extend it unconditionally. Where the ancestry holds the module already the mixin changes nothing, so it is allowed: Kernel in a class under Object, a module a superclass includes, Enumerable in an Array or Hash subclass, and for an `extend` the singleton side (Kernel always). `include ::Kernel if c` in a class under BasicObject is refused, since Kernel is not in its ancestry. An include of a module of the program under such a condition is told by a cell its statement sets |
 | An implicit conversion of a value of a builtin class whose conversion hook (`to_a`, `to_ary`, `to_str`, `to_hash`, `to_proc`) the program redefines in a reopening of the class, or of Object, Kernel or BasicObject: a splat (`[*5]` with `Integer#to_a`), a multiple assignment's or a block's destructuring (`a, b = 1.5`, `map { \|a, b\| }` with `Float#to_ary`), a `&` (`&:sym` with `Symbol#to_proc`), a `**` (with `Range#to_hash`), a String's `+` (with `Integer#to_str`) and an argument the other String methods and `File.join`, `File.basename`, `Regexp.escape`, `Regexp.union`, `String.new`, `String()` or an element `Array#join` convert to a String (`s.include?(5)`, `File.join("a", :b)`), also on a boxed value where the program redefines the hook for such a class (at a `&`, for any builtin class: a boxed operand is converted through no `to_proc` of the program's, Integer's and String's included) | refused at compile time, at the conversion | the conversion would not call the program's method, answering as if it were not there. Call the hook explicitly there (`[*5.to_a]`). Defining the hook, calling it, `respond_to?`, `Kernel#String` and a `&` of a program's object through `Object#to_proc` are not refused, and neither are the pairs the conversions do call: String's `to_ary`, `to_str` and `to_proc`, Integer's and Float's `to_proc`, Array's `to_a`, `to_ary` and `to_proc`, Hash's `to_a` and `to_hash`, NilClass's `to_a` and `to_hash`. Of those, `<<` and `concat` append an Integer as its codepoint, `String()` calls a Symbol's `to_str` and `Regexp.escape` takes its name, as in CRuby, and interpolation and `format` call `to_s`. `==` and `===` with an Array or a Symbol answer right (false, as their own `==` does) and are not refused |
@@ -506,12 +506,12 @@ Limited today, but additively fixable; listed roughly easiest-first.
 | SIGINT / SIGTERM with no `trap` | a program that starts no thread raises `Interrupt` (`#signo` 2) / `SignalException` (`#signo` 15) in the main thread, as CRuby does, so `rescue` and `ensure` run; unrescued, it flushes its output and ends by the signal (a parent reads 130). The raise lands between statements, never inside the allocator, the collector or stdio: in a blocking read, wait or sleep at once, elsewhere at the next method on a call cycle or loop back-edge. A loop that counts to a known bound inside another loop, or a builtin iterator such as `map` or `select`, runs to its end first, unless its pass reads what a String holds (a `length`, a `count`, a `split`, ...), which takes it at that pass, and one that counts over a body that runs no code takes it ahead of its next run of up to 1024 passes. A program that starts a thread keeps the system default: the process ends at once, with no `rescue` or `ensure` | deliver the raise to the main Ruby thread through the scheduler, whichever OS thread the signal reaches |
 | `class Thread` / `class Fiber` reopenings, `Thread.attr_accessor :x` / `Fiber.attr_accessor :x` (activesupport's IsolatedExecutionState) | supported | a reopening's instance methods take the runtime handle as self (a yielding one, or one a module it mixes in defines, is called through its proc form with the call's block, as a String reopening's is), and `Thread.current` / `Fiber.current` reach them (also through a class value or a class held in a poly slot). A thread's attribute lives in its thread-local table under a private key; a fiber's in a table of the fiber's own that a new fiber does not inherit (an attribute on a fresh fiber is nil). An instance variable of a reopening's instance method, or of a module only Fiber (or only Thread) includes or prepends, lives in that same store under the attribute's key, so `@x` and an `attr_accessor :x` there agree (fiber-annotation's `Fiber::Annotation`); an `initialize` a module prepended onto Fiber defines runs on each new fiber before its body can start, and its one `super(**opts, &block)` applies the keywords Fiber.new takes (`blocking:`, `storage:`; another raises ArgumentError as in CRuby), where the super names its keywords as a keyword hash and hands on the method's own block; one in a block that runs with another self, or in a module also mixed in elsewhere, is not rewritten. `thread_variable_get` / `_set` / `?` share the store `Thread#[]` / `[]=` / `key?` keep: one table per thread for both, where CRuby's `[]` is fiber-local |
 | `Thread` real parallelism | implemented as a true M:N runtime (no GVL): N OS workers (`min(online cores, SPINEL_WORKERS)`) run green threads in parallel over a stop-the-world GC, with real `Mutex`/`Queue`/`SizedQueue`/`ConditionVariable`. A monitor thread timeslices CPU-bound threads (~10ms quantum) so a thread looping without yielding cannot starve its siblings (it signals the worker with `SIGURG`, overridable via `SPINEL_PREEMPT_SIGNAL`). The single-threaded archive is unchanged (a non-`Thread` program is byte-identical) | the N workers run per-worker run queues with work stealing, and `Kernel#sleep` and blocking I/O are scheduler-aware (a sleeping / I/O-blocked thread frees its OS worker). preemption is taken at safepoint polls (loop back-edges), so a thread spending a long time inside a single runtime call with no poll yields only when that call returns, and a nested `while i < a.length` loop that stores no element yields at its enclosing loop's back-edge, up to one pass over the array late, as a builtin iterator such as `map` yields when it returns (a pass that reads what a String holds polls at that pass), and a loop that counts over a body that runs no code yields ahead of its next run of up to 1024 passes; concurrent allocation is thread-safe (heap-lock-protected allocators, atomic heap byte counters, per-worker object pools) but every allocation still crosses one global heap lock; remaining work: fully async (signal-interrupted) preemption of such regions, and per-worker allocation buffers (TLAB) to make allocation-heavy parallel code scale. See [docs/thread.md](thread.md) |
-| `Marshal` of user objects with container-typed ivars | primitives + Array + Hash + Bignum + Complex + Rational + plain user objects work, including cyclic and shared references (`Marshal.dump`/`load`, CRuby 4.8 wire format, byte-compatible for the supported subset); an object whose ivar is a *statically typed* Array/Hash (not a poly ivar) is not yet dumpable | a user object dumps/loads through a compile-time-generated per-class dispatcher. Supported ivar types: scalars (Integer/Float/String/true/false/Symbol/Bignum), `poly` (mixed) ivars, and nested user objects. A typed-container ivar would mismatch the loader's always-poly containers, so such a class raises `TypeError` on dump; value-type and Exception-subclass objects are also out of scope. Complex's components are float-only, so they round-trip as Floats |
+| `Marshal` of user objects | primitives + Array + Hash + Bignum + Complex + Rational + plain user objects work, including cyclic and shared references (`Marshal.dump`/`load`, CRuby 4.8 wire format, byte-compatible for the supported subset) | a user object dumps/loads through a compile-time-generated per-class dispatcher. Supported ivar types: scalars (Integer/Float/String/true/false/Symbol/Bignum), `poly` (mixed) ivars, nested user objects, and Arrays and Hashes of any element kind. An ivar typed as an Array or Hash of one element kind loads as a copy of the loaded container (one copy, shared by every such ivar that held it); a container one of those ivars and also an untyped ivar or an element held is a `TypeError` on load, as the two would come back as two objects; value-type objects are out of scope. Complex's components are float-only, so they round-trip as Floats |
 | Mixin lifecycle hooks (`def self.included(base)` / `def self.extended(base)` with one required parameter) | fired for `include M` in a class body and `extend M` in a class or module body, with a literal module name | the compiler splices the hook body after the declaration and substitutes the receiving class/module for `base`; this is static expansion, not general runtime hook dispatch. A hook body with a `return` of its own (not one in a `def`, a lambda or a `define_method` block) is not spliced: the declaration calls `M.__send__(:included, self)` (or `:extended`), so `base` is a value there and a call that shapes it (`base.attr_accessor`, `base.extend`, `base.class_eval`) is refused |
 | Inheritance lifecycle hook (`def self.inherited(sub)`, `def inherited` in `class << self`, or `def inherited` in a module the class extends) | fired once per subclass, before its body runs, for `class A < Base` with a constant superclass (one built by `Struct.new(...) do ... end` too), through the nearest ancestor that defines it (a private hook too), with the hook the superclass has where the class is made: a class made before the hook is defined (or before the module that brings it is extended), or after the hook was removed, fires nothing, as in CRuby, and a later reopening of a class fires nothing. A hook under a run-time condition, or one a class method defines, fires once its branch or that method has run | the compiler places `Base.__send__(:inherited, self)` first in the subclass's body; this is static expansion, not runtime hook dispatch. `X = Class.new(Base) do ... end` fires it before the block runs, with the class not yet named, as CRuby does; a superclass held in a variable, and a module extended through anything but a constant, do not fire it. When a hook comes from modules extended at different points, a class made between them calls the hook of the module extended last as well (calls are bound to the chain the program ends with) |
 | Method lifecycle hooks (`def self.method_added(name)`, `singleton_method_added`, `method_undefined` and `singleton_method_removed`, in the class, its singleton class or a module it extends) | fired where CRuby fires them, for the class or module whose body adds, undefines or removes the method: a `def`, `attr_*`, `define_method`, `alias` and `alias_method`, `module_function`, a `def` given to `private` and `undef` / `undef_method`, in a class or module body or in a `class << X` body (the hook is called on the class), and `remove_method` in a `class << X` body (`singleton_method_removed`), and a visibility word that gives the class an entry of its own for an inherited method and changes its visibility, with the hook the class has at that point (a def before the hook is defined, or after it was removed, fires nothing) | the compiler places the call after the statement that adds the method in the class's body; this is static expansion, not runtime hook dispatch. A `def self.m` in a class method's body, or a `def K.m` in a method body, a lambda or a proc, fires `singleton_method_added` each time it runs, with the hook the class has then. That holds for a def the record can follow as a version of its class (docs/internals/load-model.md, "Versions bodies make"): a def of a name the program also makes a non-public entry of, in any class, or names in a visibility word, fires none. A method added from a method body in another way (a `def m`, a def in a `class << self` there, a def in a block an iterator runs, or one whose value the body keeps: `x = def self.m`), from a `define_method` of a computed name, or by `class_eval` in a frame of its own (a top-level `K.class_eval do ... end`) does not fire it; `remove_method` of an instance method is refused, except where a method of the program's of that name (an unrelated class's `def remove_method`) makes the call compile: `method_removed` then fires and the removal has no effect |
 | Methods added to `Class` (`class Class; include M; end`, `Class.class_eval { include M }`, a `def` in either) | a class method of every class: `Klass.m`, `String.m`, and a bare `m` in any class body. Refused at compile time, naming the line: `Class.class_eval` anywhere but a top-level statement, and `class Class < ...`. On a builtin class a class-level `@ivar` of such a method is one slot shared by every builtin class | a nested or conditional addition would need the methods to exist only once it has run; a builtin class has no class-ivar storage of its own |
-| External `Enumerator` -- `.each` with no block is only an Enumerator on `Array` / `Range`, not on an arbitrary user method | mostly supported | `Array#each` / `Range#each`, and `Integer#times` / `#upto` / `#downto`, with no block return a working external Enumerator (`#next` / `#peek` / `#rewind` / `#size`, `loop` stops on `StopIteration`). `Enumerator.new { \|y\| ... }` is a fiber-backed generator (`y << v`, `y.yield(v)`, and the bare `y.yield v` without parentheses, plus `#next` / `#peek` / `#rewind` / `#take` / `#first`, infinite generators work). `Enumerator::Lazy` over an int range (incl. endless) or int array fuses map/select/reject/filter/take_while chains terminated by `first(n)` / `to_a` / `force`; the chain may be held in a local or answered by a method with no parameters. One answered by a method with parameters, or held in an instance, class or global variable, is refused at compile time; one held in a constant compiles and raises NameError where the constant is read. Written with `&.` at every link from `lazy` to that terminal (`v&.lazy&.map { }&.first(2)`), the chain answers nil where `v` is nil and is fused otherwise, also with the `lazy` held in a local (`m = v&.lazy; m&.map { }&.first(2)`) or a link in parentheses. With a plain `.` after a `&.`, the nil test stays at each `&.`: forced by `.to_a` or `.force` (`v&.lazy&.select { }.to_a`) the chain answers for a value that is not nil, but on nil raises NoMethodError for `lazy`, where CRuby answers nil's `to_a` (`[]`) or raises for `force`; forced by `.first` or `.each { }` (`v&.lazy&.map { }.first(2)`) it raises NoMethodError for `lazy` on a value that is not nil; with the `.` right after `&.lazy` (`v&.lazy.map { }&.first(2)`) its NoMethodError on nil names `lazy` instead of the next call, and with a second `&.` stage after it the program fails to compile. A `v&.lazy` used on its own has no value: `v&.lazy&.class`, or `v&.lazy` returned from a method and forced by its caller, raises NoMethodError for `lazy` on a value that is not nil, and `(v&.lazy).class` answers `Enumerator::Lazy` for nil. Forced through `&.` by a call that is not one of those terminals, `&.size` fails to compile, and `&.each { }` or `&.eager` raises NoMethodError for `lazy` on a value that is not nil. A `v&.lazy&.map { }` held in a local and forced through `&.` (`l&.first(2)`, `l&.to_a`) answers nil for a value that is not nil; one ending in a `select` is fused. Chained block→`.to_a` forms (`each_slice(n).to_a`, `filter_map`, `map{}.to_a`) also work. A block-form Enumerable call other than `each` on an Enumerator (`e.map { }`, `e.select { }`) reads every element before the block runs, where CRuby interleaves them: a block that reads what the Enumerator walks (`f.getc` beside `f.each_char.map { }`) finds it already read, and a generator's code between two yields runs before the first block call. `e.each { }` and `next` read one element at a time, as in CRuby. |
+| External `Enumerator` -- `.each` with no block is only an Enumerator on `Array` / `Range`, not on an arbitrary user method | mostly supported | `Array#each` / `Range#each`, and `Integer#times` / `#upto` / `#downto`, with no block return a working external Enumerator (`#next` / `#peek` / `#rewind` / `#size`, `loop` stops on `StopIteration`). `Enumerator.new { \|y\| ... }` is a fiber-backed generator (`y << v`, `y.yield(v)`, and the bare `y.yield v` without parentheses, plus `#next` / `#peek` / `#rewind` / `#take` / `#first`, infinite generators work). `Enumerator::Lazy` over an int range (incl. endless) or int array fuses map/select/reject/filter/take_while chains terminated by `first(n)` / `to_a` / `force`, or by `each { }` / `each_with_index { }` after a stage; forced by another call written on the chain (`each_slice(n) { }`, `each_with_object`), it is refused at compile time. The chain may be held in a local or answered by a method with no parameters. One answered by a method with parameters, or held in an instance, class or global variable, is refused at compile time; one held in a constant compiles and raises NameError where the constant is read. Written with `&.` at every link from `lazy` to that terminal (`v&.lazy&.map { }&.first(2)`), the chain answers nil where `v` is nil and is fused otherwise, also with the `lazy` held in a local (`m = v&.lazy; m&.map { }&.first(2)`) or a link in parentheses. With a plain `.` after a `&.`, the nil test stays at each `&.`: forced by `.to_a` or `.force` (`v&.lazy&.select { }.to_a`) the chain answers for a value that is not nil, but on nil raises NoMethodError for `lazy`, where CRuby answers nil's `to_a` (`[]`) or raises for `force`; forced by `.first` or `.each { }` (`v&.lazy&.map { }.first(2)`) it raises NoMethodError for `lazy` on a value that is not nil; with the `.` right after `&.lazy` (`v&.lazy.map { }&.first(2)`) its NoMethodError on nil names `lazy` instead of the next call, and with a second `&.` stage after it the program fails to compile. A `v&.lazy` used on its own has no value: `v&.lazy&.class`, or `v&.lazy` returned from a method and forced by its caller, raises NoMethodError for `lazy` on a value that is not nil, and `(v&.lazy).class` answers `Enumerator::Lazy` for nil. Forced through `&.` by a call that is not one of those terminals, `&.size` fails to compile, and `&.each { }` or `&.eager` raises NoMethodError for `lazy` on a value that is not nil. A `v&.lazy&.map { }` held in a local and forced through `&.` (`l&.first(2)`, `l&.to_a`) answers nil for a value that is not nil; one ending in a `select` is fused. Chained block→`.to_a` forms (`each_slice(n).to_a`, `filter_map`, `map{}.to_a`) also work. A block-form Enumerable call other than `each` on an Enumerator (`e.map { }`, `e.select { }`) reads every element before the block runs, where CRuby interleaves them: a block that reads what the Enumerator walks (`f.getc` beside `f.each_char.map { }`) finds it already read, and a generator's code between two yields runs before the first block call. `e.each { }` and `next` read one element at a time, as in CRuby. |
 | `each_with_index(*args)` with no block, given a splat that is not empty | `ArgumentError` (`wrong number of arguments (given N, expected 0)`) at the call | CRuby answers an Enumerator and raises the same error only once that Enumerator is iterated. Spinel builds the Enumerator from the elements, so the error comes at the call. An empty splat (the usual `def each_with_index(*args, &b) = @a.each_with_index(*args, &b)`) answers the Enumerator as CRuby does, and every other iterator that takes no argument raises at the call in CRuby as well |
 | A method defined again by a later `def` (`class B; def get = 1; end; ...; class B; def get = 2; end`, at the top level, or a module's own `def self.m`) | a call the program makes as it loads (a top-level statement, a class or module body, a required file's top level, a block run there at once) reaches the definition in effect where it runs, on any receiver: a subclass's call before the subclass overrides the method reaches the superclass's, and one after a module is prepended reaches the module's. An alias made between the two names the earlier definition. The earlier definition's own body, which runs only before the next `def`, reaches the definitions in effect there, unless the program names the method by a Symbol or a String or computes a method name (then its receiverless calls of its own name reach that body, and its other calls the last definitions) | any other call in a method body reaches the last definition, whenever it runs: such a body usually runs after the last definition, and which definition is in effect when it runs is a run-time question. A method the language calls for a call (`to_s` for interpolation) is the last definition too, and so is `initialize` for a `new` in a method body of a class with one definition of it; with two or more, a construction runs the one in effect where it runs, BasicObject's before any has: `new`, `send(:new)` and its spellings, `exception`, `raise K` and `raise k` on a Class value, a bare `new` in a class method, `self.class.new`, `super` in a `self.new`, and `Data#with`. A `def initialize` in a class body a lambda or a proc opens, beside another definition, is not one of them: a construction before the other runs no initialize of the program's, even after the lambda ran. Where the definitions take optional parameters, a `raise` or a `super` in `self.new` where the initialize yields (or passes its block on to a super that yields), when it may run before or after the redefinition, is refused at compile time, naming its line |
 | Stored `Array#slice_when` and `Array#chunk_while` Enumerators | A literal block on a statically typed Integer, Float, String or mixed Array runs when the Enumerator is consumed. An internal walk runs the predicate in the caller's fiber. `next` and `peek` run it in the Enumerator's fiber. | Other receiver shapes and `chunk` still materialize their groups eagerly. |
@@ -1686,7 +1686,16 @@ flonum (`-0.0`, a NaN, an infinity, a magnitude past 2**256 or below
 2**-254). Two equal ones are `equal?`, where CRuby answers `false` for two
 separately made objects and `true` for one, and a Hash or a Set under
 `compare_by_identity` keeps two equal such keys made apart as one entry
-(CRuby keeps two). A larger Integer is a Bignum object here as there, and
+(CRuby keeps two). A NaN is so a value too: an Array's `include?`,
+`index`, `rindex`, `count` and `delete`, a Hash key and a Hash's `value?`,
+`key` and `rassoc` find a NaN of the same bits, which finds the one NaN
+object CRuby finds and also a NaN computed apart (`0.0 / 0.0` twice),
+which CRuby misses. `Array#==`, `Array#eql?`, `Hash#==` and `Hash#eql?`
+compare their elements the same way: with one NaN `x` held twice,
+`[x] == [x]` is `true` as in CRuby, and two Arrays holding NaNs computed
+apart are `==` too, where CRuby answers `false`. `Float#==`, `Float#eql?`,
+`===` and `<=>` on a NaN itself answer as CRuby does.
+A larger Integer is a Bignum object here as there, and
 a boxed Rational, Complex, Range or Time keeps its own box, so an identity
 Hash or Set keeps those apart as CRuby does. Every other value's identity
 is CRuby's: an object of the program's, an Array, a Hash, a String (a
@@ -1735,6 +1744,16 @@ match, and a `nil` there would be a wrong answer whenever the match lay past
 it. The step ceiling (`MRB_REGEXP_STEP_LIMIT`) bounds the catastrophic shapes
 the same way, so `("a" * 40 + "!") =~ /(a*)*b\1/` raises in milliseconds
 rather than running for years.
+
+**A counted repeat is its copies.** `X{2}` is `XX` and `X{1,2}` is
+`X(?:X)?`, whatever `X` is. CRuby's Onigmo lays a larger body out as a
+counted loop that an empty iteration leaves at once, so where `X` can match
+empty CRuby's answer follows the size of `X`: `/(|a){2}b/` leaves `"a"` in the
+group against `"ab"` in both, and with an unused sixty-character alternative
+added to the group CRuby leaves `""`. `/(?:(?:|a)*?b*){1,2}b/` matches `"ab"`
+of `"abab"` here, as CRuby's own `/(?:(?:|a)*?b*)(?:(?:|a)*?b*)?b/` does,
+where CRuby matches all four. Matching it exactly would need Onigmo's
+bytecode-size threshold, which CRuby 3.2 and 4.0 already draw differently.
 
 **A POSIX bracket and a word boundary read Unicode above ASCII.**
 `[[:alpha:]]` and its ten siblings hold what CRuby's brackets hold in every
@@ -2201,10 +2220,11 @@ p Bar.new(nil).has?               # nil
 
 The flag cannot follow an ivar that a writer reached by name
 (`send(:x=, v)`) or a bitwise op-write through a writer (`o.x |= v`) assigns, or that a class whose ivars
-the compiler writes itself holds; nor any ivar once the program calls
-`instance_variable_set` with a computed name. Such an ivar, and one whose reads reach it only
-through a boxed value the analysis cannot bound, is reported as assigned
-from the start, as before.
+the compiler writes itself holds; nor any ivar once an `instance_variable_set` call with a computed
+name can reach a method of the program's own with that name (which may write anything). Such an
+ivar, and one whose reads reach it only through a boxed value the analysis cannot bound, is
+reported as assigned from the start, as before. A computed `instance_variable_set` that reaches
+no such method marks the ivar it names.
 
 A multiple assignment, and a `for` loop with several indexes, marks its
 ivar targets assigned after the last target is written. When a later
@@ -2212,31 +2232,54 @@ target's writer raises (`@x, o.v = 1, 2` with a raising `v=`), `@x`
 holds its value but `defined?(@x)` still answers nil.
 
 CRuby lists an object's ivars in the order they were first assigned, which
-differs between the objects of a class that assigns some of them on some
-paths only. In a class such a read reaches, whose ivars `initialize` does
-not all assign unconditionally, every ivar keeps beside it the rank of its
-first assignment (a store to an assigned ivar keeps its rank, a removal
-clears it and a later assignment ranks it last), and `instance_variables`,
-the default `inspect` and `Marshal.dump` list by it; `dup` and `clone` copy
-the ranks and `Marshal.load` assigns in the order the stream gives.
-
-A class whose `initialize` assigns every ivar unconditionally lists them in
-the order it does (a `super` standing for the parent's own, or for an included
-module's `initialize` where the class has one), provided nothing before the
-last of those assignments could assign an ivar first: the statements up to it
-must be plain ivar assignments, multiple assignments or a `super` without a
-block, whose values and arguments (and the defaults of the optional parameters
-and keywords) call nothing of the object's own (no call on self or without a
-receiver, no block, `yield`, `super` or ivar write), and not inside a `begin`
-with a `rescue` or `ensure`. This order also applies to exception classes and
-value types, which the ranking leaves out. Otherwise, for a class with an ivar
-the flag cannot follow, for a Struct, and in a program that calls `allocate` or
-`Marshal.load` (their objects run no `initialize`), the ivars list in the order
-the class lays them out, which differs from CRuby's when a method names one
-before `initialize` assigns it, `initialize` calls a method that assigns one,
-or it assigns one conditionally first. A listing through a receiver typed as a
-class whose subclasses list other ivars, or the same in another order, lists
-as the object's own class does.
+differs between the objects of a class when its `initialize` has more than one
+version (a reopening, a `class_eval`, a module's) or assigns some ivars on some
+paths only. A listing of a class (`instance_variables`, the default `inspect`,
+`Marshal.dump`, `dup`, `clone`) has one of two answers. The order is proven
+where one `initialize` assigns every ivar unconditionally, or every version a
+`new` may run assigns them in the same order (a `super` standing for the
+parent's own, or for an included module's `initialize` where the class has
+one), provided nothing before the last of those assignments could assign an
+ivar first and no object of the class is made without `initialize`. A
+statement before it passes when it calls nothing of the object's own and
+writes no ivar: a local assignment, a `puts` or `p` (where the program defines
+no method of that name), an `if` or `case` whose branches write no ivar, a
+`yield` or a block (the caller's code, which cannot reach an object nothing has
+yet handed out); a call without a receiver (other than that print), a call on
+`self`, a `super` and an ivar write anywhere inside it do not. The values and
+arguments (and the defaults of optional parameters and keywords) of the ivar
+writes, multiple assignments and `super`s must call nothing of the object's own
+either. An object made without `initialize` is one of a class named by
+`K.allocate` (and the classes below it), by an `allocate` in a class method
+(the class it runs in), or by a `Marshal.load` of a literal stream (the
+classes it names) or of any stream that is not the program's own
+`Marshal.dump(...)` written in place as the argument (read from a file or held
+in a variable, say: any class), a class with a `marshal_load` or a class
+method `_load` has no proven order when the program loads, and keeps ranks
+only where its own writes need them, as before (the runtime's loader never
+runs the hook, so no order restored from a stream is the hook's); a stream of
+the program's own dump, written in place, lists as the dumped objects did; an
+`allocate` on a class value the program does not name makes every class's.
+Where the order is not proven and a listing (`instance_variables`, `inspect`,
+`p`, a format's `%p`, `Marshal.dump`) reaches the class (where the classes a
+listing reaches cannot be told, a boxed value the analysis cannot trace or a
+method called by a computed name, every class a read of presence reaches
+counts), every ivar of its family keeps beside it the rank of its first
+assignment (a store to an assigned ivar keeps its rank, a removal clears it
+and a later assignment ranks it last), and the listings sort by it; `dup` and
+`clone` copy the ranks and `Marshal.load` assigns in the order the stream
+gives. A class that would be a value type takes the pointer layout then.
+Where no listing reads the order, a class keeps neither. The ivars list in the
+order the class lays them out (which differs from CRuby's when a method names
+one before `initialize` assigns it, `initialize` calls a method that assigns
+one, or it assigns one conditionally first) where the order is not proven, for
+a class with an ivar the flag cannot follow (a computed-name
+`instance_variable_set` that can reach a method of the program's own), and for a Struct. A name a computed
+`instance_variable_set` adds lists after the declared ivars. An exception class keeps ranks
+where its ivars are listed, dumped or reflected; its `inspect` shows none (as
+CRuby's), so an exception that is only inspected keeps none. A listing through a
+receiver typed as a class whose subclasses list other ivars, or the same in
+another order, lists as the object's own class does.
 
 #### `Hash#compare_by_identity`
 
@@ -2359,7 +2402,7 @@ and a block supplied for `yield`:
 | `x = 1` (assignment) | `"assignment"` | `"assignment"` |
 | `yield` | `"yield"` | `"yield"` |
 | `super` in a subclass method with a parent implementation | `"super"` | `nil` |
-| Multi-encoding strings | Strings are UTF-8 or ASCII-8BIT, and one rule says which: a string is ASCII-8BIT when the program ASKED FOR BYTES (`pack`, `String#b`, `Marshal.dump`, `Marshal.load` of a String dumped as ASCII-8BIT, `Random#bytes`, `binread`, `unpack`'s byte directives, the `Base64` decoders, `force_encoding`, `encode` or `encode!` naming it). Everything else is UTF-8, including what CRuby calls US-ASCII (see below). A string carries one bit, not an encoding object; `#length`, `#[]`, `#inspect`, `#encoding` and the comparisons read it. A compiled binary's string paths (indexing, regexp, hashing) assume the two share a byte representation, and that assumption is load-bearing for their performance | write UTF-8; transcode at the boundary before the data enters the program |
+| Multi-encoding strings | Strings are UTF-8 or ASCII-8BIT, and one rule says which: a string is ASCII-8BIT when the program ASKED FOR BYTES (`pack`, `String#b`, `Marshal.dump`, `Marshal.load` of a String dumped as ASCII-8BIT, `Random#bytes`, `Integer#chr` naming it, `binread`, `unpack`'s byte directives, the `Base64` decoders, `force_encoding`, `encode` or `encode!` naming it). Everything else is UTF-8, including what CRuby calls US-ASCII (see below). A string carries one bit, not an encoding object; `#length`, `#[]`, `#inspect`, `#encoding` and the comparisons read it. A compiled binary's string paths (indexing, regexp, hashing) assume the two share a byte representation, and that assumption is load-bearing for their performance | write UTF-8; transcode at the boundary before the data enters the program |
 
 The static instance-variable path can report `"instance-variable"` before a
 write on the particular receiver; see the memoization examples above. A class
@@ -2448,12 +2491,80 @@ is refused because the outer block can run with a different receiver.
 
 #### `autoload`
 
-A registration with a resolved module, constant name, and file loads the
-file when that constant is first referenced. Spinel refuses receiverless
-calls when the receiver's lookup chain may shadow the builtin `autoload`. Definitions on unrelated classes
-and modules do not prevent registration. Constant-table queries such as
-`autoload?`, `const_defined?`, and `constants` are refused in programs
-with autoload registrations.
+CRuby's `autoload` defers a file until its constant is first referenced, so
+that code a program never touches costs no startup time. Spinel compiles
+every file into one binary and has no load time to save, so
+`autoload :X, path` is a `require` of `path`. The call answers `nil`, and
+its receiver and its name are evaluated as written. Where the `require`
+runs is decided when the program is compiled:
+
+- An `autoload` at file level (a statement of the file, or of a class or
+  module body of the file) loads its file just before the first statement
+  after it that reaches `X`, or at the end of the file's body when none
+  does. So a file that registers its autoloads first and defines below
+  them what the autoloaded files build on (a superclass, a module they
+  include) works as in CRuby, and so does a script that uses the constant
+  right after registering it.
+- A statement reaches `X` when it names `X` outside a method body (a class
+  body runs where it stands, so `class Base; include X; end` does), or
+  calls a method whose body names `X`, followed through the calls of the
+  program's own methods. Calls are followed by name: a method of any class
+  with that name counts. A call the compiler cannot follow (a `send` of a
+  computed name, an `eval` of a String, `const_get`) counts as reaching
+  `X`, so the file loads earlier rather than later.
+- A file-level `autoload` under a condition (`autoload :X, path if cond`)
+  loads at the same place, and only when the call ran.
+- An `autoload` in a method body, a block, a lambda or a loop, one whose
+  name is not a literal, one in a file with a top-level `return`, and one
+  whose path does not name one file the compiler reads, loads where the
+  call runs.
+
+This is a deliberate, AOT-specific choice; it differs from CRuby in these
+ways:
+
+- The file's top-level side effects (output, writes to globals, methods it
+  adds to other classes) run at the place above, not at the constant's
+  first reference inside a statement, and they run even when the program
+  never references the constant.
+- A file that the registering file requires, and that uses `X` at its own
+  top level before the registering file reaches the load, finds `X`
+  undefined (NameError); in CRuby the reference loads it. Require such a
+  file after a statement that names `X`, or name `X` before the `require`.
+  The same holds for a use of `X` the compiler does not see behind a call
+  it follows by name only to a builtin method.
+- `autoload?` answers `nil`, before the load as after it.
+- When two `autoload` calls name one file and the file defines only one of
+  the constants, the other name is undefined (`defined?` is `nil`, a read
+  raises NameError). CRuby reads it as `"constant"` until it is first
+  touched.
+- `autoload :X, path` when `X` is already defined loads the file. CRuby
+  loads nothing.
+
+Like a `require`, the path must name a file the compiler can read when it
+compiles. A path that names no file raises LoadError where the `autoload`
+call runs, even when the constant is never referenced. The load is
+Kernel's: a `require` the program redefines is not called for it.
+
+A program may define its own `autoload`. Spinel reads `def autoload` and
+`def self.autoload` from the source and decides each `autoload` call by
+where it stands:
+
+- A `def autoload` whose body calls `super` (the `ActiveSupport::Autoload`
+  shape) wraps the registration. A call it takes loads the file the call
+  names as its second argument; the method's own body does not run. A call
+  that names no path (`autoload :X`, where the method computes the path) is
+  refused.
+- A `def autoload` without `super` is an ordinary method. A call that
+  reaches it runs it and loads nothing.
+- A call that may reach either such a method or the builtin, and that the
+  source does not settle (a mixin under a condition, a class made at run
+  time, an `alias_method`, `define_method`, `undef` or `remove_method`
+  naming `autoload`), is refused.
+
+A method named `autoload` made by a form the source does not spell (a
+`define_method` of a computed name, code in a String given to `eval`,
+`class_eval` or `instance_eval`) is not looked for: the calls are taken as
+the builtin's.
 
 #### Flip-flop operator
 

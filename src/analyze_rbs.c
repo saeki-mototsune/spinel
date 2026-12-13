@@ -204,7 +204,7 @@ static void class_qualified_name(Compiler *c, int ci, char *out, size_t cap) {
   for (int x = ci; x >= 0 && n < (int)(sizeof chain / sizeof chain[0]);
        x = c->classes[x].enclosing_class)
     chain[n++] = x;
-  /* A qualify_colliding_classes-renamed link (`Mod__Leaf`) already embeds its
+  /* A link elab_prov_apply qualified (`Mod__Leaf`) already embeds its
      full enclosing path in its stored name; prepending its enclosers again
      would duplicate the module prefix (`Red::Base::Inner` with a renamed
      `Red__Base` link would reconstruct as `Red_Red__Base_Inner`, which no
@@ -279,7 +279,7 @@ static int seed_class_index(Compiler *c, const char *name) {
     if (sp_streq(qn, buf)) return i;
   }
   /* Last resort: compare with underscore runs collapsed on both sides.
-     qualify_colliding_classes renames a colliding leaf to the `Mod__Leaf`
+     elab_prov_apply renames a colliding leaf to the `Mod__Leaf`
      (double-underscore) form -- stored as the class's own name, with the
      enclosing-module link intact -- while the extractor's path join is a
      single underscore (`Mod_Leaf`), so no exact form above can match and
@@ -1391,10 +1391,12 @@ void apply_inline_rbs(Compiler *c) {
           free(pcopy);
           seed_module_function_copies(c, ms, ret, params, where, head, 0);
           seed_mixin_copies(c, ms, ret, params, where, head, 0);
-          /* and the module's own class-side copy, from `extend self` */
+          /* and the module's own class-side copy, from `extend self` (a
+             scope of another name made from the def, the `__to_enum_m`
+             generator of a `to_enum(:m)`, answers what its own body does) */
           for (int si = 1; si < c->nscopes; si++) {
             Scope *s = &c->scopes[si];
-            if (s == ms || s->def_node != id || s->class_id != ms->class_id) continue;
+            if (s == ms || s->def_node != id || s->class_id != ms->class_id || !sp_streq(s->name, ms->name)) continue;
             pcopy = params ? sp_xstrdup(params) : NULL;
             seed_method(c, s, method_in_override_family(c, ms->class_id, ms->name, ms->is_cmethod) ? NULL : ret,
                         pcopy, where, head, 0, 0);
@@ -3046,10 +3048,7 @@ int reassert_rbs_param_seeds(Compiler *c) {
       LocalVar *lv = &sc->locals[i];
       if (!lv->is_param || !lv->rbs_seeded) continue;
       if (lv->rbs_type == TY_UNKNOWN || lv->type == lv->rbs_type) continue;
-      /* a String the share rule made the handle (share_default_apply): the
-         same Ruby type in its shared C form */
-      if (lv->rbs_type == TY_STRING && lv->type == TY_STRING) continue;
-      /* and a String Hash whose Strings it shares, boxed as their handles */
+      /* a String Hash whose Strings it shares, boxed as their handles */
       if (lv->rbs_type == TY_STR_STR_HASH && lv->type == TY_STR_POLY_HASH) continue;
       lv_set_type(lv, lv->rbs_type);
       changed = 1;

@@ -1093,7 +1093,8 @@ sp_bool sp_exc_has_acc(sp_Exception *e, const char *acc) {
     return sp_exc_cls_matches(c, "NameError") || sp_exc_cls_matches(c, "KeyError") ||
            sp_exc_cls_matches(c, "FrozenError");
   static const char *const OWN[][2] = {
-    {"key", "KeyError"}, {"args", "NoMethodError"}, {"private_call?", "NoMethodError"},
+    {"key", "KeyError"}, {"key", "NoMatchingPatternKeyError"}, {"matchee", "NoMatchingPatternKeyError"},
+    {"args", "NoMethodError"}, {"private_call?", "NoMethodError"},
     {"reason", "LocalJumpError"}, {"exit_value", "LocalJumpError"},
     {"tag", "UncaughtThrowError"}, {"value", "UncaughtThrowError"},
     {"status", "SystemExit"}, {"success?", "SystemExit"},
@@ -1101,9 +1102,22 @@ sp_bool sp_exc_has_acc(sp_Exception *e, const char *acc) {
     {"name", "NameError"}, {"errno", "SystemCallError"}, {"result", "StopIteration"},
     {"error_code", "Socket::ResolutionError"},
     {"line", "JSON::ParserError"}, {"column", "JSON::ParserError"},
+    {"path", "LoadError"}, {"path", "SyntaxError"},
+    {"error_char", "Encoding::UndefinedConversionError"},
+    {"error_bytes", "Encoding::InvalidByteSequenceError"},
+    {"readagain_bytes", "Encoding::InvalidByteSequenceError"},
+    {"incomplete_input?", "Encoding::InvalidByteSequenceError"},
+    {"source_encoding_name", "Encoding::UndefinedConversionError"},
+    {"source_encoding_name", "Encoding::InvalidByteSequenceError"},
+    {"destination_encoding_name", "Encoding::UndefinedConversionError"},
+    {"destination_encoding_name", "Encoding::InvalidByteSequenceError"},
+    {"source_encoding", "Encoding::UndefinedConversionError"},
+    {"source_encoding", "Encoding::InvalidByteSequenceError"},
+    {"destination_encoding", "Encoding::UndefinedConversionError"},
+    {"destination_encoding", "Encoding::InvalidByteSequenceError"},
   };
   for (size_t i = 0; i < sizeof OWN / sizeof OWN[0]; i++)
-    if (!strcmp(acc, OWN[i][0])) return sp_exc_cls_matches(c, OWN[i][1]);
+    if (!strcmp(acc, OWN[i][0]) && sp_exc_cls_matches(c, OWN[i][1])) return 1;
   return 0;
 }
 /* NameError#name (NoMethodError inherits it): the carried missing name.
@@ -1118,11 +1132,19 @@ sp_RbVal sp_exc_name_acc(sp_Exception *e) {SP_GC_ROOT(e);
    union-typed local): unbox and delegate; a non-exception value is CRuby's
    NoMethodError (#3120, #3122). */
 sp_RbVal sp_exc_key_acc(sp_Exception *e) {SP_GC_ROOT(e);
-  sp_exc_acc_gate(e, SP_BCLS_KEYERROR, "KeyError", "key");
+  if (!(e && sp_exc_is_cls(e, SP_BCLS_NOMATCHINGPATTERNKEYERROR, "NoMatchingPatternKeyError")))
+    sp_exc_acc_gate(e, SP_BCLS_KEYERROR, "KeyError", "key");
   /* KeyError.new("m") records no key, and CRuby raises rather than
      answering nil -- nil is a legal key (#3030) */
   if (e && !e->has_key) sp_raise_cls("ArgumentError", "no key is available");
   return e->xkey;
+}
+/* NoMatchingPatternKeyError#matchee: the hash the missing key was looked
+   up in, kept where a KeyError keeps its receiver */
+sp_RbVal sp_exc_matchee_acc(sp_Exception *e) {SP_GC_ROOT(e);
+  sp_exc_acc_gate(e, SP_BCLS_NOMATCHINGPATTERNKEYERROR, "NoMatchingPatternKeyError", "matchee");
+  if (e && !e->has_recv) sp_raise_cls("ArgumentError", "no matchee is available");
+  return e->xrecv;
 }
 sp_RbVal sp_exc_receiver_acc(sp_Exception *e) {SP_GC_ROOT(e);
   if (!(e && (sp_exc_is_cls(e, SP_BCLS_NAMEERROR, "NameError") ||
@@ -1134,11 +1156,11 @@ sp_RbVal sp_exc_receiver_acc(sp_Exception *e) {SP_GC_ROOT(e);
   if (e && !e->has_recv) sp_raise_cls("ArgumentError", "no receiver is available");
   return e->xrecv;
 }
-/* LoadError#path: the feature a require that loaded nothing was given
+/* LoadError#path and SyntaxError#path: the feature a require that loaded nothing was given
    (sp_raise_load_error); nil for one raised by hand, as in CRuby, unless
    the program set its @path, which CRuby's reader answers */
 sp_RbVal sp_exc_path_acc(sp_Exception *e) {SP_GC_ROOT(e);
-  sp_exc_acc_gate(e, SP_BCLS_LOADERROR, "LoadError", "path");
+  if (!(e && sp_exc_cls_matches(e->cls_name, "SyntaxError"))) sp_exc_acc_gate(e, SP_BCLS_LOADERROR, "LoadError", "path");
   sp_RbVal v;
   if (e && sp_exc_ivar_get_fn && sp_exc_ivar_get_fn(e, "@path", &v)) return v;
   return e->has_key ? e->xkey : sp_box_nil();
@@ -2305,6 +2327,65 @@ int sp_exc_protect(void (*fn)(void *), void *ctx) {
      raise */
   sp_explicit_cause = NULL; sp_explicit_cause_set = 0;
   return 1;
+}
+int sp_exc_call_guarded(void (*fn)(void *), void *ctx, sp_exc_guard_state *out) {
+  memset(out, 0, sizeof *out);
+  if (SP_UNLIKELY(sp_exc_top >= SP_EXC_STACK_MAX)) {
+    out->has_exit = 1;
+    out->stack_overflow = 1;
+    return 1;
+  }
+  int catch_top = sp_catch_top, brk_top = sp_brk_top;
+  sp_proc_home *ret_head = sp_proc_ret_head;
+  sp_exc_check_depth();
+  sp_exc_rootmark[sp_exc_top] = sp_gc_nroots; sp_rescue_mark[sp_exc_top] = sp_rescue_sp;
+  sp_exc_msg[sp_exc_top] = 0; sp_exc_obj[sp_exc_top] = 0; sp_exc_top++;
+  if (setjmp(sp_exc_stack[sp_exc_top - 1]) == 0) { fn(ctx); sp_exc_top--; return 0; }
+  sp_exc_top--;
+  sp_gc_nroots = sp_exc_rootmark[sp_exc_top]; sp_rescue_sp = sp_rescue_mark[sp_exc_top];
+  sp_catch_top = catch_top; sp_brk_top = brk_top; sp_proc_ret_head = ret_head;
+  sp_unwind_state uw = sp_unwind_pause();
+  out->has_exit = 1;
+  out->cls = sp_exc_cls[sp_exc_top];
+  out->msg = sp_exc_msg[sp_exc_top];
+  out->obj = sp_exc_obj[sp_exc_top];
+  out->cause = sp_pending_cause;
+  out->raise_site = sp_raise_last_site;
+  out->uw_kind = uw.kind;
+  out->uw_target = uw.target;
+  out->uw_exc_top = uw.exc_top;
+  out->uw_home = uw.home;
+  out->uw_value = uw.value;
+  sp_pending_cause = NULL;
+  sp_explicit_cause = NULL; sp_explicit_cause_set = 0;
+  return 1;
+}
+SP_NORETURN void sp_exc_replay(const sp_exc_guard_state *st) {
+  if (st->stack_overflow) sp_stack_too_deep();
+  sp_unwind_state uw;
+  uw.kind = st->uw_kind;
+  uw.target = st->uw_target;
+  uw.exc_top = st->uw_exc_top;
+  uw.home = (sp_proc_home *)st->uw_home;
+  uw.value = st->uw_value;
+  sp_unwind_restore(&uw);
+  if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();
+  const char *cls = st->cls, *msg = st->msg;
+  void *obj = st->obj;
+  void *cause = st->cause;
+  SP_GC_ROOT_STR(msg);
+  SP_GC_ROOT(obj);
+  SP_GC_ROOT(cause);
+  sp_pending_exc_obj = obj;
+  sp_raise_last_site = (const sp_raise_site_t *)st->raise_site;
+  if (obj && ((sp_Exception *)obj)->cause == cause) {
+    sp_reraise_continues = 1;
+  } else {
+    sp_explicit_cause = cause;
+    sp_explicit_cause_set = 1;
+    sp_bt_keep = 1;
+  }
+  sp_raise_cls(cls, msg);
 }
 void sp_sched_trap_enter(void);   /* lib/sp_sched.c: Mutex#lock raises inside a trap proc */
 void sp_sched_trap_leave(void);

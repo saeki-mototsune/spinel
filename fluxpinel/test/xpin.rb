@@ -138,9 +138,10 @@ def section_aot(checks, root, prefix, sources)
   checks << ["keywords: a native method takes the keywords of the interpreter",
              st.success? && out == "nil\n0\n\"b\"\n\"<x>\"\nunknown keyword: :nope\n", out + err]
   # the fill: the interpreter of the binary runs the methods that the
-  # table of the kernel does not have, which are the private ones
+  # table of the kernel does not have, which are the private ones and
+  # those of the top level
   checks << ["fill: xpin build tells the count",
-             build_err.include?("xpin: 2 methods of the native part run in the interpreter (xpin check lists them)\n"), build_err]
+             build_err.include?("xpin: 3 methods of the native part run in the interpreter (xpin check lists them)\n"), build_err]
   probe = 'p Tally.instance_method(:words).source_location&.last, Tally.instance_method(:total).source_location'
   out, err, st = run(built, "-e", probe, dir: dir)
   checks << ["fill: a private method is Ruby in the binary", st.success? && out == "67\nnil\n", out + err]
@@ -148,9 +149,13 @@ def section_aot(checks, root, prefix, sources)
   out, err, st = run(built, "-e", relabel, dir: dir)
   checks << ["fill: a write of an instance variable raises",
              st.success? && out == "the interpreter does not write @name of a native Tally\n\"a\"\n", out + err]
+  top = 'p tally_of(%w[a b a]).count("a"), Object.private_method_defined?(:tally_of), method(:tally_of).source_location&.last'
+  out, err, st = run(built, "-e", top, dir: dir)
+  checks << ["fill: a method of the top level is Ruby in the binary", st.success? && out == "2\ntrue\n89\n", out + err]
   out, err, st = run(XPIN, "check", dir: dir)
-  list = "2 methods of the native part run in the interpreter:\n  Tally#words (lib/tally.rb:67)\n" \
-         "  Tally#relabel (lib/tally.rb:71): it writes an instance variable, so a call raises NotImplementedError\n"
+  list = "3 methods of the native part run in the interpreter:\n  Tally#words (lib/tally.rb:67)\n" \
+         "  Tally#relabel (lib/tally.rb:71): it writes an instance variable, so a call raises NotImplementedError\n" \
+         "  Object#tally_of (lib/tally.rb:89)\n"
   checks << ["fill: xpin check lists the methods", st.success? && out.include?(list), out + err]
   record = File.read(File.join(dir, "build/xpin/built"))
   checks << ["aot: the record names the source files",
@@ -433,6 +438,9 @@ def section_commands(checks, root, _prefix, _sources)
                                             "a package has C code: "), out + err]
 end
 
+# the usage of `xpin compile`, as a failure of the command shows it
+COMPILE_USAGE = "(xpin compile [--select [--dry-run] [--rewritten DIR]] [--with-irb] FILE [-o OUT])"
+
 # Builds bin/NAME.rb of the project in dir with `xpin compile`, then moves
 # the binary to a directory of its own. It answers the path of the binary,
 # stderr and the status of the compile.
@@ -455,13 +463,13 @@ def section_compile(checks, root, _prefix, _sources)
   want_plain, = Open3.capture2("ruby", "bin/plain.rb", "x", chdir: dir)
   out, err, st = run(XPIN, "compile", dir: dir)
   checks << ["failure: xpin compile with no file",
-             st.exitstatus == 1 && err == "xpin: compile takes one file (xpin compile [--with-irb] FILE [-o OUT])\n", out + err]
+             st.exitstatus == 1 && err == "xpin: compile takes one file #{COMPILE_USAGE}\n", out + err]
   out, err, st = run(XPIN, "compile", "bin/calc.rb", "-o", dir: dir)
   checks << ["failure: -o with no name",
-             st.exitstatus == 1 && err == "xpin: -o needs the name of the binary (xpin compile [--with-irb] FILE [-o OUT])\n", out + err]
+             st.exitstatus == 1 && err == "xpin: -o needs the name of the binary #{COMPILE_USAGE}\n", out + err]
   out, err, st = run(XPIN, "compile", "--nope", "bin/calc.rb", dir: dir)
   checks << ["failure: an option that compile does not have",
-             st.exitstatus == 1 && err == "xpin: compile has no option --nope (xpin compile [--with-irb] FILE [-o OUT])\n", out + err]
+             st.exitstatus == 1 && err == "xpin: compile has no option --nope #{COMPILE_USAGE}\n", out + err]
   out, err, st = run(XPIN, "compile", "bin/nope.rb", dir: dir)
   checks << ["failure: a compile of no file", st.exitstatus == 1 && err == "xpin: bin/nope.rb is not a file\n", out + err]
   File.write(File.join(dir, "bin/bad.rb"), "def broken(\nend\n")
@@ -623,12 +631,309 @@ def section_compile_irb(checks, root, _prefix, _sources)
              out + err]
 end
 
+# xpin compile --select: the interpreter runs the places that spinel
+# refuses, and spinel compiles the rest. The program is the same under
+# CRuby, as the binary, and as the files that spinel compiled under CRuby
+# with kernel/fluxpinel_cruby.rb. A program with a place that has no rule
+# is the binary of a compile with no --select.
+def section_select(checks, root, _prefix, _sources)
+  dir = project(root, "select")
+  args = %w[sum count]
+  want, = Open3.capture2("ruby", "bin/plug.rb", *args, chdir: dir)
+  want_wrap, = Open3.capture2("ruby", "bin/wrap.rb", "plugins/sum.rb", chdir: dir)
+  out, err, st = run(XPIN, "compile", "--rewritten", "kept", "bin/plug.rb", dir: dir)
+  checks << ["failure: --rewritten with no --select",
+             st.exitstatus == 1 && err == "xpin: --rewritten goes with --select #{COMPILE_USAGE}\n", out + err]
+  out, err, st = run(XPIN, "compile", "--select", "--rewritten", dir: dir)
+  checks << ["failure: --rewritten with no name",
+             st.exitstatus == 1 && err == "xpin: --rewritten needs the name of a directory #{COMPILE_USAGE}\n", out + err]
+  out, err, st = run(XPIN, "compile", "--select", "--rewritten", "lib", "bin/plug.rb", dir: dir)
+  checks << ["failure: --rewritten with a directory that is there",
+             st.exitstatus == 1 && err == "xpin: lib is there: --rewritten takes the name of a new directory\n", out + err]
+  out, err, st = run(XPIN, "compile", "--select", "--with-irb", "bin/plug.rb", dir: dir)
+  checks << ["failure: --select with --with-irb",
+             st.exitstatus == 1 && err == "xpin: compile takes --select or --with-irb, and not the two #{COMPILE_USAGE}\n", out + err]
+  out, err, st = run(XPIN, "compile", "--dry-run", "bin/plug.rb", dir: dir)
+  checks << ["failure: --dry-run with no --select",
+             st.exitstatus == 1 && err == "xpin: --dry-run goes with --select #{COMPILE_USAGE}\n", out + err]
+  out, err, st = run(XPIN, "compile", "--select", "--dry-run", "bin/plug.rb", "-o", "plug", dir: dir)
+  checks << ["failure: --dry-run with -o",
+             st.exitstatus == 1 && err == "xpin: --dry-run makes no binary, and takes no -o #{COMPILE_USAGE}\n", out + err]
+  files = %w[bin/plug.rb lib/counter.rb lib/deep.rb lib/host.rb lib/words.rb]
+  before = files.map { |f| File.read(File.join(dir, f)) }
+  # --dry-run: the lines of the choice on stdout, and no binary
+  entries = Dir.children(dir).sort
+  out, err, st = run(XPIN, "compile", "--select", "--dry-run", "bin/plug.rb", dir: dir)
+  told = [12, 13, 17].map { |n| "xpin: bin/plug.rb:#{n}: the interpreter runs the load\n" }.join +
+         "xpin: lib/deep.rb:7: the interpreter runs the load\n" \
+         "xpin: spinel compiles the rest of the program, and the binary has the interpreter for those 4 places\n"
+  checks << ["select: --dry-run tells each place that the interpreter runs", st.success? && out == told && err.empty?, out + err]
+  out, err, st = run(XPIN, "compile", "--select", "--dry-run", "bin/wrap.rb", dir: dir)
+  told = "xpin: bin/wrap.rb:5: unsupported call\n" \
+         "xpin: spinel does not compile that place, so the interpreter goes in the binary\n" \
+         "xpin: the interpreter runs all of the program: bin/wrap.rb:5: a load with 2 arguments\n"
+  checks << ["select: --dry-run tells the reason of a place with no rule", st.success? && out == told && err.empty?, out + err]
+  out, err, st = run(XPIN, "compile", "--select", "--dry-run", "lib/words.rb", dir: dir)
+  checks << ["select: --dry-run on a program that spinel compiles",
+             st.success? && out == "xpin: spinel compiles lib/words.rb, and the binary has no interpreter\n" && err.empty?, out + err]
+  # bin/big.rb: spinel refuses it with its own Integer, and compiles it
+  # with the Integer of the interpreter
+  alone = "xpin: spinel compiles bin/big.rb with --int-overflow promote, and the binary has no interpreter\n"
+  out, err, st = run(XPIN, "compile", "--select", "--dry-run", "bin/big.rb", dir: dir)
+  checks << ["select: --dry-run on a program that spinel compiles with the Integer of the interpreter",
+             st.success? && out == alone && err.empty?, out + err]
+  # a C compiler that fails, first on the PATH: each run of spinel of
+  # --dry-run stops at the C source
+  Dir.mktmpdir do |fake|
+    File.write(File.join(fake, "cc"), "#!/bin/sh\nexit 1\n")
+    File.chmod(0o755, File.join(fake, "cc"))
+    env = ENV_OF_RUN.merge("PATH" => "#{fake}:#{ENV.fetch('PATH')}")
+    told = %w[lib/words.rb bin/big.rb].map do |file|
+      Open3.capture3(env, XPIN, "compile", "--select", "--dry-run", file, chdir: dir)
+    end
+    checks << ["select: --dry-run does not run the C compiler",
+               told.all? { |_, e, s| s.success? && e.empty? } && told[0][0].end_with?("no interpreter\n") && told[1][0] == alone,
+               told.flatten.join]
+  end
+  checks << ["select: --dry-run makes no file in the directory of the user", Dir.children(dir).sort == entries, Dir.children(dir).sort.inspect]
+  _, err, st = run(XPIN, "compile", "--select", "--rewritten", "kept", "bin/plug.rb", "-o", "plug", dir: dir)
+  places = [12, 13, 17].map { |n| "xpin: bin/plug.rb:#{n}: the interpreter runs the load\n" }.join +
+           "xpin: lib/deep.rb:7: the interpreter runs the load\n" \
+           "xpin: built plug with the interpreter for those 4 places in "
+  checks << ["select: the command tells each place that the interpreter runs",
+             st.success? && err.start_with?(places) && err.lines.size == 5, err]
+  checks << ["select: the files of the user are as they were", before == files.map { |f| File.read(File.join(dir, f)) }, ""]
+  out, err, st = run(File.join(dir, "plug"), *args, dir: dir)
+  checks << ["select: the binary gives the output of CRuby", st.success? && out == want && err.empty?, out + err]
+  out, err, st = Open3.capture3(ENV_OF_RUN.merge("SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1"),
+                                File.join(dir, "plug"), *args, chdir: dir)
+  checks << ["select: the binary gives that output with the stress of the collector",
+             st.success? && out == want && err.empty?, out + err]
+  # a file with a rewritten place and each file that requires it are
+  # copies; the other files are links to the files of the user
+  kept = File.join(dir, "kept")
+  kinds = files.map { |f| File.symlink?(File.join(kept, f)) ? :link : :copy }
+  # lib/deep.rb has `__FILE__` and `__dir__` before its load: the copy has
+  # their values as text, and the rewrite is at the bytes of the copy
+  deep = File.read(File.join(kept, "lib/deep.rb"))
+  line = "    [File.basename(#{File.join(dir, "lib/deep.rb").inspect}), File.basename(#{File.join(dir, "lib").inspect}), " \
+         "(::Fluxpinel.load(path); true), File.exist?(#{File.join(dir, "lib/deep.rb").inspect}), " \
+         "File.basename(#{File.join(dir, "lib").inspect})]\n"
+  checks << ["select: --rewritten keeps the files that spinel compiled",
+             kinds == %i[copy link copy copy link] && deep.lines[6] == line, kinds.inspect + deep]
+  # the copy of lib/host.rb keeps `__dir__` in its require, which spinel
+  # resolves to the copy of lib/deep.rb, and has the text elsewhere
+  host = File.read(File.join(kept, "lib/host.rb"))
+  elsewhere = %(#{File.join(dir, "lib/host.rb").inspect} == File.join(#{File.join(dir, "lib").inspect}, "host.rb"))
+  checks << ["select: a require with __dir__ in its path stays in a copy",
+             host.include?(%(require File.join(__dir__, "deep")\n)) && host.include?(elsewhere), host]
+  # a line with such a require and a require of a path of the run: the
+  # load graph does not tell which is which, so the line gets the text
+  mixed = %(require_relative "../lib/words"; p require(feature(#{File.join(dir, "bin").inspect}))\n)
+  plug = File.read(File.join(kept, "bin/plug.rb"))
+  checks << ["select: a line that also has a require of a path of the run gets the text", plug.lines.last == mixed, plug]
+  kernel = File.expand_path("../kernel", HERE)
+  out, err, st = Open3.capture3("ruby", "-r", File.join(kernel, "fluxpinel_cruby.rb"), "-I", kernel, "bin/plug.rb", *args, chdir: kept)
+  checks << ["select: the files that spinel compiled give the output of CRuby under CRuby", st.success? && out == want, out + err]
+  _, err, st = run(XPIN, "compile", "--select", "bin/wrap.rb", "-o", "wrap", dir: dir)
+  head = "xpin: bin/wrap.rb:5: unsupported call\n" \
+         "xpin: spinel does not compile that place, so the interpreter goes in the binary\n" \
+         "xpin: the interpreter runs all of the program: bin/wrap.rb:5: a load with 2 arguments\n" \
+         "xpin: built wrap with the interpreter in "
+  checks << ["select: a place with no rule, and the reason", st.success? && err.start_with?(head) && err.lines.size == 4, err]
+  out, err, st = run(File.join(dir, "wrap"), "plugins/sum.rb", dir: dir)
+  checks << ["select: the binary of that program gives the output of CRuby", st.success? && out == want_wrap && err.empty?, out + err]
+  # a line with the load that spinel refuses and a load of the program
+  # that spinel compiles: the refusal has no column, so no call changes
+  want_own, = Open3.capture2("ruby", "bin/own.rb", "plugins/sum.rb", chdir: dir)
+  _, err, st = run(XPIN, "compile", "--select", "bin/own.rb", "-o", "own", dir: dir)
+  head = "xpin: bin/own.rb:12: unsupported call\n" \
+         "xpin: spinel does not compile that place, so the interpreter goes in the binary\n" \
+         "xpin: the interpreter runs all of the program: bin/own.rb:12 has 2 calls of load, " \
+         "and spinel does not tell which one it refuses\n" \
+         "xpin: built own with the interpreter in "
+  checks << ["select: a line with two calls of load, and the reason", st.success? && err.start_with?(head) && err.lines.size == 4, err]
+  out, err, st = run(File.join(dir, "own"), "plugins/sum.rb", dir: dir)
+  checks << ["select: the binary of the program with two calls gives the output of CRuby",
+             st.success? && out == want_own && err.empty?, out + err]
+  # a program with no place for the interpreter is a binary of spinel
+  # alone: the binary with the interpreter is many times its size
+  want_big, = Open3.capture2("ruby", "bin/big.rb", chdir: dir)
+  _, err, st = run(XPIN, "compile", "--select", "bin/big.rb", "-o", "big", dir: dir)
+  checks << ["select: a program that spinel compiles with the Integer of the interpreter has no interpreter",
+             st.success? && err.lines.last == alone && File.size(File.join(dir, "big")) * 4 < File.size(File.join(dir, "plug")), err]
+  out, err, st = run(File.join(dir, "big"), dir: dir)
+  checks << ["select: the binary of that program gives the output of CRuby", st.success? && out == want_big && err.empty?, out + err]
+  # bin/names.rb: the file that the interpreter runs reads constants of
+  # the program and calls methods of its top level
+  want_names, = Open3.capture2("ruby", "bin/names.rb", chdir: dir)
+  _, err, st = run(XPIN, "compile", "--select", "--rewritten", "named", "bin/names.rb", "-o", "names", dir: dir)
+  head = "xpin: bin/names.rb:24: the interpreter runs the load\nxpin: built names with the interpreter for that place in "
+  checks << ["select: a program with constants and methods of the top level", st.success? && err.start_with?(head), err]
+  out, err, st = run(File.join(dir, "names"), dir: dir)
+  checks << ["select: the interpreter reads the constants and calls the methods of the top level",
+             st.success? && out == want_names && err.empty?, out + err]
+  out, err, st = Open3.capture3(ENV_OF_RUN.merge("SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1"),
+                                File.join(dir, "names"), chdir: dir)
+  checks << ["select: the binary gives that output with the stress of the collector",
+             st.success? && out == want_names && err.empty?, out + err]
+  # each assignment of a constant has the call that gives the constant
+  # to the interpreter, on its line; one under an `if` and one with a
+  # path stay as they are
+  named = File.join(dir, "named")
+  given = { "bin/names.rb" => ['TOTALS = [:start, 0]; ::Fluxpinel.constant(::Object, "TOTALS", TOTALS)',
+                               'RATE = 1.5; ::Fluxpinel.constant(::Object, "RATE", RATE)',
+                               "UNSEEN = 1 if ARGV"],
+            "lib/limits.rb" => ['  MAX = 3; ::Fluxpinel.constant(self, "MAX", MAX)',
+                                '  NAMES = %w[a b]; ::Fluxpinel.constant(self, "NAMES", NAMES)',
+                                '  NONE = nil; ::Fluxpinel.constant(self, "NONE", NONE)',
+                                '    SIZE ||= 2; ::Fluxpinel.constant(self, "SIZE", SIZE)',
+                                '  FIRST = Box.new(7); ::Fluxpinel.constant(self, "FIRST", FIRST)',
+                                'Limits::LATE = "late"'] }
+  texts = given.keys.map { |f| File.read(File.join(named, f)) }
+  checks << ["select: each assignment of a constant gives the constant to the interpreter",
+             given.values.zip(texts).all? { |lines, text| (lines - text.lines(chomp: true)).empty? } &&
+             texts.map { |t| t.lines.size } == given.keys.map { |f| File.read(File.join(dir, f)).lines.size }, texts.join]
+  out, err, st = Open3.capture3("ruby", "-r", File.join(kernel, "fluxpinel_cruby.rb"), "-I", kernel, "bin/names.rb", chdir: named)
+  checks << ["select: the files with those calls give the output of CRuby under CRuby", st.success? && out == want_names, out + err]
+  # a method of the top level that names a global variable is not one of
+  # the interpreter: the list of the binary tells it. `again` and `back`
+  # have more than one def, and the list has the last def of each.
+  out, = Open3.capture2(ENV_OF_RUN.merge("FLUXPINEL_FILLS" => "1"), File.join(dir, "names"), chdir: dir)
+  rows = [%w[i Object note 13], %w[i Object scaled 15], %w[g Object calls 22], %w[g Object again 34],
+          %w[i Object back 38], %w[g Object separator 42]]
+  checks << ["select: the interpreter does not define a method of the top level that names a global variable",
+             out.lines.map { |l| l.chomp.split("\t").values_at(0, 2, 3, 5) } == rows, out]
+  # bin/define.rb: the interpreter runs each define_method with a name of
+  # the run, with the self and the locals of its place
+  want_define, = Open3.capture2("ruby", "bin/define.rb", chdir: dir)
+  _, err, st = run(XPIN, "compile", "--select", "--rewritten", "defined", "bin/define.rb", "-o", "define", dir: dir)
+  note = "the interpreter runs the define_method (the compiled part does not see a method that it defines)\n"
+  places = [17, 35, 38, 55].map { |n| "xpin: bin/define.rb:#{n}: #{note}" }.join +
+           "xpin: bin/define.rb:73: the interpreter runs the load\n" \
+           "xpin: lib/fields.rb:7: #{note}" \
+           "xpin: built define with the interpreter for those 6 places in "
+  checks << ["select: a program with define_method calls of names of the run", st.success? && err.start_with?(places), err]
+  out, err, st = run(File.join(dir, "define"), dir: dir)
+  checks << ["select: the interpreter defines the methods, and the file that it runs calls them",
+             st.success? && out == want_define && err.empty?, out + err]
+  out, err, st = Open3.capture3(ENV_OF_RUN.merge("SPINEL_GC_STRESS" => "2", "SPINEL_GC_VERIFY" => "1"),
+                                File.join(dir, "define"), chdir: dir)
+  checks << ["select: the binary gives that output with the stress of the collector",
+             st.success? && out == want_define && err.empty?, out + err]
+  # The call of the interpreter has the text of the define_method, the
+  # classes around it (the outermost first), the locals and the place. It
+  # has the lines of the define_method, so each line of the file keeps its
+  # number.
+  defined = File.join(dir, "defined")
+  fields = File.join(dir, "lib/fields.rb")
+  given = { "bin/define.rb" => ['      ::Fluxpinel.eval_with(self, "Shop Shop::Macros", "define_method(\"\#{name}\#{SEP}\#{SUFFIX}\") do |by = 1|\n' \
+                                '        [name, more.size, @base + by, __LINE__, File.basename(__FILE__)]\n      end", ' \
+                                '["name", "more"], [name, more], __FILE__, 17',
+                                "",
+                                ")",
+                                '        ::Fluxpinel.eval_with(self, "Shop Shop::Item", "self.class.define_method(\"\#{kind}_it\") { @base * by }", ' \
+                                '["kind", "by"], [kind, by], __FILE__, 35)',
+                                '      ::Fluxpinel.eval_with(self, "Object Object::Tag", "define_method(\"\#{name}_unit\") { UNIT }", ' \
+                                '["name"], [name], __FILE__, 55)'],
+            "lib/fields.rb" => ['    ::Fluxpinel.eval_with(self, "Fields", "define_method(\"\#{kind}_field\") ' \
+                                "{ \\\"\\\#{kind}:\\\#{at}:\\\#{File.basename(#{fields.inspect.inspect[1...-1]})}\\\" }\", " \
+                                "[\"kind\", \"at\"], [kind, at], #{fields.inspect}, 7)"] }
+  texts = given.keys.map { |f| File.read(File.join(defined, f)) }
+  checks << ["select: the call of the interpreter has the text, the class, the locals and the place of a define_method",
+             given.values.zip(texts).all? { |lines, text| (lines - text.lines(chomp: true)).empty? } &&
+             texts.map { |t| t.lines.size } == given.keys.map { |f| File.read(File.join(dir, f)).lines.size }, texts.join]
+  out, err, st = Open3.capture3("ruby", "-r", File.join(kernel, "fluxpinel_cruby.rb"), "-I", kernel, "bin/define.rb", chdir: defined)
+  checks << ["select: the files with those calls give the output of CRuby under CRuby", st.success? && out == want_define, out + err]
+  # A define_method that the rule leaves, and the reason: the text and
+  # its place need one variable for the two, or the text needs what the
+  # place alone has.
+  left = {
+    "a local that the block writes" =>
+      ["    count = 0\n    define_method(\"\#{name}_up\") { count += 1 }\n",
+       "a define_method that writes the local count"],
+    "a local that the code after the define_method writes" =>
+      ["    tag = \"x\"\n    define_method(\"\#{name}_tag\") { tag }\n    tag = \"y\"\n",
+       "a define_method with the local tag that the code after it writes"],
+    "a local that a loop around the define_method writes again" =>
+      ["    i = 0\n    while i < 2\n      define_method(\"\#{name}_\#{i}\") { i }\n      i += 1\n    end\n",
+       "a define_method with the local i that a loop or a block around it writes again"],
+    "a global variable of the compiled part" =>
+      ["    define_method(\"\#{name}_count\") { $count }\n",
+       "a define_method with the global variable $count in it"],
+    "an assignment of an instance variable" =>
+      ["    define_method(\"\#{name}_set\") { |v| @value = v }\n",
+       "a define_method with an assignment of @value in it"],
+    "a local that is a Proc of the compiled part" =>
+      ["    twice = ->(x) { x * 2 }\n    define_method(\"\#{name}_twice\") { |v| twice.call(v) }\n",
+       "a define_method with the local twice that is a Proc of the compiled part"],
+    "a body that is a block of the compiled part" =>
+      ["    body = proc { 1 }\n    define_method(\"\#{name}_body\", &body)\n",
+       "a define_method with no block of its own"],
+    "a local with a Proc of another local" =>
+      ["    twice = ->(x) { x * 2 }\n    body = twice\n    define_method(\"\#{name}_body\") { |v| body.call(v) }\n",
+       "a define_method with the local body that is a Proc of the compiled part"],
+    "a local of a block with a redo" =>
+      ["    [0].each do |tag|\n      tag += 1\n      define_method(\"\#{name}_tag\") { tag } if tag == 1\n      redo if tag == 1\n    end\n",
+       "a define_method with the local tag that a loop or a block around it writes again"],
+    "a local of a begin with a retry" =>
+      ["    tries = 1\n    begin\n      tag = tries\n      define_method(\"\#{name}_tag\") { tag } if tries == 1\n" \
+       "      raise \"again\" if tries == 1\n    rescue\n      tries += 1\n      retry\n    end\n",
+       "a define_method with the local tag that a loop or a block around it writes again"],
+    "a numbered parameter of the block around it" =>
+      ["    %w[x y].each { define_method(\"\#{name}_\#{_1}\") { 1 } }\n",
+       "a define_method with the parameter _1 of the block around it"],
+    "the parameter it of the block around it" =>
+      ["    %w[x y].each { define_method(\"\#{name}_\#{it}\") { 1 } }\n",
+       "a define_method with the parameter it of the block around it"],
+    "an eval on self" =>
+      ["    secret = 42\n    define_method(\"\#{name}_secret\") { self.eval(\"secret\") }\n",
+       "a define_method with a call of eval in it"],
+    "a binding of Kernel" =>
+      ["    define_method(\"\#{name}_place\") { Kernel.binding }\n",
+       "a define_method with a call of binding in it"],
+    "a private with no argument before it" =>
+      [nil, "a define_method after a private with no argument",
+       "class Left\n  NAMES = ARGV.empty? ? %w[a] : ARGV\n  private\n  NAMES.each { |name| define_method(\"\#{name}_x\") { 1 } }\nend\n"],
+    "a private before it, and a public under a condition" =>
+      [nil, "a define_method after a private with no argument",
+       "class Left\n  NAMES = ARGV.empty? ? %w[a] : ARGV\n  private\n  public if NAMES.empty?\n" \
+       "  NAMES.each { |name| define_method(\"\#{name}_x\") { 1 } }\nend\n"]
+  }
+  left.each do |title, (body, reason, text)|
+    text ||= "class Left\n  def self.make(name)\n#{body}  end\n  make(ARGV.empty? ? \"a\" : \"b\")\nend\n"
+    line = text.lines.index { |l| l.include?("define_method") } + 1
+    at = project(root, "select", "bin/left.rb" => text)
+    out, err, st = run(XPIN, "compile", "--select", "--dry-run", "bin/left.rb", dir: at)
+    checks << ["select: the rule leaves a define_method with #{title}",
+               st.success? && out.lines.last == "xpin: the interpreter runs all of the program: bin/left.rb:#{line}: #{reason}\n", out + err]
+  end
+  # A define_method that the rule takes: what is near it looks like a
+  # reason to leave it, and is none.
+  taken = {
+    "a retry of a begin in the rescue around it" =>
+      "    begin\n      tag = name.size\n      define_method(\"\#{name}_tag\") { tag }\n    rescue\n" \
+      "      begin\n        raise \"again\" if rand > 2\n      rescue\n        retry\n      end\n    end\n",
+    "a public with no argument after a private" =>
+      nil
+  }
+  taken.each do |title, body|
+    text = "class Taken\n  def self.make(name)\n#{body}  end\n  make(ARGV.empty? ? \"a\" : \"b\")\nend\n"
+    text = "class Taken\n  NAMES = ARGV.empty? ? %w[a] : ARGV\n  private\n  public\n  NAMES.each { |name| define_method(\"\#{name}_x\") { 1 } }\nend\n" if body.nil?
+    line = text.lines.index { |l| l.include?("define_method") } + 1
+    at = project(root, "select", "bin/taken.rb" => text)
+    out, err, st = run(XPIN, "compile", "--select", "--dry-run", "bin/taken.rb", dir: at)
+    checks << ["select: the rule takes a define_method with #{title}",
+               st.success? && out.lines.first.start_with?("xpin: bin/taken.rb:#{line}: the interpreter runs the define_method "), out + err]
+  end
+end
+
 # The sections in threads, and their checks in the order of the list.
 # XPIN_TEST_SERIAL in the environment runs them one after another, to read
 # the load of one section alone.
 SECTIONS = %i[section_aot section_main section_packages section_background section_failed section_failures
               section_executables section_commands section_compile section_compile_reads section_compile_places
-              section_compile_irb].freeze
+              section_compile_irb section_select].freeze
 checks = []
 Dir.mktmpdir do |root|
   root = File.realpath(root)

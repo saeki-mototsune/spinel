@@ -68,6 +68,9 @@ static char *op_recv_text(Compiler *c, const BopCtx *x) {
           class than a Numeric is "X can't be coerced into Float"
           (emit_float_coerce_expr)
      $iN  argument N as an sp_int (emit_int_expr)
+     $kN  argument N as an Array mutator's index, an sp_int that converts
+          after the frozen check of the receiver in _t$t
+          (emit_index_after_frozen)
      $oN  argument N as an IO offset, an sp_int whose nil CRuby words by
           NUM2OFFT (emit_int_expr_offt)
      $sN  argument N as a String (emit_str_expr)
@@ -184,7 +187,7 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
       p++;
     }
     else if (p[0] == '$' && p[1] == 'S') {
-      if (x->rtext) buf_printf(b, "SP_STR_HDL(%s)", x->rtext);
+      if (x->rtext) buf_printf(b, x->t0 ? "%s" : "sp_strface_h_bytes(%s)", x->rtext);
       else emit_str_form_handle(c, x->recv, b);
       p++;
     }
@@ -285,7 +288,7 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
       buf_printf(b, "%d", tn[tk - tnames]);
       p++;
     }
-    else if (p[0] == '$' && p[1] && strchr("ebfFicoqsj", p[1]) &&
+    else if (p[0] == '$' && p[1] && strchr("ebfFikcoqsj", p[1]) &&
              p[2] >= '0' && p[2] <= '9' && p[2] - '0' < argc) {
       int a = argv[p[2] - '0'];
       switch (p[1]) {
@@ -297,6 +300,7 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
       case 'f': emit_float_expr(c, a, b); break;
       case 'F': emit_float_coerce_expr(c, a, b); break;
       case 'i': emit_int_expr(c, a, b); break;
+      case 'k': emit_index_after_frozen(c, a, tn[0], x->rt, 0, b); break;
       case 'o': emit_int_expr_offt(c, a, b); break;
       case 's': emit_str_expr(c, a, b); break;
       case 'c': emit_complex_coerce(c, a, b); break;
@@ -506,10 +510,33 @@ static int emit_op_string_unpack(Compiler *c, const BopCtx *x, Buf *b) {
   return emit_op_template(c, &y, b);
 }
 
+/* Array#clone / Hash#clone(freeze: v): the copy of dup, frozen for true; nil
+   carries the receiver's flag over as plain clone does (the clone row with no
+   operand). A value that is no literal was split into literal arms
+   (kwb_clone_split). */
+static int emit_op_copy_clone(Compiler *c, const BopCtx *x, Buf *b) {
+  const NodeTable *nt = c->nt;
+  int argc; const int *argv = nt_call_args(nt, x->id, &argc);
+  if (!argv || argc != 1 || nt_kind(nt, argv[0]) != NK_KeywordHashNode) return 0;
+  int fv = kwh_lookup(nt, argv[0], "freeze");
+  NodeKind fk = fv >= 0 ? nt_kind(nt, fv) : NK_NilNode;
+  if (fk != NK_TrueNode && fk != NK_FalseNode && fk != NK_NilNode) return 0;
+  int hash = x->op->recv == BOP_ANY_HASH;
+  BuiltinOp op = *x->op;
+  BopCtx y = *x;
+  if (fk == NK_NilNode) op = *bop_find(x->op->recv, "clone", 0, 0);
+  else if (fk == NK_FalseNode) op.arg = hash ? "sp_$HHash_dup($r)" : "sp_$AArray_dup($r)";
+  else op.arg = hash ? "({ sp_$HHash *_t$t = sp_$HHash_dup($r); if (_t$t) sp_gc_freeze(_t$t); _t$t; })"
+                     : "({ sp_$AArray *_t$t = sp_$AArray_dup($r); if (_t$t) _t$t->frozen = 1; _t$t; })";
+  y.op = &op;
+  return emit_op_template(c, &y, b);
+}
+
 static int (*const bop_emitters[BOPE__COUNT])(Compiler *, const BopCtx *, Buf *) = {
   [BOPE_NONE] = NULL,
   [BOPE_RANGE_CLONE] = emit_op_range_clone,
   [BOPE_RANGE_FREEZE] = emit_op_range_freeze,
+  [BOPE_COPY_CLONE] = emit_op_copy_clone,
   [BOPE_TEMPLATE] = emit_op_template,
   [BOPE_PSTATUS_SUCCESS] = emit_op_pstatus_success,
   [BOPE_CLASS_VALUE] = emit_op_class_value,
@@ -726,7 +753,7 @@ int emit_builtin_handle_call(Compiler *c, int id, Buf *b) {
   if (explicit_kernel) { buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "), "); }
   Repr r = repr_of(c, id);
   int box = !native_handle_wanted(c, id) && r.kind == RK_BOXED;
-  if (box) buf_puts(b, "SP_STR_BOX(");
+  if (box) buf_puts(b, "sp_strface_box_h(");
   TyKind rt = op->recv == BOP_BOXED_FALLBACK ? TY_POLY : op->recv;
   BopCtx x = { id, recv, argc, rt, op->name, op, NULL, 0 };
   if (!emit_selected_op(c, &x, g_arm.send_split != id, b)) {
@@ -753,7 +780,7 @@ int emit_builtin_boxed_fallback(Compiler *c, int id, int recv, const char *name,
   TyKind result = bop_native_result(op, TY_POLY);
   BopCtx x = { id, recv, argc, TY_POLY, name, op, rtext, 0 };
   if (ret_h ? (slot == TY_STRING && slot_h) : (!slot_h && result == slot)) return emit_selected_op(c, &x, 0, b);
-  if (ret_h) buf_puts(b, slot == TY_POLY ? "SP_STR_BOX(" : "SP_STR_B(");
+  if (ret_h) buf_puts(b, slot == TY_POLY ? "sp_strface_box_h(" : "SP_STR_B(");
   else buf_puts(b, slot_h ? "sp_poly_as_strbuf(" : "sp_poly_to_s(");
   emit_selected_op(c, &x, 0, b);
   buf_puts(b, ")");
@@ -794,7 +821,7 @@ int emit_builtin_op_arm_boxed(Compiler *c, int id, int recv, TyKind rt, const ch
   BopCtx x = { id, recv, argc, rt, name, op, NULL, 0 };
   if (!emit_selected_op(c, &x, 0, &ab)) { free(ab.p); return 0; }
   if (res == TY_POLY) buf_puts(b, ab.p ? ab.p : "sp_box_nil()");
-  else emit_boxed_text(c, res, ab.p ? ab.p : "", b);
+  else emit_boxed_text_h(c, res, bop_returns_handle(op), ab.p ? ab.p : "", b);
   free(ab.p);
   return 1;
 }

@@ -496,6 +496,7 @@ static void fx_define(FxFrame *f, const pm_def_node_t *def) {
     if (!k) sp_raise_cls("TypeError", "can't define singleton");
     FxMethod *sm = fx_method_new(FX_M_DEF, name, def, 0, k);
     sm->lexical = f->cref;
+    sm->nest = fx_frame_nest(f);
     fx_define_method(k, sm, single);
     return;
   }
@@ -507,12 +508,14 @@ static void fx_define(FxFrame *f, const pm_def_node_t *def) {
     if (!sk) sp_raise_cls("TypeError", "can't define singleton");
     FxMethod *sm = fx_method_new(FX_M_DEF, name, def, 0, sk);
     sm->lexical = f->cref;
+    sm->nest = fx_frame_nest(f);
     fx_define_method(sk, sm, 0);
     return;
   }
   FxClass *k = f->definee ? f->definee : f->cref;
   FxMethod *m = fx_method_new(FX_M_DEF, name, def, 0, k);
   m->lexical = f->cref;
+  m->nest = fx_frame_nest(f);
   /* after module_function: a private instance method and a public copy
      for the module */
   if (f->singleton_defs == 2) {
@@ -825,6 +828,7 @@ static sp_RbVal fx_invoke_b(const FxMethod *m, sp_RbVal self, int argc, sp_RbVal
   sp_re_frame rf;
   int rx = fx_re_frame_enter(m, &rf);
   FX_FRAME(f, &def->locals, me, m->lexical ? m->lexical : m->owner);
+  f.nest = m->nest;
   f.method = m;
   f.block = blk;
   fx_frame_tag(&f, FX_TR_METHOD, m, NULL, (const pm_node_t *)def, me.tag == SP_TAG_CLASS, 0);
@@ -885,6 +889,7 @@ static sp_RbVal fx_yield_in(const FxBlock *b, int argc, sp_RbVal *argv, int stri
      no scope of their own */
   if (PM_NODE_TYPE_P(b->node, PM_POST_EXECUTION_NODE)) return body ? fx_eval(h, body) : sp_box_nil();
   FX_FRAME(bf, locals, self ? *self : h->self, h->cref);
+  bf.nest = h->nest;
   bf.definee = definee ? definee : h->definee;
   bf.singleton_defs = definee ? sdefs : h->singleton_defs;
   bf.method = m ? m : h->method;
@@ -1001,6 +1006,8 @@ static int fx_eval_string_on(FxFrame *under, sp_RbVal r, const char *name, int a
       ctx.cref = fx_meta_scope(k, around);
     }
   }
+  /* the class of the String, then the scopes of the call, as in CRuby */
+  ctx.nest = fx_nest(ctx.cref, under ? fx_frame_nest(under) : NULL);
   *out = fx_eval_in(under, &ctx, src, path, line, NULL);
   return 1;
 }
@@ -1483,15 +1490,13 @@ static int fx_kernel_frame_call(FxFrame *f, const char *name, int argc, sp_RbVal
 static int fx_binding_call(FxFrame *f, const pm_node_t *n, int has_recv, sp_RbVal recv, const char *name, int argc,
                            const FxBlock *blk, sp_RbVal *out) {
   /* Module.nesting: the classes and modules of the scope of the call, the
-     innermost first. Fluxpinel keeps one lexical scope for a class, that
-     of its first body, so a body reopened by a path (`class A::B` at the
-     top level) answers the scopes of the first body. */
+     innermost first (fx_frame_nest) */
   if (has_recv && !argc && !blk && name[0] == 'n' && !strcmp(name, "nesting") && recv.tag == SP_TAG_CLASS) {
     FxClass *k = fx_class_value(recv);
     if (!k || k->cls_id >= 0 || strcmp(k->name, "Module")) return 0;
     sp_PolyArray *a = sp_PolyArray_new();
     SP_GC_ROOT(a);
-    for (FxClass *c = f->cref; c && c != L.object; c = c->lexical) sp_PolyArray_push(a, fx_class_box(c));
+    for (const FxNest *s = fx_frame_nest(f); s; s = s->outer) sp_PolyArray_push(a, fx_class_box(s->klass));
     *out = sp_box_poly_array(a);
     return 1;
   }
@@ -2193,8 +2198,69 @@ static __attribute__((unused)) int fx_fill_keywords(const pm_def_node_t *d) {
   return p->keywords.size > 0 || (p->keyword_rest && PM_NODE_TYPE_P(p->keyword_rest, PM_KEYWORD_REST_PARAMETER_NODE));
 }
 
+/* Whether the node names state of the top level that the kernel keeps in
+   C variables of its own, so the walker has another copy of it: an
+   instance variable of main, or a global variable. A read of a global
+   that the walker takes from the runtime ($stdout, $0) is no such node. */
+static bool fx_fill_state_visit(const pm_node_t *n, void *data) {
+  static const char *const shared[] = { "$stdout", "$stderr", "$stdin", "$?", "$$", "$0", "$PROGRAM_NAME",
+                                        "$LOAD_PATH", "$:", "$-I", "$LOADED_FEATURES", "$\"" };
+  switch (PM_NODE_TYPE(n)) {
+  case PM_GLOBAL_VARIABLE_READ_NODE: {
+    const char *name = sp_sym_to_s(fx_sym(((const pm_global_variable_read_node_t *)n)->name));
+    for (size_t i = 0; i < sizeof shared / sizeof shared[0]; i++)
+      if (!strcmp(name, shared[i])) return true;
+    *(int *)data = 1;
+    return false;
+  }
+  case PM_GLOBAL_VARIABLE_WRITE_NODE:
+  case PM_GLOBAL_VARIABLE_OPERATOR_WRITE_NODE:
+  case PM_GLOBAL_VARIABLE_OR_WRITE_NODE:
+  case PM_GLOBAL_VARIABLE_AND_WRITE_NODE:
+  case PM_GLOBAL_VARIABLE_TARGET_NODE:
+  case PM_INSTANCE_VARIABLE_READ_NODE:
+  case PM_INSTANCE_VARIABLE_WRITE_NODE:
+  case PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE:
+  case PM_INSTANCE_VARIABLE_OR_WRITE_NODE:
+  case PM_INSTANCE_VARIABLE_AND_WRITE_NODE:
+  case PM_INSTANCE_VARIABLE_TARGET_NODE:
+    *(int *)data = 1;
+    return false;
+  default:
+    return true;
+  }
+}
+
+/* Whether fill mode defines a def of the top level of a file of the
+   kernel. The kernel has the method as a C function with no row in a
+   table, so the walker calls a copy of its own, a private method of
+   Object. A method that names state of the top level stays undefined:
+   its copy would read another value than the native method does. The
+   list has such a method with the kind 'g'. */
+static int fx_fill_wants_top(const pm_def_node_t *d) {
+  int state = 0;
+  if (d->parameters) pm_visit_node((const pm_node_t *)d->parameters, fx_fill_state_visit, &state);
+  if (d->body) pm_visit_node(d->body, fx_fill_state_visit, &state);
+  /* The last def of a name is the method of the kernel. The list has one
+     row for the name, that of the last def: the row of an earlier def
+     goes. When fill mode leaves this def, the copy of an earlier def
+     goes too. */
+  const char *name = sp_sym_to_s(fx_sym(d->name));
+  int copy = 0;
+  for (int i = 0; i < fx_nfills;) {
+    if (fx_fills[i].cls != L.object->name || strcmp(fx_fills[i].name, name)) { i++; continue; }
+    if (fx_fills[i].kind == 'i') copy = 1;
+    for (int j = i; j + 1 < fx_nfills; j++) fx_fills[j] = fx_fills[j + 1];
+    fx_nfills--;
+  }
+  if (state && copy) fx_remove_method(L.object, 0, fx_sym(d->name));
+  fx_fill_note(L.object, d, state ? 'g' : 'i');
+  return !state;
+}
+
 /* Whether fill mode defines the def: a method of a class of the kernel
-   that the table does not have. It notes the method for the list. */
+   that the table does not have, or a method of the top level. It notes
+   the method for the list. */
 static int fx_fill_wants(FxFrame *f, const pm_def_node_t *d) {
   FxClass *k;
   int single;
@@ -2206,6 +2272,8 @@ static int fx_fill_wants(FxFrame *f, const pm_def_node_t *d) {
     k = f->definee ? f->definee : f->cref;
     single = f->singleton_defs == 1;
   }
+  /* fill mode enters no body of Object, so the frame is the top level */
+  if (k == L.object && !d->receiver) return fx_fill_wants_top(d);
   if (!k || !fx_kernel_cls(k->cls_id)) return 0;
   sp_sym name = fx_sym(d->name);
   /* A method with a keyword parameter has no row, or a row that takes
@@ -3173,6 +3241,7 @@ static sp_RbVal fx_class_def(FxFrame *f, const pm_node_t *path, const pm_node_t 
   }
   if (!body) return sp_box_nil();
   FX_FRAME(cf, locals, fx_class_box(k), k);
+  cf.nest = fx_nest(k, fx_frame_nest(f));
   cf.body = body;
   fx_frame_tag(&cf, k->is_module ? FX_TR_MODULE : FX_TR_CLASS, NULL, k->name, body, 0, 0);
   return fx_eval(&cf, body);
@@ -3202,6 +3271,7 @@ static sp_RbVal fx_singleton_class(FxFrame *f, const pm_singleton_class_node_t *
        (fx_meta_scope), and the defs are the class methods of k */
     if (!n->body) return sp_box_nil();
     FX_FRAME(sf, &n->locals, fx_class_box(fx_meta_of(k)), fx_meta_scope(k, f->cref));
+    sf.nest = fx_nest(sf.cref, fx_frame_nest(f));
     sf.body = n->body;
     sf.definee = k;
     sf.singleton_defs = 1;
@@ -3214,10 +3284,11 @@ static sp_RbVal fx_singleton_class(FxFrame *f, const pm_singleton_class_node_t *
   if (!k) sp_raise_cls("TypeError", "can't define singleton");
   if (!n->body) return sp_box_nil();
   /* the body reads a constant from the scope where it is written, as a
-     class body does. A singleton class has one lexical scope: that of the
-     last `class << obj` that ran. */
+     class body does. A frame with no scopes of its own reads the scope of
+     the last `class << obj` that ran. */
   k->lexical = f->cref;
   FX_FRAME(of, &n->locals, fx_class_box(k), k);
+  of.nest = fx_nest(k, fx_frame_nest(f));
   fx_frame_tag(&of, FX_TR_SCLASS, NULL, NULL, n->body, 0, 0);
   return fx_eval(&of, n->body);
 }
@@ -3226,7 +3297,7 @@ static sp_RbVal fx_const_read(FxFrame *f, const pm_node_t *n) {
   sp_RbVal v;
   if (PM_NODE_TYPE_P(n, PM_CONSTANT_READ_NODE)) {
     sp_sym name = fx_sym(((const pm_constant_read_node_t *)n)->name);
-    if (!fx_const_lookup(f->cref, name, &v)) fx_const_missing(f->cref, name);
+    if (!fx_const_lookup_frame(f, name, &v)) fx_const_missing(f->cref, name);
     return v;
   }
   const pm_constant_path_node_t *cp = (const pm_constant_path_node_t *)n;
@@ -3294,7 +3365,7 @@ static sp_RbVal fx_const_logic_write(FxFrame *f, const pm_node_t *n) {
     hit = fx_const_path(scope, name, &cur);
   } else {
     scope = f->cref, name = fx_sym(id);
-    hit = fx_const_lookup(scope, name, &cur);
+    hit = fx_const_lookup_frame(f, name, &cur);
   }
   if (!hit && kind != 1) fx_const_missing(scope, name);
   SP_GC_ROOT_RBVAL(cur);
@@ -3462,7 +3533,7 @@ static void fx_mw_assign(FxFrame *f, const pm_node_t *t, sp_RbVal v, sp_PolyArra
     fx_ivar_set_c(f->self, fx_sym(((const pm_instance_variable_target_node_t *)t)->name), v, &fx_side(t)->ivar);
     return;
   case PM_CLASS_VARIABLE_TARGET_NODE:
-    fx_cvar_set(fx_cvar_base(f->cref), fx_sym(((const pm_class_variable_target_node_t *)t)->name), v);
+    fx_cvar_set(fx_cvar_base(f), fx_sym(((const pm_class_variable_target_node_t *)t)->name), v);
     return;
   case PM_GLOBAL_VARIABLE_TARGET_NODE:
     fx_gvar_set(sp_sym_to_s(fx_sym(((const pm_global_variable_target_node_t *)t)->name)), v);
@@ -4000,7 +4071,7 @@ static const char *fx_defined(FxFrame *f, const pm_node_t *n) {
     /* a lookup with no read, so that a missing constant is not a gap of
        Fluxpinel (fx_const_missing) */
     sp_RbVal v;
-    return fx_const_lookup_peek(f->cref, fx_sym(((const pm_constant_read_node_t *)n)->name), &v) ? "constant" : NULL;
+    return fx_const_lookup_peek(f, fx_sym(((const pm_constant_read_node_t *)n)->name), &v) ? "constant" : NULL;
   }
   case PM_CONSTANT_PATH_NODE: {
     const pm_constant_path_node_t *p = (const pm_constant_path_node_t *)n;
@@ -4382,10 +4453,10 @@ static sp_RbVal fx_eval(FxFrame *f, const pm_node_t *n) {
   case PM_CONSTANT_PATH_AND_WRITE_NODE:
     return fx_const_logic_write(f, n);
   case PM_CLASS_VARIABLE_READ_NODE:
-    return fx_cvar_get(fx_cvar_base(f->cref), fx_sym(((const pm_class_variable_read_node_t *)n)->name));
+    return fx_cvar_get(fx_cvar_base(f), fx_sym(((const pm_class_variable_read_node_t *)n)->name));
   case PM_CLASS_VARIABLE_WRITE_NODE: {
     const pm_class_variable_write_node_t *w = (const pm_class_variable_write_node_t *)n;
-    FxClass *c = fx_cvar_base(f->cref);
+    FxClass *c = fx_cvar_base(f);
     sp_RbVal v = fx_eval(f, w->value);
     if (L.ctl != FX_CTL_NONE) return sp_box_nil();
     fx_cvar_set(c, fx_sym(w->name), v);
@@ -4393,7 +4464,7 @@ static sp_RbVal fx_eval(FxFrame *f, const pm_node_t *n) {
   }
   case PM_CLASS_VARIABLE_OPERATOR_WRITE_NODE: {
     const pm_class_variable_operator_write_node_t *w = (const pm_class_variable_operator_write_node_t *)n;
-    FxClass *c = fx_cvar_base(f->cref);
+    FxClass *c = fx_cvar_base(f);
     sp_sym name = fx_sym(w->name);
     sp_RbVal cur = fx_cvar_get(c, name);
     SP_GC_ROOT_RBVAL(cur);
@@ -4411,7 +4482,7 @@ static sp_RbVal fx_eval(FxFrame *f, const pm_node_t *n) {
                                 : ((const pm_class_variable_and_write_node_t *)n)->name;
     const pm_node_t *value = is_or ? ((const pm_class_variable_or_write_node_t *)n)->value
                                    : ((const pm_class_variable_and_write_node_t *)n)->value;
-    FxClass *c = fx_cvar_base(f->cref);
+    FxClass *c = fx_cvar_base(f);
     sp_sym name = fx_sym(id);
     FxConst *k = fx_cvar_find(c, name, NULL);
     if (!k && !is_or) fx_cvar_get(c, name);

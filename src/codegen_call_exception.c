@@ -27,7 +27,7 @@ static void emit_exc_own_render_raw(Compiler *c, int id, int recv, int xcm, cons
     int tested = view_push_nil_tested(c, recv, 1);
     emit_exc_own_render_raw(c, id, recv, xcm, plan, b);
     view_pop(c, tested); view_unbind(mark);
-    buf_puts(b, " : SP_STR_BOX(sp_str_frozen_empty); })");
+    buf_puts(b, " : sp_box_str_new(sp_str_frozen_empty); })");
     return;
   }
   int defc = plan->owner_ci;
@@ -163,8 +163,7 @@ static int exc_detailed_user_below(Compiler *c, int id, int base, int nocase) {
 static int emit_exc_detailed_options(Compiler *c, int id, int recv, int argc, const int *argv, Buf *b) {
   if (recv < 0 || argc != 1 || nt_kind(c->nt, argv[0]) != NK_KeywordHashNode) return 0;
   TyKind rt = repr_as_ty(c, recv);
-  int xr[1];
-  int reopened = exc_reopen_definers(c, "detailed_message", xr, 1) > 0;
+  int reopened = cplan_exc_reopened(c, "detailed_message", -1);
   if (rt == TY_POLY) {
     if (!g_poly_builtin_arm && user_defines_or_reads(c, "detailed_message")) return 0;
     /* a reader's class (the keyword is an argument the reader does not
@@ -316,6 +315,8 @@ static void emit_exc_render_text(Compiler *c, int recv, int is_sub, int full, Bu
 static int exc_poly_acc_known(const char *m) {
   static const char *const T[] = {
     "message", "result", "errno", "error_code", "line", "column",
+    "source_encoding_name", "destination_encoding_name", "source_encoding", "destination_encoding",
+    "error_char", "error_bytes", "readagain_bytes", "incomplete_input?",
     "key", "receiver", "args", "private_call?", "signo", "signm",
     "backtrace", "cause", "full_message", "detailed_message", NULL
   };
@@ -561,7 +562,7 @@ int emit_call_exception_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
       return 1;
     }
   }
-  /* a method only the program's exception classes define, on a receiver
+  /* a method a program exception class defines, on a receiver
      typed as a generic exception (a `rescue A, B => ex` binding, a
      parameter it is passed to): the call re-enters with the receiver boxed
      as the exception it is, and the poly dispatch keys it by its user class,
@@ -613,8 +614,8 @@ int emit_call_exception_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
     if (xrt == TY_EXCEPTION ||
         (xob >= 0 && class_is_exc_subclass(c, xob) &&
          (xhit < 0 || (ml.def_class >= 0 && is_builtin_reopen(c->classes[ml.def_class].name))))) {
-      int xr[8];
-      int xn = exc_reopen_definers(c, name, xr, 8);
+      int xn;
+      CplanExcArm *xr = cplan_exc_arms(c, id, name, EXC_CALL, -1, &xn);
       if (xn > 0) {
         int xt = ++g_tmp;
         buf_printf(b, "({ sp_Exception *_t%d = (sp_Exception *)(", xt);
@@ -635,19 +636,20 @@ int emit_call_exception_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
         /* definers that answer different types meet as a boxed value */
         int xpoly = repr_of(c, id).kind == RK_BOXED;
         for (int q = 0; q < xn; q++) {
-          int mi = cplan_method_target(c, id, xr[q], name, 0, NULL);
-          if (g_plan_check) ucall_observe(c, id, mi, xr[q], 1);   /* one definer's arm */
+          int mi = xr[q].mi;
+          if (g_plan_check) ucall_observe(c, id, mi, xr[q].cls, 1);   /* one definer's arm */
           if (q != xn - 1) buf_printf(b, "_xi%d == %d ? ", pk, q);
           Buf cb; memset(&cb, 0, sizeof cb);
           buf_printf(&cb, "%s(_t%d", mc_method(c, &c->scopes[mi]), xt);
           emit_args_filled(c, mi, nt_ref(nt, id, "arguments"), ", ", &cb);
           buf_puts(&cb, ")");
           TyKind mrt = (TyKind)c->scopes[mi].ret;
-          if (xpoly && mrt != TY_POLY) emit_boxed_text(c, mrt, cb.p, b);
+          if (xpoly && mrt != TY_POLY) emit_boxed_text_h(c, mrt, repr_method_ret_is_handle(&c->scopes[mi]), cb.p, b);
           else buf_puts(b, cb.p);
           free(cb.p);
           if (q != xn - 1) buf_puts(b, " : ");
         }
+        free(xr);
         buf_puts(b, "; })");
         return 1;
       }
@@ -687,9 +689,9 @@ int emit_call_exception_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
       buf_printf(b, "(_t%d ? ", t);
       emit_exc_result(c, id, name, e, b);
       Repr r = repr_of(c, id);
-      if (r.kind == RK_BOXED) buf_puts(b, " : SP_STR_BOX(sp_str_frozen_empty))");
+      if (r.kind == RK_BOXED) buf_puts(b, " : sp_box_str_new(sp_str_frozen_empty))");
       else if (repr_native_call_handle(c, id))
-        buf_puts(b, " : SP_STR_HDL(sp_str_frozen_empty))");
+        buf_puts(b, " : sp_strface_h_bytes(sp_str_frozen_empty))");
       else if (r.as_ty == TY_STRING) buf_puts(b, " : sp_str_frozen_empty)");
       else buf_printf(b, " : %s)", oint_kind(r.as_ty) && repr_opt_producer(c, id)
                                     ? oint_nil(r.as_ty) : default_value_from_compiler(c, r.as_ty));

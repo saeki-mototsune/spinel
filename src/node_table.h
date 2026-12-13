@@ -131,17 +131,12 @@ typedef struct {
 _Static_assert(sizeof(void *) == 8 ? sizeof(SpNode) == 128 : sizeof(SpNode) <= 128,
                "SpNode fits in 2 cache lines (128 bytes)");
 
-/* Parse inputs for each closed autoload registration. The Compiler's copy
-   adds the load record's slot and declaration ownership. */
-typedef struct { int node, file, slot, first; char *name, *path; } AutoloadRegistration;
-
 /* Candidate graph file ids for a computed LoadNode (`how == "set"`).
    Stored off-node instead of dynamic `"cand_%d"` int fields (and off
    `nd->a[]`, which nt_child_next iterates as child node ids). */
 typedef struct { int node; int *files; int n; } LoadCands;
 
 typedef struct {
-  AutoloadRegistration *autoloads; int nautoloads, cautoloads;
   LoadCands *load_cands; int nload_cands, cload_cands;
   SpNode *nodes;
   int count;           /* number of allocated node slots */
@@ -722,11 +717,6 @@ void nt_dump(const NodeTable *nt, FILE *out);
 /* A hash of every node's type, content and fields (SPINEL_LOWER_CHECK). */
 unsigned long long nt_content_hash(const NodeTable *nt);
 
-void nt_add_autoload(NodeTable *nt, int node, int file, const char *name, const char *path);
-/* Does a registration of the program name constant `name`? A defined? of it
-   is then the run time's question until the load record answers it at the
-   read (elab_autoload_read): "constant" while the registration is pending. */
-int nt_autoload_named(const NodeTable *nt, const char *name);
 void nt_add_load_cands(NodeTable *nt, int node, const int *files, int n);
 const int *nt_load_cands(const NodeTable *nt, int node, int *out_n);
 void nt_free(NodeTable *nt);
@@ -1082,6 +1072,12 @@ static inline int nt_param_repeated(const NodeTable *nt, int id) {
 static inline int nt_range_excl(const NodeTable *nt, int id) {
   return nt_kind(nt, id) == NK_RangeNode && (nt_int(nt, id, "flags", 0) & NT_RANGE_EXCLUDE_END) != 0;
 }
+/* Does range literal id build without raising: an end absent or nil, or
+   both ends literals of one family that compares (two numbers, two Strings,
+   two Symbols)? Any other pair makes Range.new ask `<=>`, and an answer of
+   nil raises ArgumentError (`1.."a"`); an end that is no literal makes the
+   call nt_implied_calls lists. */
+int nt_range_lit_builds(const NodeTable *nt, int id);
 /* A range a desugar builds says whether it excludes its end the way the
    parser does. */
 static inline void nt_range_set_excl(NodeTable *nt, int id, int excl) {
@@ -1199,6 +1195,15 @@ static inline int nt_const_id(const NodeTable *nt, int id) {
    record stays on the node, so a clone of the subtree carries it. */
 static inline void nt_mark_builtin_call(NodeTable *nt, int id) {
   nt_pass_flag_set(nt, id, NT_PF_BUILTIN_ONLY);
+}
+/* Call id is Kernel's own module function, called bare: no receiver (a constant the caller drops it from, it blanks),
+   and no method the program defines of the name answers it (kernel_recv: a reopening's pass that gives a bare call
+   self leaves it, and `def warn(m) = Kernel.warn(m)` did not call itself). */
+static inline void nt_set_kernel_fn_call(NodeTable *nt, int id) {
+  nt_node_set_ref(nt, id, "receiver", -1);
+  nt_node_set_int(nt, id, "kernel_mod_call", 1);
+  nt_node_set_int(nt, id, "kernel_recv", 1);
+  nt_mark_builtin_call(nt, id);
 }
 /* Is some call marked (nt_mark_builtin_call)? 0 says none is. */
 static inline int nt_any_builtin_call(const NodeTable *nt) {
@@ -1779,9 +1784,8 @@ void nt_decl_in(NodeTable *nt, int id, int scope);
 void nt_rekey_scope(NodeTable *nt, int id, int from, int to);
 
 /* The name a class or module header's constant path is keyed by: the one
-   qualify_colliding_classes gave a colliding header ("qc_name"), else the
-   one the program wrote. (Interim, #10793: the readers move to the class
-   the node opens.) */
+   elab_prov_apply gave a colliding header ("qc_name"), else the one the
+   program wrote. */
 static inline const char *nt_key_name(const NodeTable *nt, int n) {
   const char *q = nt_str(nt, n, "qc_name");
   return q ? q : nt_str(nt, n, "name");

@@ -30,6 +30,7 @@ static struct {
   sp_RbVal (*obj_to_s)(int cls_id, void *p, int *found);
   sp_RbVal (*obj_inspect)(int cls_id, void *p, int *found);
   int (*class_is_module)(sp_Class c);
+  int (*class_kind_of_name)(int cls_id, const char *name);
   const char *(*exc_parent)(const char *name);
   sp_RbVal (*to_ary)(sp_RbVal v);
   sp_RbVal (*to_a)(sp_RbVal v);
@@ -367,16 +368,19 @@ static void fx_mark_globals(void) {
   if (fx_mark_hook) fx_mark_hook();
 }
 
-void fx_tu_init(void) {
+/* The hooks of the runtime: Fluxpinel keeps those of the kernel and sets
+   its own. Only fx_start calls it, so it runs once and no two threads run
+   it: a second run would keep the hooks of Fluxpinel as those of the
+   kernel, and each would call itself. */
+void fx_tu_hooks(void) {
 #ifdef FX_KERNEL
-  /* the kernel sets the symbol table, the stack guard and its hooks */
-  FX_KERNEL();
   fx_kernel_hooks.class_name = sp_class_name_fn;
   fx_kernel_hooks.mark = sp_gc_mark_globals_hook;
   fx_kernel_hooks.obj_cls_name = sp_obj_cls_name_fn;
   fx_kernel_hooks.obj_to_s = sp_obj_to_s_fn;
   fx_kernel_hooks.obj_inspect = sp_obj_inspect_fn;
   fx_kernel_hooks.class_is_module = sp_class_is_module_fn;
+  fx_kernel_hooks.class_kind_of_name = sp_class_kind_of_name_fn;
   fx_kernel_hooks.exc_parent = sp_user_exc_parent_fn;
   fx_kernel_hooks.to_ary = sp_obj_to_ary_fn;
   fx_kernel_hooks.to_a = sp_obj_to_a_fn;
@@ -395,4 +399,13 @@ void fx_tu_init(void) {
 #endif
   sp_class_name_fn = fx_class_to_s;
   sp_gc_mark_globals_hook = fx_mark_globals;
+}
+
+void fx_tu_init(void) {
+#ifdef FX_KERNEL
+  /* the kernel sets the symbol table, the stack guard and its hooks, and
+     runs its top level: a call of Fluxpinel from there starts Fluxpinel
+     (fx_start), which takes the hooks then */
+  FX_KERNEL();
+#endif
 }

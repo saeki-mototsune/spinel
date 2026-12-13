@@ -543,6 +543,9 @@ HOST = $(BUILD)/host
 # App.main), it takes no script and calls that entry with ARGV.
 HOST_NAME = fluxpinel
 KERNEL_MAIN =
+# With KERNEL_PROGRAM=1, the kernel is the whole program: the binary takes no
+# script and calls no entry, and the top level of the kernel runs with ARGV.
+KERNEL_PROGRAM =
 KERNEL_OVERFLOW = $(shell echo $(HOST_INT_OVERFLOW) | tr A-Z a-z)
 # KERNEL_FLAGS: more flags of spinel for the kernel, such as the ones that
 # `spin flags` prints for a spin project (-I DIR --rbs DIR). HOST_LIBS: more
@@ -559,7 +562,7 @@ KERNEL_EXT_CLASS = all
 # changes, so a new value makes the step again: kernel.args for the
 # kernel C, link.args for the link.
 KERNEL_ARGS = $(KERNEL) $(KERNEL_ENTRIES) $(KERNEL_FLAGS) $(KERNEL_OVERFLOW) $(KERNEL_EXT_CLASS)
-LINK_ARGS = $(KERNEL_MAIN) $(HOST_LIBS)
+LINK_ARGS = $(KERNEL_MAIN) $(KERNEL_PROGRAM) $(HOST_LIBS)
 
 $(HOST)/kernel.args: FORCE
 	@mkdir -p $(HOST)
@@ -608,6 +611,7 @@ $(HOST)/$(HOST_NAME): src/*.c src/*.h $(HOST)/kernel.c $(HOST)/entries.c $(HOST)
               $(BUILD)/off.flags $(BUILD)/prelude.inc $(BUILD)/responds.inc $(BUILD)/gem_dirs.h $(NATIVE_FLAGS) \
               $(HOST)/link.args $(HOST)/kernel.libs $(HOST)/embed_mode $(EMBED_INC) $(PRISM_LIB)
 	$(CC) $(HOST_CFLAGS) -I$(HOST) -DFX_KERNEL=fx_kernel_init $(if $(KERNEL_MAIN),'-DFX_KERNEL_MAIN="$(KERNEL_MAIN)"') \
+	  $(if $(KERNEL_PROGRAM),'-DFX_KERNEL_MAIN=""' -DFX_KERNEL_PROGRAM) \
 	  -include src/kernel_prelude.h -include $(HOST)/kernel.c \
 	  -include $(HOST)/entries.c -include $(HOST)/ivars.c $$(cat $(BUILD)/off.flags) -o $@ src/main.c \
 	  $(if $(NATIVE_FLAGS),$$(cat $(NATIVE_FLAGS))) $(LIBS) $(HOST_LIBS) $$(cat $(HOST)/kernel.libs)
@@ -623,6 +627,9 @@ test-host: $(HOST)/fluxpinel
 	$(MAKE) host HOST=$(BUILD)/host_bare KERNEL=test/kernel/bare.rb
 	ruby test/run.rb --require kernel/fluxpinel_cruby.rb --require test/kernel/bare.rb \
 	  $(BUILD)/host_bare/fluxpinel test/host_bare
+	# a kernel that is the whole program
+	$(MAKE) host HOST=$(BUILD)/host_program KERNEL=test/kernel/program.rb KERNEL_PROGRAM=1
+	ruby test/program.rb $(BUILD)/host_program/fluxpinel test/kernel/program.rb
 
 # The tests on a build with the libraries in the binary (EMBED=1), in a
 # build directory of its own. The paths of the libraries in that binary
@@ -686,6 +693,19 @@ regress: $(BUILD)/fluxpinel
 	ruby tools/reject.rb --spinel $(SPINEL) --fluxpinel $(BUILD)/fluxpinel --timeout $(ORACLE_TIMEOUT) \
 	  --out $(BUILD)/regress-reject --regress tools/reject_agree.txt
 	ruby tools/builtin_census.rb $(BUILD)/manifest.tsv $(BUILD)/regress/shadowed.txt
+
+# The choice of the build (xpin compile --select) on the programs that
+# spinel refuses (test/reject of spinel). The command tells the form of the
+# binary of each program, with no build. A program that spinel compiles
+# with the interpreter for some places gets a build, and runs against
+# CRuby. tools/select_agree.txt gets the names of those that give the
+# CRuby answer: a new rule of the choice adds names. Each build takes the
+# time of the C compiler, so the run is no part of make test.
+# SELECT_JOBS sets the builds at one time.
+SELECT_JOBS ?= $(SPINEL_JOBS)
+select-agree: all
+	ruby tools/select_agree.rb --spinel $(SPINEL) --xpin $(BUILD)/xpin --out $(BUILD)/select-agree \
+	  --list tools/select_agree.txt --jobs $(SELECT_JOBS)
 
 # The counts of the builtin layer (docs/design.md, section 3.2.2): the
 # methods written by hand against the generated wrappers, and the shadows
@@ -919,5 +939,5 @@ deps:
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all test park-audit host test-host test-embed test-valgrind oracle agree regress census why gem-oracle optcarrot deps gems libs install test-install test-xpin pregen test-bootstrap dist test-dist rbenv-def test-rbenv test-rbenv-archive \
+.PHONY: all test park-audit host test-host test-embed test-valgrind oracle agree regress select-agree census why gem-oracle optcarrot deps gems libs install test-install test-xpin pregen test-bootstrap dist test-dist rbenv-def test-rbenv test-rbenv-archive \
         clean FORCE

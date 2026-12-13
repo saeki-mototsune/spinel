@@ -436,9 +436,11 @@ static const char *fx_parse(const char *path, const char *real, char *buf, size_
   return fx_parse_in(path, real, buf, len, 1, NULL, 0, out);
 }
 
-/* Gives the new frame top the context of the frame ctx: the def target,
-   the default visibility, the method (for super) and its block. */
+/* Gives the new frame top the context of the frame ctx: the lexical
+   scopes, the def target, the default visibility, the method (for super)
+   and its block. */
 static void fx_frame_context(FxFrame *top, const FxFrame *ctx) {
+  top->nest = ctx->nest;
   top->definee = ctx->definee;
   top->singleton_defs = ctx->singleton_defs;
   top->vis = ctx->vis;
@@ -522,6 +524,7 @@ static void fx_fill_run(const FxSource *s) {
   SP_GC_SAVE();
   const pm_program_node_t *prog = (const pm_program_node_t *)s->root;
   FX_FRAME(top, &prog->locals, L.main, L.object);
+  top.vis = FX_VIS_PRIVATE;   /* a top-level def is a private method of Object */
   fx_frame_tag(&top, FX_TR_TOP, NULL, NULL, NULL, 0, 1);
   fx_eval_stmts(&top, prog->statements);
 }
@@ -590,11 +593,13 @@ static sp_RbVal fx_run_source_as(const FxSource *s, int main) {
   /* a backtrace names the top level of a file that a require or a load
      runs "<top (required)>" (levels of a FX_TR_TOP entry, fx_bt_label) */
   if (!main) fx_frame_tag(&top, FX_TR_TOP, NULL, NULL, NULL, 0, 1);
-  if (main && !toplevel) {
+  /* the main program only: a source of the API can run before it (a call
+     from the top level of the kernel), and takes neither */
+  if (main == FX_RUN_MAIN && !toplevel) {
     toplevel = 1;
     fx_const_set(L.object, sp_sym_intern("TOPLEVEL_BINDING"), fx_binding_new(&top, "<main>", 0));
   }
-  if (main && fx_before_main) {
+  if (main == FX_RUN_MAIN && fx_before_main) {
     void (*before)(void) = fx_before_main;
     fx_before_main = NULL;
     before();

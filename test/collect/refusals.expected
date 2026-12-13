@@ -646,6 +646,20 @@ spinel: 1 refusal, nothing written
 == test/reject/class_macro_after_a_method_of_to_proc_called.rb [promote] rc=1
 spinel: test/reject/class_macro_after_a_method_of_to_proc_called.rb:6: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_a_method_redefines_it_in_class_eval.rb [default] rc=1
+spinel: test/reject/class_macro_after_a_method_redefines_it_in_class_eval.rb:7: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: test/reject/class_macro_after_a_method_redefines_it_in_class_eval.rb:9: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_a_method_redefines_it_in_class_eval.rb [promote] rc=1
+spinel: test/reject/class_macro_after_a_method_redefines_it_in_class_eval.rb:7: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: test/reject/class_macro_after_a_method_redefines_it_in_class_eval.rb:9: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 2 refusals, nothing written
+== test/reject/class_macro_after_a_method_redefines_its_helper.rb [default] rc=1
+spinel: test/reject/class_macro_after_a_method_redefines_its_helper.rb:6: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_a_method_redefines_its_helper.rb [promote] rc=1
+spinel: test/reject/class_macro_after_a_method_redefines_its_helper.rb:6: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
 == test/reject/class_macro_after_a_program_require_that_defines.rb [default] rc=1
 spinel: test/reject/class_macro_after_a_program_require_that_defines.rb:4: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
@@ -663,6 +677,12 @@ spinel: test/reject/class_macro_after_a_stored_define_singleton_method.rb:5: Mod
 spinel: 1 refusal, nothing written
 == test/reject/class_macro_after_a_stored_define_singleton_method.rb [promote] rc=1
 spinel: test/reject/class_macro_after_a_stored_define_singleton_method.rb:5: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_a_stored_proc_redefines_it.rb [default] rc=1
+spinel: test/reject/class_macro_after_a_stored_proc_redefines_it.rb:7: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
+spinel: 1 refusal, nothing written
+== test/reject/class_macro_after_a_stored_proc_redefines_it.rb [promote] rc=1
+spinel: test/reject/class_macro_after_a_stored_proc_redefines_it.rb:7: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
 spinel: 1 refusal, nothing written
 == test/reject/class_macro_after_alias_name_a_builtin_runs_a_stored_block.rb [default] rc=1
 spinel: test/reject/class_macro_after_alias_name_a_builtin_runs_a_stored_block.rb:6: Module#define_method with a non-literal name is not supported; use a literal Symbol or String (see docs/limitations.md)
@@ -2256,6 +2276,18 @@ spinel: 1 refusal, nothing written
 == test/reject/kernel_class_eval_def_class_value_receiver.rb [promote] rc=1
 spinel: test/reject/kernel_class_eval_def_class_value_receiver.rb:16: unsupported call: node N (CallNode `class_eval`) recv=LocalVariableReadNode/ty48 argc=0
 spinel: 1 refusal, nothing written
+== test/reject/lastline_singleton_uncalled_method_write.rb [default] rc=1
+spinel: test/reject/lastline_singleton_uncalled_method_write.rb:9: singleton method on a receiver spinel cannot trace to one `new` of a user class or Object (a String, an Array, a parameter, a value read out of a collection, a class held in a variable): no call on it would reach the method
+spinel: 1 refusal, nothing written
+== test/reject/lastline_singleton_uncalled_method_write.rb [promote] rc=1
+spinel: test/reject/lastline_singleton_uncalled_method_write.rb:9: singleton method on a receiver spinel cannot trace to one `new` of a user class or Object (a String, an Array, a parameter, a value read out of a collection, a class held in a variable): no call on it would reach the method
+spinel: 1 refusal, nothing written
+== test/reject/lazy_chain_forced_by_unfused_call.rb [default] rc=1
+spinel: test/reject/lazy_chain_forced_by_unfused_call.rb:5: unsupported a lazy chain forced by `each_slice` (an Enumerator::Lazy is fused into the call that forces it: first, to_a, force, or each { } or each_with_index { } after a stage such as map or select): node N (CallNode `each_slice`) recv=CallNode/ty0 argc=1 arg0ty3
+spinel: 1 refusal, nothing written
+== test/reject/lazy_chain_forced_by_unfused_call.rb [promote] rc=1
+spinel: test/reject/lazy_chain_forced_by_unfused_call.rb:5: unsupported a lazy chain forced by `each_slice` (an Enumerator::Lazy is fused into the call that forces it: first, to_a, force, or each { } or each_with_index { } after a stage such as map or select): node N (CallNode `each_slice`) recv=CallNode/ty0 argc=1 arg0ty3
+spinel: 1 refusal, nothing written
 == test/reject/lazy_chain_in_global.rb [default] rc=1
 spinel: test/reject/lazy_chain_in_global.rb:3: unsupported a lazy chain held in an instance, class or global variable or a constant (an Enumerator::Lazy is fused into the call that forces it; keep the chain in a local or force it where it is built): node N (CallNode `lazy`) recv=ArrayNode/ty18 argc=0
 spinel: 1 refusal, nothing written
@@ -2492,6 +2524,36 @@ spinel: 1 refusal, nothing written
 == test/reject/method_of_package_native_func.rb [promote] rc=1
 spinel: test/reject/method_of_package_native_func.rb:8: Base64.method(:strict_decode64) is not supported: a Method object of a package's native function has no compiled function to bind. Call Base64.strict_decode64 directly, or wrap it in a lambda
 spinel: 1 refusal, nothing written
+== test/reject/mixin_class_methods_block_direct_const.rb [default] rc=1
+spinel: test/reject/mixin_class_methods_block_direct_const.rb:4: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty7
+spinel: 1 refusal, nothing written
+== test/reject/mixin_class_methods_block_direct_const.rb [promote] rc=1
+spinel: test/reject/mixin_class_methods_block_direct_const.rb:4: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty7
+spinel: 1 refusal, nothing written
+== test/reject/mixin_class_methods_block_override_const_defined.rb [default] rc=1
+spinel: test/reject/mixin_class_methods_block_override_const_defined.rb:4: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty7
+spinel: 1 refusal, nothing written
+== test/reject/mixin_class_methods_block_override_const_defined.rb [promote] rc=1
+spinel: test/reject/mixin_class_methods_block_override_const_defined.rb:4: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty7
+spinel: 1 refusal, nothing written
+== test/reject/mixin_class_methods_block_override_const_get.rb [default] rc=1
+spinel: test/reject/mixin_class_methods_block_override_const_get.rb:4: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty7
+spinel: 1 refusal, nothing written
+== test/reject/mixin_class_methods_block_override_const_get.rb [promote] rc=1
+spinel: test/reject/mixin_class_methods_block_override_const_get.rb:4: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty7
+spinel: 1 refusal, nothing written
+== test/reject/mixin_class_methods_block_override_const_set.rb [default] rc=1
+spinel: test/reject/mixin_class_methods_block_override_const_set.rb:4: unsupported call: node N (CallNode `const_defined?`) recv=SelfNode/ty48 argc=2 arg0ty7
+spinel: 1 refusal, nothing written
+== test/reject/mixin_class_methods_block_override_const_set.rb [promote] rc=1
+spinel: test/reject/mixin_class_methods_block_override_const_set.rb:4: unsupported call: node N (CallNode `const_defined?`) recv=SelfNode/ty48 argc=2 arg0ty7
+spinel: 1 refusal, nothing written
+== test/reject/mixin_class_methods_block_override_module_eval.rb [default] rc=1
+spinel: test/reject/mixin_class_methods_block_override_module_eval.rb:4: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty7
+spinel: 1 refusal, nothing written
+== test/reject/mixin_class_methods_block_override_module_eval.rb [promote] rc=1
+spinel: test/reject/mixin_class_methods_block_override_module_eval.rb:4: unsupported call: node N (CallNode `const_set`) recv=-/ty-1 argc=2 arg0ty7
+spinel: 1 refusal, nothing written
 == test/reject/module_function_after_a_block_passed_on_that_redefines.rb [default] rc=1
 spinel: test/reject/module_function_after_a_block_passed_on_that_redefines.rb:13: M.item: a module_function that runs after the load (in a method, a block or a lambda), where more than one def of the method may be live, is not supported
 == test/reject/module_function_after_a_block_passed_on_that_redefines.rb [promote] rc=1
@@ -2656,6 +2718,12 @@ spinel: 1 refusal, nothing written
 spinel: test/reject/rational_pow_bignum.rb:7: the receiver of a Float `**` given a Rational, which no conversion keeps in its sp_float slot
 spinel: 1 refusal, nothing written
 == test/reject/rational_pow_bignum.rb [promote] rc=0
+== test/reject/rational_to_r_takes_block.rb [default] rc=1
+spinel: test/reject/rational_to_r_takes_block.rb:6: Kernel#Rational of an object whose #to_r takes a block (block_given? or yield): the conversion has no function of it to call
+spinel: 1 refusal, nothing written
+== test/reject/rational_to_r_takes_block.rb [promote] rc=1
+spinel: test/reject/rational_to_r_takes_block.rb:6: Kernel#Rational of an object whose #to_r takes a block (block_given? or yield): the conversion has no function of it to call
+spinel: 1 refusal, nothing written
 == test/reject/recursive_default_reads_block.rb [default] rc=1
 spinel: test/reject/recursive_default_reads_block.rb:5: unsupported default of `m`'s parameter `y` that calls `m` again with that argument omitted (one reading the caller's block or `super` cannot be moved into a method of its own): node N (ParenthesesNode)
 spinel: 1 refusal, nothing written
@@ -2668,6 +2736,14 @@ spinel: 1 refusal, nothing written
 == test/reject/redo_unlabeled_iterator.rb [promote] rc=1
 spinel: test/reject/redo_unlabeled_iterator.rb:9: redo in this block (its iterator cannot re-run the body)
 spinel: 1 refusal, nothing written
+== test/reject/reinit_base_typed_argument.rb [default] rc=1
+spinel: test/reject/reinit_base_typed_argument.rb:9: a method calls initialize on an object whose class's initialize uses super, yield or block_given?, so the call cannot run it as a plain method here. Move the shared code to a method of its own and call that from both.
+== test/reject/reinit_base_typed_argument.rb [promote] rc=1
+spinel: test/reject/reinit_base_typed_argument.rb:9: a method calls initialize on an object whose class's initialize uses super, yield or block_given?, so the call cannot run it as a plain method here. Move the shared code to a method of its own and call that from both.
+== test/reject/reinit_base_typed_receiver.rb [default] rc=1
+spinel: test/reject/reinit_base_typed_receiver.rb:9: a method calls initialize on an object whose class's initialize uses super, yield or block_given?, so the call cannot run it as a plain method here. Move the shared code to a method of its own and call that from both.
+== test/reject/reinit_base_typed_receiver.rb [promote] rc=1
+spinel: test/reject/reinit_base_typed_receiver.rb:9: a method calls initialize on an object whose class's initialize uses super, yield or block_given?, so the call cannot run it as a plain method here. Move the shared code to a method of its own and call that from both.
 == test/reject/reinit_bound_subclass_initialize.rb [default] rc=1
 spinel: test/reject/reinit_bound_subclass_initialize.rb:8: a method calls initialize on an object whose class's initialize uses super, yield or block_given?, so the call cannot run it as a plain method here. Move the shared code to a method of its own and call that from both.
 == test/reject/reinit_bound_subclass_initialize.rb [promote] rc=1
@@ -2777,6 +2853,24 @@ spinel: test/reject/ruby_engine_guard_singleton_hook.rb:3: unsupported call: nod
 spinel: 1 refusal, nothing written
 == test/reject/ruby_engine_guard_singleton_hook.rb [promote] rc=1
 spinel: test/reject/ruby_engine_guard_singleton_hook.rb:3: unsupported call: node N (CallNode `define_method`) recv=LocalVariableReadNode/ty48 argc=1 arg0ty7
+spinel: 1 refusal, nothing written
+== test/reject/runtime_condition_def_list_boxed_builtin.rb [default] rc=1
+spinel: test/reject/runtime_condition_def_list_boxed_builtin.rb:11: a method defined under a condition only the run time decides is not answered for by respond_to?, method_defined?, instance_methods and their kin (it would answer as if the branch had run); see docs/limitations.md
+spinel: 1 refusal, nothing written
+== test/reject/runtime_condition_def_list_boxed_builtin.rb [promote] rc=1
+spinel: test/reject/runtime_condition_def_list_boxed_builtin.rb:11: a method defined under a condition only the run time decides is not answered for by respond_to?, method_defined?, instance_methods and their kin (it would answer as if the branch had run); see docs/limitations.md
+spinel: 1 refusal, nothing written
+== test/reject/runtime_condition_def_list_boxed_class_value.rb [default] rc=1
+spinel: test/reject/runtime_condition_def_list_boxed_class_value.rb:11: a method defined under a condition only the run time decides is not answered for by respond_to?, method_defined?, instance_methods and their kin (it would answer as if the branch had run); see docs/limitations.md
+spinel: 1 refusal, nothing written
+== test/reject/runtime_condition_def_list_boxed_class_value.rb [promote] rc=1
+spinel: test/reject/runtime_condition_def_list_boxed_class_value.rb:11: a method defined under a condition only the run time decides is not answered for by respond_to?, method_defined?, instance_methods and their kin (it would answer as if the branch had run); see docs/limitations.md
+spinel: 1 refusal, nothing written
+== test/reject/runtime_condition_def_list_boxed_receiver.rb [default] rc=1
+spinel: test/reject/runtime_condition_def_list_boxed_receiver.rb:11: a method defined under a condition only the run time decides is not answered for by respond_to?, method_defined?, instance_methods and their kin (it would answer as if the branch had run); see docs/limitations.md
+spinel: 1 refusal, nothing written
+== test/reject/runtime_condition_def_list_boxed_receiver.rb [promote] rc=1
+spinel: test/reject/runtime_condition_def_list_boxed_receiver.rb:11: a method defined under a condition only the run time decides is not answered for by respond_to?, method_defined?, instance_methods and their kin (it would answer as if the branch had run); see docs/limitations.md
 spinel: 1 refusal, nothing written
 == test/reject/runtime_condition_def_list_inherited.rb [default] rc=1
 spinel: test/reject/runtime_condition_def_list_inherited.rb:11: a method defined under a condition only the run time decides is not answered for by respond_to?, method_defined?, instance_methods and their kin (it would answer as if the branch had run); see docs/limitations.md

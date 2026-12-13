@@ -752,6 +752,13 @@ static int res_tail_add(ResTail *t, int id) {
   t->ids[t->n++] = id;
   return 1;
 }
+/* Both fold queries run during inference and again when choosing the
+   accumulator slot. After the seal read the current body (including an
+   enclosing arm's binding), as nullable_int_value does. */
+static TyKind fold_node_type(Compiler *c, int node) {
+  return c->repr_sealed ? comp_ntype(c, node) : infer_type(c, node);
+}
+
 /* reduce_empty_seed_kind's walk: does n (the block's value, or a
    statement's last expression) answer the accumulator p0 -- p0 itself, a
    push into it, or a branch whose arms all do? The reads of p0 and the
@@ -862,7 +869,7 @@ static int res_body_ok(Compiler *c, int n, int parent, int top, const char *p0, 
       int a = nt_ref(nt, n, "arguments"), ac = 0;
       const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &ac) : NULL;
       if (ac == 1) {
-        TyKind t = infer_type(c, av[0]);
+        TyKind t = fold_node_type(c, av[0]);
         if (*elem == TY_VOID) *elem = t;
         else if (*elem != t) *elem = *elem == TY_UNKNOWN || t == TY_UNKNOWN ? TY_UNKNOWN : TY_POLY;
       }
@@ -917,7 +924,7 @@ int fold_block_may_answer_nil(Compiler *c, int blk) {
   int body = nt_ref(nt, blk, "body");
   int bn = 0; const int *bb = body >= 0 ? nt_arr(nt, body, "body", &bn) : NULL;
   if (bn > 0) {
-    TyKind bt = infer_type(c, bb[bn - 1]);
+    TyKind bt = fold_node_type(c, bb[bn - 1]);
     if (bt == TY_NIL || (ty_is_int_or_float(bt) && nullable_int_value(c, bb[bn - 1]))) return 1;
   }
   return block_next_value_nullable(c, blk);
@@ -1004,8 +1011,8 @@ int infer_array_reduce(Compiler *c, int id, TyKind rt, TyKind *out) {
         if (sen == 0) it = TY_POLY_POLY_HASH;
       }
       if (it != TY_UNKNOWN) {
-        /* The accumulator is reassigned to the block body each iteration,
-           so an int seed folded over floats accumulates float. An array
+        /* A block observes the seed itself, then its own previous answer.
+           Join those values as assignments, not arithmetic operands. An array
            seed never numeric-promotes (`a << x` pre-types as an int shift
            before the accumulator's type shadows the block param). */
         int rblk = nt_ref(nt, id, "block");
@@ -1013,22 +1020,11 @@ int infer_array_reduce(Compiler *c, int id, TyKind rt, TyKind *out) {
         int rbn = 0; const int *rbb = rbody >= 0 ? nt_arr(nt, rbody, "body", &rbn) : NULL;
         if (rbn > 0 && !ty_is_array(it) && !ty_is_hash(it)) {
           TyKind bt = infer_type(c, rbb[rbn - 1]);
-          if (ty_is_numeric(bt)) it = ty_promote_numeric(it, bt);
-          /* A boxed block result (a poly element mixing into the fold, as
-             on a user Enumerable's materialized element array) cannot be
-             narrowed back to the seed's type without truncating: an int
-             seed folded over floats came out an Integer (#2982). */
-          else if (it != TY_POLY && ty_array_elem(rt) == TY_POLY &&
-                   (bt == TY_POLY || ty_is_object(bt) || bt == TY_RATIONAL ||
-                    bt == TY_COMPLEX || bt == TY_BIGINT)) it = TY_POLY;
-          /* a block yielding a boxed value (a Rational/Complex, or poly
-             because a fold OPERAND is poly -- a parameter called with
-             Integer and Rational call sites), or an object (an element of
-             an Array of one class), cannot fold back into a scalar numeric
-             seed slot, even over an int/float array (#3220, #3308) */
-          else if (it != TY_POLY && ty_is_numeric(it) &&
-                   (bt == TY_RATIONAL || bt == TY_COMPLEX ||
-                    bt == TY_POLY || bt == TY_BIGINT || ty_is_object(bt))) it = TY_POLY;
+          /* A block can change the accumulator's class even when the
+             array itself has a single concrete element type. */
+          if (ty_is_numeric(bt) || ty_is_numeric(it) || ty_is_object(it) ||
+              ty_array_elem(rt) == TY_POLY)
+            it = fold_accumulator_type(it, bt);
           /* a block that may answer nil (`{ nil }`, a method answering
              nil, an arm without a value) leaves nil in the accumulator,
              which the slot of a number, a Symbol or a boolean seed cannot
@@ -1146,6 +1142,8 @@ int infer_array_reduce(Compiler *c, int id, TyKind rt, TyKind *out) {
       if (!ty_is_untyped(bt) &&
           (ty_array_elem(rt) == TY_POLY || (ty_is_obj_array(rt) && bt != ty_array_elem(rt))))
         { *out = TY_POLY; return 1; }
+      if (ty_is_numeric(bt) && ty_is_numeric(ty_array_elem(rt)))
+        { *out = ty_unify(ty_array_elem(rt), bt); return 1; }
       if (bt != TY_UNKNOWN) { *out = bt; return 1; }
       /* Settled and still unknown: the body is an unresolved call, whose
          value is the boxed NoMethodError raise (`inject(:nope)` desugars
@@ -2248,7 +2246,8 @@ int infer_poly_call(Compiler *c, int id, TyKind rt, TyKind *out) {
       (is_each_walk(name) ||
        /* `v&.select` keeps the boxed answer, which holds the nil a nil
           receiver gives: an Enumerator slot reads it back as one */
-       (poly_blockless_enum_name(name) && !nt_safe_nav(nt, id))) &&
+       ((poly_blockless_enum_name(name) || (an_blockless_bang_enum_name(name) && an_bang_enum_consumed(c, id))) &&
+        !nt_safe_nav(nt, id))) &&
       !an_user_defines_or_reads(c, name))
     { *out = TY_ENUMERATOR; return 1; }
   /* A blockless each_char / each_byte / each_codepoint on the same
@@ -2269,6 +2268,22 @@ int infer_poly_call(Compiler *c, int id, TyKind rt, TyKind *out) {
       (argc == 0 || poly_lines_args(c, argc, argv)) && string_line_args(c, argc, argv) &&
       !an_user_defines_or_reads(c, name)) {
     infer_boxed_string_param(c, nt_ref(nt, id, "block"));
+    *out = TY_POLY;
+    return 1;
+  }
+  /* A boxed String split call with a block yields each piece and returns the
+     box it traversed (iter_boxed_str_block_arm), or the piece array when a
+     block argument is nil. */
+  if (recv >= 0 && rt == TY_POLY && sp_streq(name, "split") && argc <= 2 &&
+      nt_ref(nt, id, "block") >= 0 && !an_user_defines_or_reads(c, name)) {
+    int sb = nt_ref(nt, id, "block");
+    if (nt_kind(nt, sb) == NK_BlockNode) {
+      const char *sbp = block_param_name(c, sb, 0);
+      Scope *sbs = sbp ? comp_scope_of(c, sb) : NULL;
+      LocalVar *sbl = (sbs && sbp) ? scope_local(sbs, sbp) : NULL;
+      if (!an_read_only_inference() && sbl && !ty_is_string(sbl->type) && sbl->type != TY_POLY)
+        lv_set_type(sbl, sbl->type == TY_UNKNOWN ? TY_STRING : TY_POLY);
+    }
     *out = TY_POLY;
     return 1;
   }
@@ -2362,6 +2377,7 @@ int infer_poly_call(Compiler *c, int id, TyKind rt, TyKind *out) {
       (sp_streq(name, "message") || sp_streq(name, "result") ||
        sp_streq(name, "errno") || sp_streq(name, "error_code") ||
        sp_streq(name, "line") || sp_streq(name, "column") ||
+       is_enc_error_reader(name) ||
        sp_streq(name, "key") || sp_streq(name, "receiver") ||
        sp_streq(name, "backtrace") || sp_streq(name, "cause") ||
        sp_streq(name, "full_message") || sp_streq(name, "detailed_message") ||
@@ -2488,28 +2504,12 @@ int infer_poly_call(Compiler *c, int id, TyKind rt, TyKind *out) {
      a fresh object, boxed poly (#2888). */
   if (recv >= 0 && rt == TY_POLY && sp_streq(name, "new") &&
       !an_user_recv_defines_method(c, name)) {
-    /* a block goes to each class's `&blk`; a yielding initialize has none,
-       and takes a literal spliced into its arm -- this one, or the one a
-       yielding method forwarding its own block inlines with (codegen's
-       ctor_block_arm_refused) */
-    int blk = nt_ref(nt, id, "block");
-    int blk_ok = blk < 0 || nt_kind(nt, blk) == NK_BlockNode;
-    if (!blk_ok && nt_kind(nt, blk) == NK_BlockArgumentNode) {
-      Scope *es = comp_scope_of(c, id);
-      int fx = nt_ref(nt, blk, "expression");
-      const char *fn = nt_kind(nt, fx) == NK_LocalVariableReadNode ? nt_str(nt, fx, "name") : NULL;
-      blk_ok = es && es->yields && es->blk_param && (fx < 0 || (fn && sp_streq(fn, es->blk_param)));
-    }
-    if (!blk_ok) {
-      /* a `&pr` also reaches a yielding initialize's proc form */
-      int by_proc = nt_kind(nt, blk) == NK_BlockArgumentNode;
-      blk_ok = 1;
-      for (int k = 0; k < c->nclasses && blk_ok; k++) {
-        int im = cplan_hook_target(c, id, k, "initialize", NULL);
-        if (im >= 0 && c->scopes[im].yields && !(by_proc && scope_proc_form_of(c, im) >= 0)) blk_ok = 0;
-      }
-    }
-    if (blk_ok) { *out = TY_POLY; return 1; }
+    /* (whatever the block: each class's `&blk` takes it, a yielding initialize a literal spliced into its arm or a
+       `&pr` through its proc form, and a class that can take neither has an arm of its own that raises
+       (codegen's ctor_block_arm_refused). A yielding initialize anywhere in the program left the call untyped,
+       and its object was read as nil where the receiver held another class.) */
+    *out = TY_POLY;
+    return 1;
   }
   return 0;
 }

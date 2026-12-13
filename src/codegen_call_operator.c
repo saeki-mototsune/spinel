@@ -508,6 +508,20 @@ static int emit_isa_runtime_flag_class(Compiler *c, const NodeTable *nt, const c
       return 1;
     }
   }
+  if (eff_rt == TY_METHOD) {
+    char mbuf[192];
+    int mci = -1;
+    const char *mcn = isa_match_class(c, argv[0], mbuf, sizeof mbuf, &mci);
+    if (!mcn) mcn = key_name(c, argv[0]);
+    if (mcn && (mci < 0 || class_is_builtin_class_reopen(c, mci)) &&
+        (sp_streq(mcn, "Method") || sp_streq(mcn, "UnboundMethod"))) {
+      int tm = ++g_tmp;
+      buf_printf(b, "({ sp_BoundMethod *_t%d = ", tm); emit_expr(c, recv, b);
+      buf_printf(b, "; (sp_bool)(_t%d && %s_t%d->unbound); })",
+                 tm, sp_streq(mcn, "UnboundMethod") ? "" : "!", tm);
+      return 1;
+    }
+  }
   return 0;
 }
 
@@ -1976,7 +1990,7 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
         int tC2 = ++g_tmp;
         /* marked to hand out the handle (`r = obj.buf.clear`): the
            receiver itself, as for the appends */
-        buf_printf(b, "({ sp_String *_t%d = SP_STR_HDL(%s); sp_String_set_bin(_t%d, (&(\"\\xff\")[1]));",
+        buf_printf(b, "({ sp_String *_t%d = %s; sp_String_set_bin(_t%d, (&(\"\\xff\")[1]));",
                    tC2, srefC.p, tC2);
         free(srefC.p);
         if (native_handle_wanted(c, id)) buf_printf(b, " _t%d; })", tC2);
@@ -2057,6 +2071,8 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
       /* +@ is the receiver itself: a value that can be nil passes through
          as its oint where the call's consumer takes one (unwrapped, nil's
          TypeError, otherwise) */
+      /* (promote: -(-2**63) is the Bignum where the analysis typed it boxed) */
+      int boxneg = rt == TY_INT && repr_of(c, id).kind == RK_BOXED;
       if (name[0] == '+' && (ty_is_int_or_float(rt)) && repr_has_opt(c, recv)) {
         oint_unwrap_open(c, id, rt, b); emit_oint_expr(c, recv, rt, b); oint_unwrap_close(c, id, b);
       }
@@ -2064,7 +2080,8 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
       /* an Integer's -@ is the mode's checked negation: -(-2**63) leaves
          the word (RangeError in raise mode) */
       else if (name[0] == '-' && rt == TY_INT && cmp_operand_may_be_nil(c, recv)) {
-        buf_puts(b, "sp_int_neg("); emit_scalar_operand_op(c, recv, name, b); buf_puts(b, ")");
+        buf_puts(b, boxneg ? "sp_poly_neg(sp_box_int(" : "sp_int_neg("); emit_scalar_operand_op(c, recv, name, b);
+        buf_puts(b, boxneg ? "))" : ")");
       }
       else if (name[0] == '-' && rt == TY_FLOAT && cmp_operand_may_be_nil(c, recv)) {
         buf_printf(b, "(%c", name[0]); emit_scalar_operand_op(c, recv, name, b); buf_puts(b, ")");
@@ -2077,7 +2094,7 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
       else {
         Buf ub; memset(&ub, 0, sizeof ub); emit_expr(c, recv, &ub);
         const char *ut = ub.p ? ub.p : "";
-        if (name[0] == '-' && rt == TY_INT) buf_printf(b, "sp_int_neg(%s)", ut);
+        if (name[0] == '-' && rt == TY_INT) buf_printf(b, boxneg ? "sp_poly_neg(sp_box_int(%s))" : "sp_int_neg(%s)", ut);
         else buf_printf(b, "(%c%s%s)", name[0], ut[0] == name[0] ? " " : "", ut);
         free(ub.p);
       } }
@@ -2253,8 +2270,12 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
       case OPK_CMP:
         /* default Object#<=>: 0 when the operands are the same object or ==, nil
            otherwise. Only for a reference user object with no user `<=>` (#2686). */
+        /* (nor one a class below defines: the general call dispatches on the
+           class the object is, where a Gold held as a Coin compared as
+           Object's) */
         if (argc == 1 && ty_is_object(rt) &&
             !comp_ty_value_obj(c, rt) && !cplan_has_method(c, id, ty_object_class(rt), "<=>", 0) &&
+            !cplan_overridden(c, ty_object_class(rt), "<=>", 0) &&
             comp_native_method_find(c, ty_object_class(rt), "<=>", 1, 0) < 0) {
           const ClassInfo *rci = &c->classes[ty_object_class(rt)];
           const char *cn = rci->c_name;
@@ -2262,7 +2283,7 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
              field-wise one): CRuby's rb_equal, the same object first, then ==;
              and a boxed operand, which may be the object itself */
           if (rci->is_struct || rci->is_data || cplan_has_method(c, id, ty_object_class(rt), "==", 0) ||
-              repr_of(c, argv[0]).kind == RK_BOXED) {
+              cplan_overridden(c, ty_object_class(rt), "==", 0) || repr_of(c, argv[0]).kind == RK_BOXED) {
             int ta = ++g_tmp, tb = ++g_tmp;
             buf_printf(b, "({ sp_RbVal _t%d = ", ta); emit_boxed(c, recv, b);
             buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_RbVal _t%d = ", ta, tb); emit_boxed(c, argv[0], b);

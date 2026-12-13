@@ -113,6 +113,16 @@ Codegen still calls back into inference in a few places (`infer_type`,
 the type it needs. Each one is a fact a layer should carry; they are being retired,
 and a new one is the old way.
 
+For `reduce` and `inject`, `fold_binding` compares the accumulator, element
+and optional index with the block's local slots. Matching slots use the
+settled types. For a different binding, `view_push_fold` replays the
+recorded body types if the captured locals still match. Otherwise it
+saves the enclosing state and infers the body under the new binding.
+`fold_view_restore` restores the slots and body on exit or refusal,
+including call decisions and widening origins after temporary inference.
+`--arm-check` independently types the body even for matching slots and
+checks the recorded types for changed bindings.
+
 ## Adding analysis state
 
 First find the layer that owns the fact in

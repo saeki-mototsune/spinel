@@ -9,6 +9,7 @@
 #include "builtin_ops.h"
 #include "call_plan.h"
 #include "codegen_call_arms.h"
+#include "value_pos.h"
 
 /* Table-driven module / class-method arm dispatch. Each table entry binds a
    Ruby method name and arity range [min_argc, max_argc] (max_argc < 0 for
@@ -297,7 +298,10 @@ typedef struct {
 
 /* The permission bits, an sp_oint (nil is CRuby's default) */
 static void emit_perm_expr(Compiler *c, int n, Buf *b) {
-  if (yield_site_type(c, n) == TY_POLY) { buf_puts(b, "sp_poly_arg_perm("); emit_expr(c, n, b); buf_puts(b, ")"); }
+  TyKind t = yield_site_type(c, n);
+  if (t == TY_POLY) { buf_puts(b, "sp_poly_arg_perm("); emit_expr(c, n, b); buf_puts(b, ")"); }
+  /* (one of another kind -- a String -- is CRuby's TypeError, as a boxed one's is) */
+  else if (t != TY_INT && t != TY_NIL) { buf_puts(b, "sp_poly_arg_perm("); emit_boxed(c, n, b); buf_puts(b, ")"); }
   else emit_oint_expr(c, n, TY_INT, b);
 }
 
@@ -488,7 +492,14 @@ static int emit_file_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
                        tv, tv, tv, tv, tv, tp, tv);
           }
           else emit_oint_expr(c, argv[1], TY_INT, b);
-          if (argc == 3) {
+          TyKind ot = argc == 3 ? repr_as_ty(c, argv[2]) : TY_INT;
+          if (argc == 3 && (ot == TY_NIL || ot == TY_POLY || (ot == TY_INT && repr_opt_producer(c, argv[2])))) {
+            /* (a nil offset reads from the start, as CRuby's does) */
+            buf_printf(b, "; sp_oint _t%d = ", to); emit_oint_expr(c, argv[2], TY_INT, b);
+            buf_printf(b, "; const char *_t%d = _t%d.nil ? sp_file_read_o(_t%d, _t%d) : sp_file_read_at_o(_t%d, _t%d, _t%d.v); ",
+                       tr, to, tp, tl, tp, tl, to);
+          }
+          else if (argc == 3) {
             buf_printf(b, "; sp_int _t%d = ", to); emit_int_expr(c, argv[2], b);
             buf_printf(b, "; const char *_t%d = sp_file_read_at_o(_t%d, _t%d, _t%d); ", tr, tp, tl, to);
           }
@@ -741,6 +752,27 @@ static int emit_file_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
     if (is_open_constructor(name)) {
       int block = nt_ref(nt, id, "block");
       int kw_mode = -1;
+      /* File.new(fd [, mode] [, path:, autoclose:]): the descriptor's handle,
+         as IO.new's, named by path: (sp_File_for_fd_path) */
+      if (sp_streq(name, "new") && block < 0 && argc >= 1 && repr_as_ty(c, argv[0]) == TY_INT) {
+        int kwh = nt_argv_kwh(nt, argv, argc);
+        int pk = kwh >= 0 ? kwh_lookup(nt, kwh, "path") : -1, ak = kwh >= 0 ? kwh_lookup(nt, kwh, "autoclose") : -1;
+        int mk = kwh >= 0 ? kwh_lookup(nt, kwh, "mode") : -1;
+        buf_puts(b, "sp_File_for_fd_path(");
+        emit_int_expr(c, argv[0], b);
+        buf_puts(b, ", ");
+        if (argc >= 2 && argv[1] != kwh) emit_str_expr(c, argv[1], b);
+        else if (mk >= 0) emit_str_expr(c, mk, b);
+        else buf_puts(b, "\"\"");
+        buf_puts(b, ", ");
+        if (ak >= 0) emit_kw_flag(c, ak, b);
+        else buf_puts(b, "1");
+        buf_puts(b, ", ");
+        if (pk >= 0) emit_str_expr(c, pk, b);
+        else buf_puts(b, "NULL");
+        buf_puts(b, ")");
+        return 1;
+      }
       /* a literal `encoding:` or `external_encoding:` of UTF-8 or BINARY is
          the handle's, whatever Encoding.default_external is */
       FileOpenSite fo = { .path = argv[0], .enc_lit = KWH_ENC_NONE, .enc_rt = -1 };
@@ -810,7 +842,7 @@ static int emit_file_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
         buf_printf(b, "sp_File *lv_%s = _t%d; ", frn, tf);
         emit_param_cell_publish(c, block, fp, b, 0);
       }
-      int wrap = ie_body_has_break_next(c, bbody);
+      int wrap = vp_first_jump(c->nt, bbody, VJ_BREAK | VJ_NEXT) >= 0;
       CgLoopState sv_loop = g_cg.loop;
       CgPre sv_pre = { g_pre, g_indent };
       char result[32];
@@ -824,6 +856,7 @@ static int emit_file_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
         }
         sv_loop = cg_loop_enter();
         g_ie_next_var = g_loop_break_var = scalar ? result : NULL;
+        g_loop_break_ty = res;
         g_ie_res_poly = rr.kind == RK_BOXED; g_ie_next_ty = res; g_ie_next_oint = 0;
         g_brk_ser_var = NULL;
         sv_pre = cg_pre_enter(b, 0);
@@ -1348,6 +1381,23 @@ static int emit_time_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
 
 int emit_call_file_dir_time_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv) {
   int rcore = const_recv_core_class(c, recv);
+  /* (a File or Dir class method that runs its block splices a literal one: a `&` argument the forward left
+     (desugar_value_callable_forwards: one not a Proc, a Method or nil, whose conversion CRuby makes at run time)
+     would go unrun. One the method the program called ignores (Dir[]) is converted ahead of the call, as CRuby
+     converts it after the arguments, where they run nothing) */
+  int blk = nt_ref(nt, id, "block");
+  if ((rcore == CORE_FILE || rcore == CORE_DIR) && blk >= 0 && nt_kind(nt, blk) == NK_BlockArgumentNode) {
+    Buf pb = {0}, ab = {0};
+    int ign = builtin_cmethod_block_use(core_class_name(rcore), cplan_call_name(nt, id), NULL, NULL) == BU_IGNORES;
+    if (!ign ? builtin_cmethod_block_use(core_class_name(rcore), name, NULL, NULL) == BU_RUNS : !emit_ignored_block_arg(c, id, &pb))
+      unsupported_feature(c, id, "a File or Dir class method given a `&` argument that is not a Proc, a Method or "
+                                 "nil, or one Dir[] ignores after arguments that act");
+    int r = ign && (rcore == CORE_FILE ? emit_file_class_arms(c, id, &ab, nt, name, rcore, argc, argv)
+                                       : emit_dir_class_arms(c, id, &ab, nt, name, argc, argv));
+    if (r) buf_printf(b, pb.p ? "({ %s%s; })" : "%s%s", pb.p ? pb.p : "", ab.p ? ab.p : "");
+    free(pb.p); free(ab.p);
+    if (r || ign) return r;
+  }
   if (rcore == CORE_FILE || rcore == CORE_FILETEST)
     return emit_file_class_arms(c, id, b, nt, name, rcore, argc, argv);
   if (rcore == CORE_DIR)
@@ -2089,8 +2139,8 @@ int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable 
           if (sym_ok) buf_printf(b, "_t%d.tag == SP_TAG_SYM ? sp_time_s_parse_sym(%s, sp_sym_to_s((sp_sym)_t%d.v.i)) : ", tv, tfn, tv);
           buf_printf(b, "%s(_t%d.tag == SP_TAG_NIL ? (const char *)0 : ", tfn, tv);
           if (sp_streq(tfn, "sp_time_s_httpdate"))
-            buf_printf(b, "(!sp_rbval_is_string(_t%d) && !sp_poly_is_strbuf(_t%d))"
-                          " ? (sp_raise_nomethod(sp_nomethod_msg(\"match?\", _t%d)), (const char *)0) : ", tv, tv, tv);
+            buf_printf(b, "!sp_rbval_is_string(_t%d)"
+                          " ? (sp_raise_nomethod(sp_nomethod_msg(\"match?\", _t%d)), (const char *)0) : ", tv, tv);
           buf_printf(b, "sp_poly_arg_str_chk(_t%d)); })", tv);
         }
         return 1;

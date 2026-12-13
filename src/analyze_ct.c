@@ -610,8 +610,6 @@ static int ct_interp_can_be(const NodeTable *nt, int node, const char *meth) {
    can't read passes the arguments it is given, which the scan reads at
    the send: it is not read as a caller of every method. */
 static int ct_param_can_be(const NodeTable *nt, const int *parent, int count, int d, int i, const char *meth, int depth) {
-  static const char *const refs[] = { "method", "public_method", "instance_method", "public_instance_method",
-                                      "singleton_method", NULL };
   const char *dn = nt_str(nt, d, "name");
   if (!dn) return 1;
   int defs = 0;
@@ -630,7 +628,7 @@ static int ct_param_can_be(const NodeTable *nt, const int *parent, int count, in
     if (!sent) continue;
     /* a Method object of the name (`method(:m)`, through a send too) */
     if (an > from && ct_eq(ct_lit_name(nt, av[from]), dn))
-      for (int r = 0; refs[r]; r++) if (ct_eq(sent, refs[r])) return 1;
+      if (is_method_object_maker(sent)) return 1;
     if (ct_eq(sent, "alias_method") && an - from == 2 && ct_eq(ct_lit_name(nt, av[from + 1]), dn)) return 1;
     /* a `new` runs the built class's initialize with its arguments: any
        class's, as the scan does not place the receiver */
@@ -1423,7 +1421,7 @@ static CtConstIdx *ct_const_idx(const NodeTable *nt, int count);
 static int ct_runs_after(const NodeTable *nt, const int *parent, const CtLoopAt *at, int id);
 static int ct_macro_core(void *host, const char *meth) {
   CtMacroHost *m = host;
-  return elab_method_at(m->c, m->cls, meth, 1, m->p, NULL) == ELAB_NO;
+  return elab_method_at(m->c, m->cls, meth, 1, m->p, NULL) == ELAB_NO && !elab_name_body_held(m->c, meth, m->cls);
 }
 
 /* the macro a call of meth on self runs at p: the def of the program's
@@ -1431,8 +1429,11 @@ static int ct_macro_core(void *host, const char *meth) {
 static int ct_macro_def(void *host, const char *meth) {
   CtMacroHost *m = host;
   const LrDef *d = NULL;
+  /* (a version a method body makes is in no history while the walk
+     records: a body that ran before p may have replaced the def the
+     record answers, elab_name_body_held) */
   if (elab_method_at(m->c, m->cls, meth, 1, m->p, &d) != ELAB_YES || d->kind != LR_DEF || d->may ||
-      nt_kind(m->c->nt, d->node) != NK_DefNode || !elab_def_applied(m->c, d->node))
+      nt_kind(m->c->nt, d->node) != NK_DefNode || !elab_def_applied(m->c, d->node) || elab_name_body_held(m->c, meth, m->cls))
     return -1;
   return d->node;
 }
@@ -2391,7 +2392,7 @@ static int ct_fx_stmt(CtBind *b, Compiler *c, int list, int call, const CtFx *f)
    Enumerable` routes (desugar_extend_enumerable reads those), nor one
    singleton_method_added would see. In their bodies: no class, module,
    singleton class, nested def, alias or undef; no constant
-   (qualify_colliding_classes and refuse_unreachable_bare_constants read
+   (qualify_colliding_reads and refuse_unreachable_bare_constants read
    every reference, the steps before them its other shapes); no operator
    write (desugar_reopened_op_write); no call that loads, defines, reflects
    or opens a singleton class; and none of the other shapes a step before

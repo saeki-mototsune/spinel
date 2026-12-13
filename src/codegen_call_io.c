@@ -45,9 +45,9 @@ void emit_io_readlines_args(Compiler *c, const char *r, int path, const int *pos
   buf_printf(b, "const char *_t%d = %s; sp_int _t%d = 0; ", ts, g_writes_rs ? "sp_rs_default()" : "\"\\n\"", tl);
   if (np == 1)
     buf_printf(b, "if (sp_poly_nil_p(_t%d)) _t%d = NULL;\n"
-                  "else if (sp_rbval_is_string(_t%d) || sp_poly_is_strbuf(_t%d)) _t%d = sp_poly_arg_str_chk(_t%d);\n"
+                  "else if (sp_rbval_is_string(_t%d)) _t%d = sp_poly_arg_str_chk(_t%d);\n"
                   "else if ((_t%d = sp_poly_arg_int_chk(_t%d)) == 0) %s; ",
-               ta, ts, ta, ta, ts, ta, tl, ta, zr);
+               ta, ts, ta, ts, ta, tl, ta, zr);
   else
     buf_printf(b, "_t%d = sp_poly_nil_p(_t%d) ? NULL : sp_poly_arg_str_chk(_t%d); "
                   "if (!sp_poly_nil_p(_t%d) && (_t%d = sp_poly_arg_int_chk(_t%d)) == 0) %s; ",
@@ -146,12 +146,12 @@ static void emit_io_read_buffer(Compiler *c, const char *name, const char *r, co
 
 /* Can IO#reopen's argument be an IO without being one statically? A boxed
    value, or a program object whose #to_io the runtime dispatches
-   (class_to_io_dispatched). */
+   (cplan_to_io_hook). */
 static int reopen_arg_may_be_io(Compiler *c, int arg) {
   if (yield_site_type(c, arg) == TY_POLY) return 1;
   TyKind t = repr_as_ty(c, arg);
   int cid = ty_is_object(t) ? ty_object_class(t) : -1;
-  return cid >= 0 && !c->classes[cid].is_native_class && class_to_io_dispatched(c, ic_operand_host(c, arg), arg, cid);
+  return cid >= 0 && !c->classes[cid].is_native_class && cplan_to_io_hook(c, ic_operand_host(c, arg), arg, cid).mi >= 0;
 }
 
 /* reopen(other) on the handle text r: the IO other is or answers, else
@@ -206,7 +206,7 @@ static void emit_io_line_args_spread(Compiler *c, const int *argv, int argc, int
   if (kwh >= 0) emit_poly_kw_all(c, kwh, th, any, 1, b);
   buf_printf(b, "const char *_t%d = NULL; SP_GC_ROOT_STR(_t%d); ", ls, ls);
   if (who)
-    buf_printf(b, "sp_int _t%d = 0; sp_bool _t%dz = sp_io_line_args(_t%d, &_t%d, &_t%d, \"%s\"); _t%d = SP_STR_BC(_t%d); ",
+    buf_printf(b, "sp_int _t%d = 0; sp_bool _t%dz = sp_io_line_args(_t%d, &_t%d, &_t%d, \"%s\"); _t%d = sp_strface_bc_bytes(_t%d); ",
                ll, ll, tpa, ls, ll, who, ls, ls);
   else
     buf_printf(b, "sp_oint _t%d = sp_io_gets_args(_t%d, &_t%d); ", ll, tpa, ls);
@@ -293,7 +293,7 @@ static void emit_io_read_nonblock_buffer(Compiler *c, int id, int handle, Buf *b
   buf_printf(b, ", &_e%d); ", eof);
   if (handle) buf_printf(b, "_t%d; })", result);
   else if (repr_of(c, id).kind == RK_BOXED)
-    buf_printf(b, "_t%d ? SP_STR_BOX(_t%d) : (_e%d ? sp_box_nil() : sp_box_sym(sp_sym_intern(\"wait_readable\"))); })",
+    buf_printf(b, "_t%d ? sp_strface_box_h(_t%d) : (_e%d ? sp_box_nil() : sp_box_sym(sp_sym_intern(\"wait_readable\"))); })",
                result, result, eof);
   else buf_printf(b, "sp_strbuf_read(_t%d); })", result);
 }
@@ -1044,6 +1044,7 @@ enum {
 typedef struct {
   const char *name; PolyIoOp op; PolyIoGuard guard;
   const char *fn; const char *dir_fn; TyKind ret_ty; unsigned flags;
+  const char *count;   /* CRuby's count, which a call the arm cannot serve is told (ArgumentError) */
 } PolyIoArm;
 
 static const PolyIoArm *poly_io_arm_find(const char *name) {
@@ -1058,7 +1059,7 @@ static const PolyIoArm *poly_io_arm_find(const char *name) {
     { "fileno",            PIO_UNARY,         PIOG_ANY,            "sp_File_fileno",            "sp_Dir_fileno",    TY_UNKNOWN, 0 },
     { "puts",              PIO_PRINT,         PIOG_ANY,            NULL,                        NULL,               TY_UNKNOWN, PIO_F_IS_PUTS },
     { "print",             PIO_PRINT,         PIOG_ANY,            NULL,                        NULL,               TY_UNKNOWN, 0 },
-    { "putc",              PIO_PUTC,          PIOG_ANY,            NULL,                        NULL,               TY_UNKNOWN, 0 },
+    { "putc",              PIO_PUTC,          PIOG_ANY,            NULL,                        NULL,               TY_UNKNOWN, 0, "1" },
     { "eof?",              PIO_UNARY,         PIOG_ANY,            "sp_File_eof_p",             NULL,               TY_UNKNOWN, 0 },
     { "closed?",           PIO_UNARY,         PIOG_ANY,            "sp_File_closed_p",          NULL,               TY_UNKNOWN, PIO_ALT_Q_CLOSED },
     { "path",              PIO_PATH,          PIOG_ANY,            NULL,                        "sp_Dir_path_copy", TY_UNKNOWN, 0 },
@@ -1091,11 +1092,11 @@ static const PolyIoArm *poly_io_arm_find(const char *name) {
     { "autoclose=",        PIO_BOOL_SETTER,   PIOG_ARGC1_NO_ATTRW, "sp_File_set_autoclose",     NULL,               TY_UNKNOWN, PIO_F_ROOT_SETTER },
     { "close_on_exec=",    PIO_BOOL_SETTER,   PIOG_ARGC1_NO_ATTRW, "sp_File_set_close_on_exec", NULL,               TY_UNKNOWN, PIO_F_ROOT_SETTER },
     { "stat",              PIO_UNARY,         PIOG_ANY,            "sp_io_stat_handle",         NULL,               TY_UNKNOWN, PIO_F_ARGC0_INNER },
-    { "seek",              PIO_SEEK,          PIOG_ANY,            NULL,                        NULL,               TY_UNKNOWN, 0 },
+    { "seek",              PIO_SEEK,          PIOG_ANY,            NULL,                        NULL,               TY_UNKNOWN, 0, "1..2" },
     { "tell",              PIO_UNARY,         PIOG_ANY,            "sp_File_tell",              "sp_Dir_tell",      TY_UNKNOWN, 0 },
     { "pos",               PIO_UNARY,         PIOG_ANY,            "sp_File_tell",              "sp_Dir_tell",      TY_UNKNOWN, 0 },
-    { "pread",             PIO_PREAD,         PIOG_ANY,            NULL,                        NULL,               TY_UNKNOWN, 0 },
-    { "pwrite",            PIO_PWRITE,        PIOG_ANY,            NULL,                        NULL,               TY_UNKNOWN, 0 },
+    { "pread",             PIO_PREAD,         PIOG_ANY,            NULL,                        NULL,               TY_UNKNOWN, 0, "2..3" },
+    { "pwrite",            PIO_PWRITE,        PIOG_ANY,            NULL,                        NULL,               TY_UNKNOWN, 0, "2" },
     { "fsync",             PIO_UNARY,         PIOG_ANY,            "sp_File_fsync",             NULL,               TY_UNKNOWN, 0 },
     { "fdatasync",         PIO_UNARY,         PIOG_ANY,            "sp_File_fsync",             NULL,               TY_UNKNOWN, 0 },
     { "sync",              PIO_UNARY,         PIOG_ANY,            "sp_File_sync_p",            NULL,               TY_UNKNOWN, PIO_F_ARGC0_INNER },
@@ -1171,20 +1172,43 @@ static int emit_kernel_io_split(Compiler *c, int id, Buf *b, const NodeTable *nt
   view_pop(c, rview); view_unbind(rmark);
   if (!ok) view_unwind(vmark);
   if (ok) {
-    buf_printf(b, "({ %sif (_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_IO && _t%d.v.p) (void)(%s); else (void)(%s); ",
-               hb.p ? hb.p : "", tr, tr, tr, iob.p ? iob.p : "0", kb.p ? kb.p : "0");
+    buf_printf(b, "({ %s", hb.p ? hb.p : "");
+    /* (an instance of a class without Kernel's function, a blank slate, raises NoMethodError as the call would) */
+    int lack[16], nl = cplan_kernel_lacking_classes(c, recv, name, lack, 16);
+    for (int k = 0; k < nl; k++)
+      buf_printf(b, "if (_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == %d) sp_raise_nomethod(sp_nomethod_msg(\"%s\", _t%d)); else ",
+                 tr, tr, lack[k], name, tr);
+    buf_printf(b, "if (_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_IO && _t%d.v.p) (void)(%s); else (void)(%s); ",
+               tr, tr, tr, iob.p ? iob.p : "0", kb.p ? kb.p : "0");
     Repr r = repr_of(c, id);
     char held0[24]; snprintf(held0, sizeof held0, "_t%d", putc ? held[0] : 0);
     TyKind at0 = putc ? repr_as_ty(c, argv[0]) : TY_UNKNOWN;
     if (putc && boxed[0] && r.kind == RK_BOXED) buf_puts(b, held0);
     else if (putc && boxed[0]) emit_unbox_text(c, r.as_ty, held0, b);
-    else if (putc && r.kind == RK_BOXED) emit_boxed_text(c, at0, held0, b);
+    else if (putc && r.kind == RK_BOXED) emit_boxed_text_h(c, at0, at0 == TY_STRING, held0, b);
+    else if (putc && at0 == TY_STRING && call_handle_read_as_bytes(c, id))
+      buf_printf(b, "SP_STR_B(%s)", held0);
     else if (putc) buf_puts(b, held0);
     else buf_puts(b, r.kind == RK_BOXED || r.as_ty == TY_POLY ? "sp_box_nil()" : default_value_from_compiler(c, r.as_ty));
     buf_puts(b, "; })");
   }
   free(hb.p); free(iob.p); free(kb.p);
   return ok;
+}
+
+/* A call of boxed IO arm pa with a count CRuby refuses: the handle _t<tio> (an IO, or the receiver's NoMethodError
+   raised), then the arguments evaluated, then CRuby's ArgumentError, and the call's dead value; closes the arm's
+   statement expression */
+static void emit_poly_io_wrong_count_of(Compiler *c, int id, const char *count, int tio, int argc, const int *argv,
+                                        Buf *b) {
+  buf_printf(b, "(void)_t%d; ", tio);
+  for (int a = 0; a < argc; a++) { buf_puts(b, "(void)("); emit_boxed(c, argv[a], b); buf_puts(b, "); "); }
+  buf_printf(b, "sp_raise_cls(\"ArgumentError\", \"wrong number of arguments (given %d, expected %s)\"); %s; })",
+             argc, count, raise_tail_value_node(c, id));
+}
+static void emit_poly_io_wrong_count(Compiler *c, int id, const PolyIoArm *pa, int tio, int argc, const int *argv,
+                                     Buf *b) {
+  emit_poly_io_wrong_count_of(c, id, pa->count, tio, argc, argv, b);
 }
 
 /* the IO methods on a poly receiver that may hold a stream (write, read, gets, puts, print, ...) */
@@ -1468,8 +1492,9 @@ int emit_call_poly_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
     int mname = argc == 0 && sp_streq(name, "owned?");
     int rx_timeout = argc == 0 && pa && (pa->flags & PIO_ALT_RX_TO);
     int boxed_path = argc == 0 && pa && pa->op == PIO_PATH && repr_of(c, id).kind == RK_BOXED;
+    int exc_path = boxed_path && sp_streq(name, "path") && exc_subclass_defines(c, "path");
     int tdr = 0;
-    if (dirfn || qname || mname || rx_timeout) {
+    if (dirfn || qname || mname || rx_timeout || exc_path) {
       tdr = ++g_tmp;
       buf_puts(b, "({ "); tdr = hold_operand(c, recv, TY_POLY, 1, tdr, 1, " ", b);
       if (rx_timeout)
@@ -1482,6 +1507,11 @@ int emit_call_poly_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
       if (mname)
         buf_printf(b, "_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_MUTEX ? "
                       "sp_Mutex_owned((sp_mutex *)_t%d.v.p) : ", tdr, tdr, tdr);
+      /* LoadError#path and SyntaxError#path, where the receiver may be an
+         exception beside the program's own with a #path */
+      if (exc_path)
+        buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && _t%d.v.p && (_t%d.cls_id == SP_BUILTIN_EXCEPTION || sp_is_exc_subclass_cls(_t%d.cls_id))) "
+                      "? sp_poly_exc_acc(_t%d, \"path\") : ", tdr, tdr, tdr, tdr, tdr);
       if (dirfn) {
         buf_printf(b, "_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_DIR ? ", tdr, tdr);
         if (q_close) buf_printf(b, "((void)sp_Dir_close((sp_Dir *)_t%d.v.p), sp_box_nil()) : ", tdr);
@@ -1506,6 +1536,12 @@ int emit_call_poly_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
     if (pa) {
       switch (pa->op) {
       case PIO_UNARY:
+        /* every one of these takes no argument: a count it refuses is
+           CRuby's ArgumentError (a splat's count is the run time's) */
+        if (argc != 0 && !nt_argv_has_splat(nt, argv, argc)) {
+          emit_poly_io_wrong_count_of(c, id, "0", tio2, argc, argv, b);
+          break;
+        }
         if ((pa->flags & PIO_F_ARGC0_INNER) && argc != 0) goto fallback_fileno;
         buf_printf(b, "%s(_t%d); })", pa->fn, tio2);
         break;
@@ -1544,12 +1580,7 @@ int emit_call_poly_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
         if (argc == 1) {
           buf_printf(b, "sp_File_putc(_t%d, ", tio2); emit_boxed(c, argv[0], b); buf_puts(b, "); })");
         }
-        else if (!nt_argv_has_splat(nt, argv, argc)) {
-          buf_printf(b, "(void)_t%d; ", tio2);
-          for (int a = 0; a < argc; a++) { buf_puts(b, "(void)("); emit_boxed(c, argv[a], b); buf_puts(b, "); "); }
-          buf_printf(b, "sp_raise_cls(\"ArgumentError\", \"wrong number of arguments (given %d, expected 1)\"); %s; })",
-                     argc, raise_tail_value_node(c, id));
-        }
+        else if (!nt_argv_has_splat(nt, argv, argc)) emit_poly_io_wrong_count(c, id, pa, tio2, argc, argv, b);
         else goto fallback_fileno;
         break;
       case PIO_BM_GETC: {
@@ -1630,6 +1661,11 @@ int emit_call_poly_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
         buf_puts(b, "; })");
         break;
       case PIO_BOOL_SETTER:
+        /* the setter takes exactly one (sync= sent with none, or with two) */
+        if (argc != 1 && !nt_argv_has_splat(nt, argv, argc)) {
+          emit_poly_io_wrong_count_of(c, id, "1", tio2, argc, argv, b);
+          break;
+        }
         if ((pa->flags & PIO_F_ARGC1_INNER) && argc < 1) goto fallback_fileno;
         emit_io_bool_setter(c, id, tio, pa->fn, (pa->flags & PIO_F_ROOT_SETTER) != 0, argv[0], b);
         break;
@@ -1723,21 +1759,21 @@ int emit_call_poly_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
         else buf_printf(b, "sp_File_read(_t%d); })", tio2);
         break;
       case PIO_SEEK:
-        if (argc < 1) goto fallback_fileno;
+        if (argc < 1) { emit_poly_io_wrong_count(c, id, pa, tio2, argc, argv, b); break; }
         buf_printf(b, "sp_File_seek(_t%d, ", tio2);
         emit_int_expr_offt(c, argv[0], b); buf_puts(b, ", ");
         if (argc >= 2) emit_int_expr(c, argv[1], b); else buf_puts(b, "0");
         buf_puts(b, "); })");
         break;
       case PIO_PREAD:
-        if (argc < 1) goto fallback_fileno;
+        if (argc < 1) { emit_poly_io_wrong_count(c, id, pa, tio2, argc, argv, b); break; }
         buf_printf(b, "%s(_t%d, ", io_pread_entry(argc), tio2);
         emit_int_expr(c, argv[0], b); buf_puts(b, ", ");
         if (argc >= 2) emit_int_expr_offt(c, argv[1], b); else buf_puts(b, "0");
         buf_puts(b, "); })");
         break;
       case PIO_PWRITE:
-        if (argc < 1) goto fallback_fileno;
+        if (argc < 1) { emit_poly_io_wrong_count(c, id, pa, tio2, argc, argv, b); break; }
         buf_printf(b, "%s(_t%d, ", repr_as_ty(c, argv[0]) == TY_STRING
                                    ? "sp_File_pwrite_bin" : "sp_File_pwrite", tio2);
         emit_to_s_expr(c, argv[0], b); buf_puts(b, ", ");
@@ -2424,7 +2460,7 @@ int emit_call_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const ch
           else {
             Buf esep, elim, echomp; memset(&esep, 0, sizeof esep); memset(&elim, 0, sizeof elim); memset(&echomp, 0, sizeof echomp);
             gets_sep_arg_texts(c, argv, argc, 1, &esep, &elim, &echomp);
-            buf_printf(b, "const char *_t%d = SP_STR_BC(%s); SP_GC_ROOT_STR(_t%d); sp_int _t%d = %s; sp_bool _t%d = %s;",
+            buf_printf(b, "const char *_t%d = sp_strface_bc_bytes(%s); SP_GC_ROOT_STR(_t%d); sp_int _t%d = %s; sp_bool _t%d = %s;",
                        ls, esep.p, ls, ll, elim.p, lc, echomp.p);
             free(esep.p); free(elim.p); free(echomp.p);
             for (int k = 0; k < argc; k++)
@@ -2521,6 +2557,23 @@ int emit_call_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const ch
 }
 
 
+/* ARGF's gets, readline, readlines and to_a given a separator, a limit or
+   chomp: (emit_io_line_args_spread), as IO's read them; Kernel#readlines
+   is ARGF's */
+int emit_argf_line_args(Compiler *c, const char *name, int argc, const int *argv, Buf *b) {
+  int many = sp_streq(name, "readlines") || sp_streq(name, "to_a");
+  if (argc == 0 || (!many && !is_line_read(name))) return 0;
+  int ls = ++g_tmp, ll = ++g_tmp, lc = ++g_tmp, tl = ++g_tmp;
+  buf_puts(b, "({ ");
+  emit_io_line_args_spread(c, argv, argc, ls, ll, lc, many ? name : NULL, b);
+  if (many) buf_printf(b, "sp_argf_readlines_sep(_t%d, _t%d, _t%d); })", ls, ll, lc);
+  else if (sp_streq(name, "gets")) buf_printf(b, "sp_argf_gets_limit(_t%d, _t%d, _t%d); })", ls, ll, lc);
+  else buf_printf(b, "const char *_t%d = sp_argf_gets_limit(_t%d, _t%d, _t%d);"
+                     " if (!_t%d) sp_raise_cls(\"EOFError\", \"end of file reached\"); _t%d; })",
+                  tl, ls, ll, lc, tl, tl);
+  return 1;
+}
+
 typedef enum { ARGF_SIMPLE, ARGF_LINE_READ, ARGF_EACH } ArgfOp;
 typedef struct { const char *name; ArgfOp op; const char *expr; } ArgfArm;
 
@@ -2538,7 +2591,7 @@ static const ArgfArm *argf_arm_find(const char *name) {
   return NULL;
 }
 
-typedef enum { DIR_UNARY, DIR_INSPECT, DIR_SEEK, DIR_POS_SET, DIR_ENTRIES, DIR_EACH } DirOp;
+typedef enum { DIR_UNARY, DIR_INSPECT, DIR_SEEK, DIR_POS_SET, DIR_EACH } DirOp;
 typedef struct { const char *name; DirOp op; const char *fn; int flag; } DirArm;
 
 static const DirArm *dir_arm_find(const char *name) {
@@ -2548,8 +2601,7 @@ static const DirArm *dir_arm_find(const char *name) {
     { "close", DIR_UNARY, "sp_Dir_close", 0 }, { "rewind", DIR_UNARY, "sp_Dir_rewind", 0 },
     { "tell", DIR_UNARY, "sp_Dir_tell", 0 }, { "pos", DIR_UNARY, "sp_Dir_tell", 0 },
     { "fileno", DIR_UNARY, "sp_Dir_fileno", 0 }, { "seek", DIR_SEEK, NULL, 0 },
-    { "pos=", DIR_POS_SET, NULL, 0 }, { "entries", DIR_ENTRIES, NULL, 0 },
-    { "children", DIR_ENTRIES, NULL, 1 }, { "each", DIR_EACH, NULL, 0 },
+    { "pos=", DIR_POS_SET, NULL, 0 }, { "each", DIR_EACH, NULL, 0 },
     { "each_entry", DIR_EACH, NULL, 0 }, { "each_child", DIR_EACH, NULL, 1 },
   };
   for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++)
@@ -2565,6 +2617,7 @@ int emit_call_handle_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
     if (aa) {
       switch (aa->op) {
       case ARGF_SIMPLE:
+        if (emit_argf_line_args(c, name, argc, argv, b)) return 1;
         buf_puts(b, aa->expr);
         return 1;
       case ARGF_LINE_READ: {
@@ -2583,6 +2636,7 @@ int emit_call_handle_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
                           " ? sp_str_chomp(_t%d) : _t%d; })", tl, tl, tl, tf, tl, tl, tl, tl, tl);
           return 1;
         }
+        if (emit_argf_line_args(c, name, argc, argv, b)) return 1;
         buf_puts(b, aa->expr);
         return 1;
       }
@@ -2607,8 +2661,9 @@ int emit_call_handle_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
     }
   }
 
-  /* Socket::Option and Addrinfo readers: builtin-op rows (builtin_ops.c) */
-  if (recv >= 0 && (repr_as_ty(c, recv) == TY_SOCKOPT || repr_as_ty(c, recv) == TY_ADDRINFO) &&
+  /* Socket::Option and Addrinfo readers, and a Dir handle's: builtin-op rows (builtin_ops.c) */
+  if (recv >= 0 && (repr_as_ty(c, recv) == TY_SOCKOPT || repr_as_ty(c, recv) == TY_ADDRINFO ||
+                    repr_as_ty(c, recv) == TY_DIR) &&
       emit_builtin_op(c, id, recv, repr_as_ty(c, recv), name, b)) return 1;
   /* Dir handle instance methods (#2821) */
   if (recv >= 0 && repr_as_ty(c, recv) == TY_DIR) {
@@ -2639,12 +2694,6 @@ int emit_call_handle_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
           int tp = ++g_tmp;
           buf_printf(b, "({ sp_int _t%d = ", tp); emit_int_expr(c, argv[0], b);
           buf_printf(b, "; sp_Dir_seek(%s, _t%d); _t%d; })", dr, tp, tp);
-          free(drb.p); return 1;
-        }
-        break;
-      case DIR_ENTRIES:
-        if (argc == 0) {
-          buf_printf(b, "sp_Dir_entries_h(%s, %d)", dr, da->flag);
           free(drb.p); return 1;
         }
         break;
@@ -2754,8 +2803,8 @@ int emit_op_io_copy_stream(Compiler *c, const BopCtx *x, Buf *b) {
     if (a0_poly) {
       int ts = ++g_tmp;
       buf_puts(b, "({ "); ts = hold_operand(c, argv[0], TY_POLY, repr_of(c, argv[0]).kind != RK_BOXED, ts, 1, " ", b);
-      buf_printf(b, "(sp_rbval_is_string(_t%d) || sp_poly_is_strbuf(_t%d))"
-                    " ? sp_file_read(sp_poly_unbox_s(_t%d)) : ", ts, ts, ts);
+      buf_printf(b, "sp_rbval_is_string(_t%d)"
+                    " ? sp_file_read(sp_poly_unbox_s(_t%d)) : ", ts, ts);
       if (sio_cid >= 0)
         buf_printf(b, "_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == %d"
                       " ? sp_StringIO_read((sp_StringIO *)_t%d.v.p) : ", ts, ts, sio_cid, ts);
@@ -2770,8 +2819,8 @@ int emit_op_io_copy_stream(Compiler *c, const BopCtx *x, Buf *b) {
     if (a1_poly) {
       int tdd = ++g_tmp;
       tdd = hold_operand(c, argv[1], TY_POLY, repr_of(c, argv[1]).kind != RK_BOXED, tdd, 1, " ", b);
-      buf_printf(b, "(sp_rbval_is_string(_t%d) || sp_poly_is_strbuf(_t%d))"
-                    " ? sp_file_write(sp_poly_unbox_s(_t%d), _t%d) : ", tdd, tdd, tdd, td);
+      buf_printf(b, "sp_rbval_is_string(_t%d)"
+                    " ? sp_file_write(sp_poly_unbox_s(_t%d), _t%d) : ", tdd, tdd, td);
       if (sio_cid >= 0)
         buf_printf(b, "_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == %d"
                       " ? sp_StringIO_write((sp_StringIO *)_t%d.v.p, _t%d) : ", tdd, tdd, sio_cid, tdd, td);

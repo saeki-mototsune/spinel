@@ -95,6 +95,7 @@ sp_RbVal (*sp_obj_inspect_fn)(int cls_id, void *p, int *found) = NULL;
 sp_RbVal (*sp_obj_to_s_fn)(int cls_id, void *p, int *found) = NULL;
 sp_int (*sp_obj_to_int_fn)(int cls_id, void *p, int *ok) = NULL;
 sp_RbVal (*sp_obj_to_str_fn)(int cls_id, void *p, int *found) = NULL;
+const char *(*sp_bm_desc_fn)(void *bm) = NULL;
 const char *(*sp_obj_to_path_fn)(int cls_id, void *p) = NULL;
 int (*sp_obj_conv_fn)(int cls_id, void *p, int which, sp_RbVal *out) = NULL;
 const char *(*sp_obj_cls_name_fn)(int cls_id) = NULL;
@@ -107,7 +108,6 @@ sp_RbVal (*sp_class_cmp_fn)(sp_RbVal a, sp_RbVal b) = NULL;
 int (*sp_class_kind_of_name_fn)(int cls, const char *name) = NULL;
 int (*sp_class_is_module_fn)(sp_Class c) = NULL;
 SP_TLS int sp_poly_bsub_ran = 0;
-SP_TLS int sp_builtin_hook_depth = 0;
 sp_marshal_vt sp_marshal_v = {0};   /* filled by the generated TU (sp_tu_init) */
 
 /* The concurrent sweep (sp_sched.c): start takes the lists the barrier
@@ -1380,6 +1380,7 @@ static void sp_ivt_reindex(int icap) {
 }
 
 const char *(*sp_ivtbl_inspect_fn)(void *tbl) = NULL;
+int64_t (*sp_bivar_nstatic_fn)(const void *p, int cls_id) = NULL;
 
 /* One lock for the contents of every table (sp_ivtbl_tables_lock): the
    registry's own lock above covers which object has which table, and a

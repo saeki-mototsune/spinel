@@ -20,7 +20,7 @@
 /* The bytes of a String to change: FrozenError for a frozen one. */
 static const char *fx_str_mut(sp_RbVal r, const char *name) {
   const char *s = sp_poly_recv_s_mut(r, name);
-  if (!sp_poly_is_strbuf(r)) {
+  if (!sp_rbval_is_string(r)) {
     sp_str_check_mutable(s);
     fx_gap(sp_sprintf("String#%s on a String of the runtime", name));
   }
@@ -63,15 +63,6 @@ static int fx_str_bang(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, s
   return 1;
 }
 
-/* The arguments joined as << joins them, into a new String: concat and
-   prepend read all of them before the change (s.concat(s)). */
-static sp_RbVal fx_str_joined(int argc, sp_RbVal *argv) {
-  sp_RbVal t = fx_new_string(NULL, 0);
-  SP_GC_ROOT_RBVAL(t);
-  for (int i = 0; i < argc; i++) sp_poly_str_shl_builtin(t, argv[i]);
-  return t;
-}
-
 /* The name of an Encoding or of an encoding as a String, for
    force_encoding: 1 for binary, 0 for UTF-8 and US-ASCII, -1 else. */
 static int fx_str_enc_mode(sp_RbVal e) {
@@ -89,12 +80,6 @@ static sp_RbVal fx_str_to_i(const char *s, sp_int base) {
 #else
   return sp_box_int(base == -1 ? sp_str_to_i_cruby(s) : sp_str_to_i_base(s, base));
 #endif
-}
-
-static int fx_all_strings(int argc, sp_RbVal *argv) {
-  for (int i = 0; i < argc; i++)
-    if (!fx_is_string(argv[i])) return 0;
-  return 1;
 }
 
 /* String.new and String.new(s), as the AOT code makes them: a new handle,
@@ -128,7 +113,7 @@ static int fx_string_class(sp_RbVal r, const char *name, int argc, sp_RbVal *arg
   const char *s = argc ? sp_poly_arg_str_chk(argv[0]) : NULL;
   SP_GC_ROOT_STR(s);
   *out = sp_box_str_new(s ? sp_str_dup(s) : sp_str_empty_binary());
-  if (enc.tag != SP_TAG_NIL && sp_poly_is_strbuf(*out))
+  if (enc.tag != SP_TAG_NIL && sp_rbval_is_string(*out))
     sp_String_force_encoding((sp_String *)out->v.p, fx_str_enc_mode(enc));
   return 1;
 }
@@ -405,8 +390,9 @@ static int fx_string_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
        one: sp_poly_shl looks for a << of the program first, which a super
        from that method would call again. */
     if (FX_IS("<<")) {
-      if (!sp_poly_is_strbuf(r)) fx_str_mut(r, name);
+      if (!sp_rbval_is_string(r)) fx_str_mut(r, name);
       if (sp_String_is_frozen((sp_String *)r.v.p)) sp_raise_frozen_str(sp_String_cstr((sp_String *)r.v.p));
+      if (fx_int_past_fixnum(a)) sp_raise_cls("RangeError", "bignum out of char range");
       *out = sp_poly_str_shl_builtin(r, a);
       return 1;
     }
@@ -414,7 +400,7 @@ static int fx_string_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
     if (FX_IS("force_encoding")) {
       /* a frozen String raises before a bad argument does, as in
          emit_strbuf_force_encoding_mode */
-      if (sp_poly_is_strbuf(r)) {
+      if (sp_rbval_is_string(r)) {
         sp_String *h = (sp_String *)r.v.p;
         sp_String_force_encoding(h, sp_String_is_frozen(h) ? -1 : sp_force_encoding_mode(a));
       }
@@ -508,18 +494,6 @@ static int fx_string_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
     if (FX_IS("delete")) { *out = sp_poly_str_setop_n(r, 1, argc, argv); return 1; }
     if (FX_IS("squeeze")) { *out = sp_poly_str_setop_n(r, 2, argc, argv); return 1; }
   }
-  if (argc >= 1 && fx_all_strings(argc, argv)) {
-    if (FX_IS("start_with?") || FX_IS("end_with?")) {
-      const char *s = sp_poly_recv_s(r, name);
-      int hit = 0;
-      for (int i = 0; i < argc && !hit; i++) {
-        const char *x = sp_poly_recv_s(argv[i], name);
-        hit = name[0] == 's' ? sp_str_start_with(s, x) : sp_str_end_with(s, x);
-      }
-      *out = sp_box_bool(hit);
-      return 1;
-    }
-  }
   /* append_as_bytes(*parts): the runtime checks the parts (a String gives
      its bytes, an Integer its low byte, any other value is a TypeError) and
      the frozen state, and grows the receiver once */
@@ -529,13 +503,32 @@ static int fx_string_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
     *out = r;
     return 1;
   }
+  /* concat(*parts) and prepend(*parts): the runtime reads all the parts
+     before the change (s.concat(s)), takes an Integer of concat as a
+     codepoint, and gives the receiver the encoding that the parts make,
+     as CRuby does: an empty binary String and a UTF-8 part with a
+     character past ASCII make a UTF-8 String. The runtime takes each
+     part in its turn, so an Integer of concat that is a Bignum of CRuby
+     goes to it as a Bignum: its RangeError comes after the error of a
+     part before it. The runtime stops at that part, so it gets the parts
+     up to there, in an Array: a call can have more parts than the C
+     stack holds. */
   if (FX_IS("concat") || FX_IS("prepend")) {
-    const char *s = fx_str_mut(r, name);
-    SP_GC_ROOT(s);
-    sp_RbVal t = fx_str_joined(argc, argv);
-    SP_GC_ROOT_RBVAL(t);
-    const char *ts = sp_poly_recv_s(t, name);
-    sp_poly_str_become(r, name[0] == 'c' ? sp_str_concat(s, ts) : sp_str_concat(ts, s));
+    fx_str_mut(r, name);
+    const sp_RbVal *parts = argv;
+    sp_int nparts = argc;
+    sp_PolyArray *upto = NULL;
+    SP_GC_ROOT(upto);
+    for (int i = 0; name[0] == 'c' && i < argc; i++) {
+      if (!fx_int_past_fixnum(argv[i])) continue;
+      upto = sp_PolyArray_new();
+      for (int j = 0; j < i; j++) sp_PolyArray_push(upto, argv[j]);
+      sp_PolyArray_push(upto, sp_box_u64(UINT64_MAX));
+      parts = upto->data;
+      nparts = i + 1;
+      break;
+    }
+    sp_strbuf_concat_list((sp_String *)r.v.p, nparts, parts, name[0] == 'p');
     *out = r;
     return 1;
   }

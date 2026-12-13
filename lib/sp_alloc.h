@@ -638,10 +638,6 @@ static inline const char *sp_rbval_string_bytes(sp_RbVal v) {
   return NULL;
 }
 
-/* A String mutator's value from a poly arm, which answers the box or the
-   unboxed String by mutator: boxed either way (a NULL String is nil). */
-static inline sp_RbVal sp_box_same(sp_RbVal v){ return v; }
-#define SP_BOX_STR_OR_POLY(x) _Generic((x), sp_RbVal: sp_box_same, default: sp_box_str_new)(x)
 static inline sp_RbVal sp_box_float(sp_float v){ sp_RbVal r; r.tag = SP_TAG_FLT;  r.cls_id = 0; r.v.f = v; return r; }
 /* Write the full union word, not just the narrow `b` member: hash keys and
    poly equality compare bool values through `v.i`, so bytes left
@@ -782,6 +778,7 @@ static inline void *sp_gc_alloc_sized(size_t sz, void (*scn)(void *)) {
 void *sp_gc_alloc_nogc(size_t sz, void (*fin)(void *), void (*scn)(void *));
 
 SP_NORETURN void sp_raise_cls(const char *cls, const char *msg);  /* lib/sp_core.c */
+void sp_enc_stage_info(const char *sn, const char *dn, const char *bytes, size_t n, int binary, const char *again, int incomplete);  /* lib/sp_cold.c */
 /* The frame a release build names for a raise: the file, the line and the
    label (`Object#foo`, `block in <main>`, `Integer#/`) of the raise point,
    as static data. The raise point stores it just before it raises, and the
@@ -800,6 +797,27 @@ extern const sp_raise_site_t sp_raise_site_none;
 SP_NORETURN SP_COLD void sp_raise_zerodiv_at(const sp_raise_site_t *s);   /* lib/sp_exc.c */
 /* ...with the line and column its #line / #column answer (lib/sp_exc.c) */
 SP_NORETURN void sp_raise_parse_error(const char *cls, const char *msg, sp_int line, sp_int column);
+/* Non-local exit barrier for C library callbacks (lib/sp_exc.c):
+   sp_exc_call_guarded invokes fn(ctx) under an exception/unwind frame so
+   raise, throw, break, proc-return, and exit never longjmp across foreign C
+   frames. When sp_exc_call_guarded returns 1, the caller finishes unwinding
+   its own C state and replays the saved exit via sp_exc_replay. */
+typedef struct {
+  int has_exit;
+  int stack_overflow;
+  const char *cls;
+  const char *msg;
+  void *obj;
+  void *cause;
+  const void *raise_site;
+  int uw_kind;
+  int uw_target;
+  int uw_exc_top;
+  void *uw_home;
+  sp_RbVal uw_value;
+} sp_exc_guard_state;
+int sp_exc_call_guarded(void (*fn)(void *), void *ctx, sp_exc_guard_state *out);
+SP_NORETURN void sp_exc_replay(const sp_exc_guard_state *st);
 SP_NORETURN void sp_raise_frozen_str(const char *s);              /* lib/sp_str.c */
 /* The message carries the rodata marker byte: an in-flight exception's msg is
    marked by the GC (sp_mark_string reads s[-1]), so a bare literal -- whose
@@ -1278,6 +1296,7 @@ sp_Bigint *sp_bigint_new_int(int64_t v);
 sp_Bigint *sp_bigint_new_double(double d);
 int64_t sp_bigint_to_int(sp_Bigint *b);
 intptr_t sp_bigint_bit_length(sp_Bigint *b);
+int sp_bigint_even_p(sp_Bigint *b);
 sp_Bigint *sp_bigint_gcd(sp_Bigint *a, sp_Bigint *b);
 sp_Bigint *sp_bigint_div(sp_Bigint *a, sp_Bigint *b);
 sp_Bigint *sp_bigint_add(sp_Bigint *a, sp_Bigint *b);

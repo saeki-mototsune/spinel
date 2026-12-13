@@ -33,6 +33,15 @@ static int poly_name_in(const char *const *tbl, size_t n, const char *s) {
 #define POLY_NAME_FIND(tbl, s) poly_name_arm_find((tbl), sizeof(tbl) / sizeof((tbl)[0]), (s))
 #define POLY_NAME_IN(tbl, s)   poly_name_in((tbl), sizeof(tbl) / sizeof((tbl)[0]), (s))
 
+/* The class an arm's receiver is cast to where it calls proc form `pf`:
+   the clone's own where it is an ancestor's (a subclass's version entry,
+   which has no clone, runs its ancestor's: comp_scope_pf_clone), else
+   defcls */
+static int poly_arm_clone_class(Compiler *c, int defcls, int pf) {
+  int pc = pf >= 0 ? c->scopes[pf].class_id : -1;
+  return pc >= 0 && defcls >= 0 && pc != defcls && is_descendant(c, defcls, pc) ? pc : defcls;
+}
+
 /* Format the receiver expression for a poly user-class arm calling method `mi`
    defined on `defcls` with boxed receiver temp `_t<tv>`:
    - `call_self` is passed as the first C argument to the callee.
@@ -368,15 +377,21 @@ static void emit_zero_arg_defaults(Compiler *c, Scope *ds, int has_self, Buf *cb
    a boxed one unboxed with its nil, an oint one assigned as it is. */
 static int plan_slot_oint(Compiler *c, int id, TyKind ret) { return is_scalar_ret(ret) && oint_kind(ret) && repr_opt_producer(c, id); }
 static void plan_put_plain(int so, TyKind ret, const char *text, Buf *b) { if (so) buf_printf(b, "%s(%s)", oint_of(ret), text); else buf_puts(b, text); }
+/* ...an arm's value of kind `from`: an object of a class below the slot's
+   goes through the coercion, which spells the cast C needs */
+static void plan_put_value(Compiler *c, int so, TyKind ret, TyKind from, const char *text, Buf *b) {
+  if (!so && slot_takes_subclass(c, ret, from)) emit_coerce_text_h(c, -1, from, 0, ret, 0, CO_HOLD, text, "a dispatch arm's value", b);
+  else plan_put_plain(so, ret, text, b);
+}
 /* A setsockopt level, option name or value in temp t of type ty: an Integer as
    given, another type boxed through conv (sp_sock_level_arg(,
    sp_sock_optname_arg(level, or sp_sock_optval( ) */
-static void plan_sockopt_name(Compiler *c, TyKind ty, int t, const char *conv, Buf *b) {
+static void plan_sockopt_name(Compiler *c, TyKind ty, int h, int t, const char *conv, Buf *b) {
   char tn[24];
   snprintf(tn, sizeof tn, "_t%d", t);
   if (ty == TY_INT) { buf_printf(b, "(sp_int)%s", tn); return; }
   buf_puts(b, conv);
-  if (ty == TY_POLY) buf_puts(b, tn); else emit_boxed_text(c, ty, tn, b);
+  if (ty == TY_POLY) buf_puts(b, tn); else emit_boxed_text_h(c, ty, h, tn, b);
   buf_puts(b, ")");
 }
 static void plan_put_boxed(Compiler *c, int so, TyKind slotty, const char *text, Buf *b) { if (so) buf_printf(b, "%s(%s)", oint_unbox(slotty), text); else emit_unbox_text(c, slotty, text, b); }
@@ -494,7 +509,7 @@ static void emit_poly_user_arm0(Compiler *c, int id, const char *name, TyKind re
       else
         snprintf(cbuf, sizeof cbuf, "%s((%s *)_t%d.v.p%s)", nmet->csym, c->classes[nmet->class_id].c_struct, tv, rest0);
       if (!kept && sp_streq(nmet->ret, "string?"))
-        snprintf(nbuf, sizeof nbuf, "SP_STR_BOX(%s)", cbuf);
+        snprintf(nbuf, sizeof nbuf, "sp_box_str_new(%s)", cbuf);
       else
         snprintf(nbuf, sizeof nbuf, "%s", cbuf);
       TyKind mret = kept ? TY_STRING : comp_native_ret_ty(c, nmi, k);
@@ -545,9 +560,10 @@ static void emit_poly_user_arm0(Compiler *c, int id, const char *name, TyKind re
     Buf dpre; memset(&dpre, 0, sizeof dpre);   /* defaults held ahead of the call */
     char _dself[320], selfpbuf[320];
     const char *_dderef = NULL;
-    poly_arm_format_self(c, id, defcls, mi, tv, _dself, sizeof _dself, selfpbuf, sizeof selfpbuf, &_dderef);
     /* a yielding candidate is called through its proc-form clone (#3399) */
     int pfi9 = scope_proc_form_of(c, mi);
+    defcls = poly_arm_clone_class(c, defcls, pfi9);
+    poly_arm_format_self(c, id, defcls, mi, tv, _dself, sizeof _dself, selfpbuf, sizeof selfpbuf, &_dderef);
     buf_printf(&cb, "%s(%s", mc_method(c, &c->scopes[pfi9 >= 0 ? pfi9 : mi]), _dself);
     /* a default reading an earlier parameter (Thor's `say(message = "", color =
        nil, force_new_line = (message.to_s !~ ...))`) reads it through a local
@@ -644,7 +660,7 @@ static void emit_poly_user_arm0(Compiler *c, int id, const char *name, TyKind re
       /* a String subclass instance into the String slot: its bytes (the
          plan records this pair as the plain store it was) */
       else if (plan_put_strsub(c, ret, cret9, call, b)) {}
-      else plan_put_plain(so, ret, call, b);
+      else plan_put_value(c, so, ret, cret9, call, b);
     }
     buf_puts(b, pdpre.p ? "; } break;" : "; break;");
     free(cb.p); free(pdpre.p);
@@ -698,7 +714,7 @@ static void emit_poly_user_arm0(Compiler *c, int id, const char *name, TyKind re
     str_read_handle(b, fld);
     pconv = PC_COPY;
   }
-  else plan_put_plain(so, ret, fld, b);
+  else plan_put_value(c, so, ret, ivt, fld, b);
   buf_puts(b, "; break;");
   if (g_plan_check) pa_observe(PA_READER, k, -1, ivt, pconv);
 }
@@ -879,6 +895,7 @@ static void emit_poly_user_arm_call(Compiler *c, int id, const PolyUserArgs *U, 
      was silently truncated to `..._t2.v` and the build stopped. */
   char self_arg[320], default_self[340];  /* stack-local: nested inlines each need their own receiver buffer */
   const char *deref = NULL;
+  defcls = poly_arm_clone_class(c, defcls, proc);
   poly_arm_format_self(c, id, defcls, mi, tv, self_arg, sizeof self_arg, default_self, sizeof default_self, &deref);
   buf_printf(&cb, "%s(%s", mc_method(c, &c->scopes[target]), self_arg);
   /* the defaults below read ivars off this receiver, whatever the
@@ -1072,7 +1089,7 @@ int emit_poly_user_arm_n(Compiler *c, int id, int k, const char *call, TyKind mr
     /* a String subclass instance into the String slot: its bytes (as the
        zero-argument arm) */
     else if (plan_put_strsub(c, ret, mret, call, b)) {}
-    else plan_put_plain(so, ret, call, b);
+    else plan_put_value(c, so, ret, mret, call, b);
   }
   buf_puts(b, "; break;");
   return conv;
@@ -1404,7 +1421,7 @@ int emit_poly_obj_default0(Compiler *c, int id, const char *name, int argc, TyKi
             pconv = PC_UNBOX;
           }
           else if (so && method_ret_is_oint(&c->scopes[obj_pf])) buf_puts(b, oc.p);
-          else plan_put_plain(so, ret, oc.p, b);
+          else plan_put_value(c, so, ret, pr, oc.p, b);
         }
         buf_puts(b, "; break;");
         free(oc.p);
@@ -1476,7 +1493,7 @@ int emit_poly_obj_default0(Compiler *c, int id, const char *name, int argc, TyKi
           }
           else if (so && method_ret_is_oint(&c->scopes[obj_mi])) buf_puts(b, ocall);
           else if (method_ret_is_oint(&c->scopes[obj_mi])) buf_printf(b, "%s(%s)", oint_arg(c->scopes[obj_mi].ret), ocall);
-          else plan_put_plain(so, ret, ocall, b);
+          else plan_put_value(c, so, ret, c->scopes[obj_mi].ret, ocall, b);
         }
         if (apre.p && apre.p[0]) buf_puts(b, "; }");
         buf_puts(b, "; break;");
@@ -2169,7 +2186,7 @@ void emit_poly_prearms0_blk(Compiler *c, int id, const char *name, const PolySpe
                                       " sp_penum_call1(_t%d, sp_box_int(sp_IntArray_get(_t%d, _t%d))); _t%d; })",
                      ta, ba->fn, tv, name, ta, ti, ti, ta, ti, blk_tmp0, ta, ti, tv);
       }
-      buf_printf(b, "if (sp_rbval_is_string(_t%d) || sp_poly_is_strbuf(_t%d)) { _t%d = ", tv, tv, tr);
+      buf_printf(b, "if (sp_rbval_is_string(_t%d)) { _t%d = ", tv, tr);
       plan_put_result(c, id, ret, lcall.p, b);
       free(lcall.p);
       buf_puts(b, "; }\nelse ");
@@ -2476,7 +2493,11 @@ int emit_poly_defaults0(Compiler *c, int id, int recv, const char *name, const P
       char cv[64];
       snprintf(cv, sizeof cv, "%s(_t%d)", da->fn, tv);
       buf_printf(b, " default: _t%d = ", tr);
-      if (ret == TY_POLY) emit_boxed_text(c, da->flag ? TY_INT : TY_FLOAT, cv, b);
+      /* a boxed answer keeps a Bignum receiver (an Integer past 2**63
+         under --int-overflow=promote) as itself: the sp_int form raised
+         RangeError for it */
+      if (ret == TY_POLY && da->flag) buf_printf(b, "sp_poly_to_i_meth_v(_t%d)", tv);
+      else if (ret == TY_POLY) emit_boxed_text(c, TY_FLOAT, cv, b);
       else plan_put_plain(plan_slot_oint(c, id, ret), ret, cv, b);
       buf_puts(b, "; break;");
       obj_default_done = 1;
@@ -2681,7 +2702,7 @@ int emit_poly_defaults0(Compiler *c, int id, int recv, const char *name, const P
         char rv[80];
         snprintf(rv, sizeof rv, "sp_File_read((sp_File *)_t%d.v.p)", tv);
         buf_printf(b, " case SP_BUILTIN_IO: _t%d = ", tr);
-        if (ret == TY_POLY) buf_printf(b, "SP_STR_BOX(%s)", rv);
+        if (ret == TY_POLY) buf_printf(b, "sp_box_str_new(%s)", rv);
         else buf_puts(b, rv);
         buf_puts(b, "; break;");
       }
@@ -2742,15 +2763,15 @@ void poly_specials_n(Compiler *c, int id, const char *name, int argc, const int 
   const NodeTable *nt = c->nt;
   enum {
     SPN_NONE = 0, SPN_INDEX, SPN_FETCH, SPN_DELETE, SPN_DIG, SPN_VALUES_AT,
-    SPN_INTERSECT, SPN_STRSETOP, SPN_STORE, SPN_SPLIT, SPN_ENCODE,
+    SPN_INTERSECT, SPN_STRSETOP, SPN_STRIP, SPN_STORE, SPN_SPLIT, SPN_ENCODE,
     SPN_STRFTIME, SPN_MERGE, SPN_JOIN, SPN_UNPACK1, SPN_PACK,
     SPN_COVER, SPN_GCDLCM, SPN_TRY_CONVERT
   };
   static const PolyNameArm k_spn[] = {
     {"[]", SPN_INDEX, NULL, 0}, {"fetch", SPN_FETCH, NULL, 0}, {"delete", SPN_DELETE, NULL, 0},
     {"dig", SPN_DIG, NULL, 0}, {"values_at", SPN_VALUES_AT, NULL, 0}, {"intersect?", SPN_INTERSECT, NULL, 0},
-    {"count", SPN_STRSETOP, NULL, 0}, {"squeeze", SPN_STRSETOP, NULL, 0}, {"strip", SPN_STRSETOP, NULL, 0},
-    {"lstrip", SPN_STRSETOP, NULL, 0}, {"rstrip", SPN_STRSETOP, NULL, 0}, {"store", SPN_STORE, NULL, 0},
+    {"count", SPN_STRSETOP, NULL, 0}, {"squeeze", SPN_STRSETOP, NULL, 0}, {"strip", SPN_STRIP, NULL, 0},
+    {"lstrip", SPN_STRIP, NULL, 0}, {"rstrip", SPN_STRIP, NULL, 0}, {"store", SPN_STORE, NULL, 0},
     {"split", SPN_SPLIT, NULL, 0}, {"encode", SPN_ENCODE, NULL, 0}, {"strftime", SPN_STRFTIME, NULL, 0},
     {"merge", SPN_MERGE, NULL, 0}, {"join", SPN_JOIN, NULL, 0}, {"unpack1", SPN_UNPACK1, NULL, 0},
     {"pack", SPN_PACK, NULL, 0}, {"cover?", SPN_COVER, NULL, 0}, {"gcdlcm", SPN_GCDLCM, NULL, 0},
@@ -2842,6 +2863,14 @@ void poly_specials_n(Compiler *c, int id, const char *name, int argc, const int 
   if (is_strsetop_n)
     for (int a = 0; a < argc; a++)
       if (repr_as_ty(c, argv[a]) != TY_STRING) { is_strsetop_n = 0; break; }
+  /* String's strip family ignores a literal block and converts each set
+     with to_str. A user method of the same name gets the original arguments
+     and block, so the conversion belongs inside the String arm. */
+  if (sop == SPN_STRIP && argc >= 1 && argc <= 8 && !has_splat_arg &&
+      nt_kind(nt, argv[argc - 1]) != NK_KeywordHashNode) {
+    int blk = nt_ref(nt, id, "block");
+    is_strsetop_n = blk < 0 || nt_kind(nt, blk) == NK_BlockNode;
+  }
   /* Hash#store when a user class also owns the name: a boxed hash takes
      the runtime store, anything else its own arm or the default (#4195). */
   int is_pstore = sop == SPN_STORE && argc == 2 && !has_splat_arg &&
@@ -3442,6 +3471,13 @@ void emit_poly_prearms_n(Compiler *c, const char *name, const PolySpecialsN *ps,
             const char *read = T->atmp_h && T->atmp_h[a] ? "sp_strbuf_read" : "SP_STR_B";
             t = ++g_tmp;
             buf_printf(b, "const char *_t%d = %s(_t%d); SP_GC_ROOT_STR(_t%d); ", t, read, atmp[a], t);
+          } else {
+            char arg[32];
+            snprintf(arg, sizeof arg, "_t%d", t);
+            t = ++g_tmp;
+            buf_printf(b, "const char *_t%d = sp_poly_arg_str_chk(", t);
+            emit_poly_temp_boxed(c, T, a, arg, b);
+            buf_printf(b, "); SP_GC_ROOT_STR(_t%d); ", t);
           }
           sl += snprintf(sets + sl, sizeof sets - (size_t)sl, "%s_t%d", a ? ", " : "", t);
         }
@@ -3508,7 +3544,7 @@ void emit_poly_prearms_n(Compiler *c, const char *name, const PolySpecialsN *ps,
     }
     buf_puts(b, "if ("); emit_str_kind_test(c, name, STROWN_PUBLIC, b, "_t%d", tv);
     buf_printf(b, ") { _t%d = ", tr);
-    if (ret == TY_POLY) buf_printf(b, "SP_STR_BOX(%s)", eb.p); else buf_puts(b, eb.p);
+    if (ret == TY_POLY) buf_printf(b, "sp_box_str_new(%s)", eb.p); else buf_puts(b, eb.p);
     buf_puts(b, "; }\nelse ");
     free(eb.p);
   }
@@ -3908,13 +3944,13 @@ void emit_poly_cases_n(Compiler *c, int id, const char *name, const PolySpecials
       if (g_plan_check) pa_observe(PA_BUILTIN, PA_KEY_BUILTIN + PB_IO_SETSOCKOPT, -1, TY_UNKNOWN, PC_SAME);
       int tl = ++g_tmp;
       buf_printf(b, " case SP_BUILTIN_IO: { sp_int _t%d = ", tl);
-      plan_sockopt_name(c, atmp_ty[0], atmp[0], "sp_sock_level_arg(", b);
+      plan_sockopt_name(c, atmp_ty[0], T->atmp_h && T->atmp_h[0], atmp[0], "sp_sock_level_arg(", b);
       buf_printf(b, "; sp_sock_setsockopt((sp_File *)_t%d.v.p, _t%d, ", tv, tl);
       char conv[48];
       snprintf(conv, sizeof conv, "sp_sock_optname_arg(_t%d, ", tl);
-      plan_sockopt_name(c, atmp_ty[1], atmp[1], conv, b);
+      plan_sockopt_name(c, atmp_ty[1], T->atmp_h && T->atmp_h[1], atmp[1], conv, b);
       buf_puts(b, ", ");
-      plan_sockopt_name(c, atmp_ty[2], atmp[2], "sp_sock_optval(", b);
+      plan_sockopt_name(c, atmp_ty[2], T->atmp_h && T->atmp_h[2], atmp[2], "sp_sock_optval(", b);
       buf_printf(b, "); _t%d = ", tr);
       if (ret == TY_POLY) buf_puts(b, "sp_box_int(0)");
       else if (ret == TY_INT) buf_puts(b, "0");
@@ -4504,7 +4540,7 @@ void emit_poly_cases_n(Compiler *c, int id, const char *name, const PolySpecials
       /* (boxed: a String value as the Hash holds it, the handle's own box) */
       if (ret == TY_POLY) emit_hash_val_box_text(c, ht, hx, strarg, b); else buf_puts(b, getx);
       buf_puts(b, " : ");
-      if (is_fetch) emit_poly_fetch_absent(c, argc, atmp, argc == 2 ? atmp_ty[1] : TY_UNKNOWN, argv[0], ret, trt, b);
+      if (is_fetch) emit_poly_fetch_absent(c, argc, atmp, argc == 2 ? atmp_ty[1] : TY_UNKNOWN, argc == 2 && T->atmp_h && T->atmp_h[1], argv[0], ret, trt, b);
       else buf_puts(b, ret == TY_POLY ? "sp_box_nil()" : default_value_from_compiler(c, trt));
       buf_puts(b, "; break;");
     }
@@ -4527,7 +4563,7 @@ void emit_poly_cases_n(Compiler *c, int id, const char *name, const PolySpecials
       if (is_fetch) buf_printf(b, "%s ? ", hx);
       if (ret == TY_POLY) buf_puts(b, getx);
       else emit_unbox_text(c, trt, getx, b);
-      if (is_fetch) { buf_puts(b, " : "); emit_poly_fetch_absent(c, argc, atmp, argc == 2 ? atmp_ty[1] : TY_UNKNOWN, argv[0], ret, trt, b); }
+      if (is_fetch) { buf_puts(b, " : "); emit_poly_fetch_absent(c, argc, atmp, argc == 2 ? atmp_ty[1] : TY_UNKNOWN, argc == 2 && T->atmp_h && T->atmp_h[1], argv[0], ret, trt, b); }
       buf_puts(b, "; break;");
     }
   }
@@ -4551,7 +4587,7 @@ void emit_poly_cases_n(Compiler *c, int id, const char *name, const PolySpecials
     else buf_printf(b, "sp_poly_to_i(%s)", getx);
     if (is_fetch) {
       buf_puts(b, " : ");
-      emit_poly_fetch_absent(c, argc, atmp, argc == 2 ? atmp_ty[1] : TY_UNKNOWN, argv[0], ret, trt, b);
+      emit_poly_fetch_absent(c, argc, atmp, argc == 2 ? atmp_ty[1] : TY_UNKNOWN, argc == 2 && T->atmp_h && T->atmp_h[1], argv[0], ret, trt, b);
     }
     buf_puts(b, "; break;");
     /* a symbol key against generic poly-keyed storage: an empty `{}`
@@ -4565,7 +4601,7 @@ void emit_poly_cases_n(Compiler *c, int id, const char *name, const PolySpecials
       if (is_fetch) buf_printf(b, "%s ? ", hx2);
       if (ret == TY_POLY) buf_puts(b, getx2);
       else emit_unbox_text(c, trt, getx2, b);
-      if (is_fetch) { buf_puts(b, " : "); emit_poly_fetch_absent(c, argc, atmp, argc == 2 ? atmp_ty[1] : TY_UNKNOWN, argv[0], ret, trt, b); }
+      if (is_fetch) { buf_puts(b, " : "); emit_poly_fetch_absent(c, argc, atmp, argc == 2 ? atmp_ty[1] : TY_UNKNOWN, argc == 2 && T->atmp_h && T->atmp_h[1], argv[0], ret, trt, b); }
       buf_puts(b, "; break;");
     }
   }
@@ -4597,7 +4633,7 @@ void emit_poly_cases_n(Compiler *c, int id, const char *name, const PolySpecials
     if (is_fetch) buf_printf(b, "%s ? ", hx);
     if (ret == TY_POLY) buf_puts(b, gx);
     else emit_unbox_text(c, ptrt, gx, b);
-    if (is_fetch) { buf_puts(b, " : "); emit_poly_fetch_absent(c, argc, atmp, argc == 2 ? atmp_ty[1] : TY_UNKNOWN, argv[0], ret, ptrt, b); }
+    if (is_fetch) { buf_puts(b, " : "); emit_poly_fetch_absent(c, argc, atmp, argc == 2 ? atmp_ty[1] : TY_UNKNOWN, argc == 2 && T->atmp_h && T->atmp_h[1], argv[0], ret, ptrt, b); }
     buf_puts(b, "; break;");
   }
   /* eql?/equal?/is_a?/kind_of?/instance_of? on a builtin-scalar (or
@@ -4938,9 +4974,9 @@ void emit_poly_defaults_n(Compiler *c, int id, int recv, const char *name, const
         snprintf(on, sizeof on, "_t%d", atmp[1]);
         if (atmp_ty[1] == TY_POLY) buf_puts(&offset, on);
         else emit_poly_temp_boxed(c, T, 1, on, &offset);
-        buf_printf(b, " if (sp_rbval_is_string(_t%d) || sp_poly_is_strbuf(_t%d)) {"
+        buf_printf(b, " if (sp_rbval_is_string(_t%d)) {"
                       " sp_oint _t%d = sp_poly_str_index_from_val(_t%d, %s, %s, %d); _t%d = ",
-                   tv, tv, tsi, tv, ab5.p ? ab5.p : "sp_box_nil()", offset.p ? offset.p : "sp_box_nil()",
+                   tv, tsi, tv, ab5.p ? ab5.p : "sp_box_nil()", offset.p ? offset.p : "sp_box_nil()",
                    dop == DN_RINDEX ? 1 : 0, tr);
         free(offset.p);
         /* the result slot carries whatever the call was inferred as: a
@@ -4950,9 +4986,9 @@ void emit_poly_defaults_n(Compiler *c, int id, int recv, const char *name, const
         buf_puts(b, "; break; }");
       }
       else {
-        buf_printf(b, " if (sp_rbval_is_string(_t%d) || sp_poly_is_strbuf(_t%d)) {"
+        buf_printf(b, " if (sp_rbval_is_string(_t%d)) {"
                       " sp_oint _t%d = sp_poly_str_index_val(_t%d, %s, %d); _t%d = ",
-                   tv, tv, tsi, tv, ab5.p ? ab5.p : "sp_box_nil()",
+                   tv, tsi, tv, ab5.p ? ab5.p : "sp_box_nil()",
                    dop == DN_RINDEX ? 1 : 0, tr);
         if (ret == TY_INT) buf_printf(b, "%s_t%d%s", repr_opt_producer(c, id) ? "" : "sp_oint_arg(", tsi, repr_opt_producer(c, id) ? "" : ")");
         else buf_printf(b, "sp_box_oint(_t%d)", tsi);
@@ -5220,12 +5256,13 @@ int poly_redispatch_kind(Compiler *c, int id, const char *name, int argc) {
   /* A callable forwarded to a name the enumerable driver serves
      (`xs.sort_by(&f)`) has no block body for the array emitters to splice:
      re-entered as an Array call, it found no emitter and raised
-     NoMethodError naming Array. The driver takes it, where it answers for
-     every value the receiver holds (cplan_driver_walks_recv). A literal
-     block the forward resolves to (a spliced caller's) is spliced. */
+     NoMethodError naming Array. The driver takes it: this arm is the
+     builtin container's, a class with an each of its own having its own arm,
+     and a nil callable answers the blockless form there. A literal block the
+     forward resolves to (a spliced caller's) is spliced. */
   int blk = nt_ref(nt, id, "block"), rfb = resolve_forwarded_block(c, blk);
   if (blk >= 0 && nt_kind(nt, blk) == NK_BlockArgumentNode && (rfb < 0 || nt_kind(nt, rfb) == NK_BlockArgumentNode) &&
-      argc == 0 && poly_enum_op_for(name) && cplan_driver_walks_recv(c, id)) return 0;
+      argc == 0 && poly_enum_op_for(name)) return 0;
   enum {
     PRD_BLK_ANY  = 1 << 0, /* sort_by: block >= 0, any argc */
     PRD_BLK0     = 1 << 1, /* sort, min, max: block >= 0, argc == 0, !user */

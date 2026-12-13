@@ -100,6 +100,47 @@ static const BuiltinClass *builtin_class_by_id(int id);
   bn_trait_add_list((bit), bn_l_, sizeof(bn_l_) / sizeof(bn_l_[0])); \
 } while (0)
 
+/* The method lists and the *method_defined? queries, one row each: the name, how a presence reader asks it
+   (ML_CHAIN: BN_METHOD_PRESENCE_LISTS, else BN_METHOD_PRESENCE_CHAIN_LISTS), whether a class's instances' methods
+   are what it lists (ML_INSTANCE: BN_INSTANCE_METHOD_LIST), whether it is the object form the plan also walks for
+   singleton-bearing receivers (ML_OBJECT) or the singleton list itself (ML_SINGLETON), and the visibilities it
+   shows (method_list_vis_mask, method_defined_vis_mask). The traits, the masks and the name lists the call plan
+   walks (method_list_name_at, singleton_list_name_at, method_defined_name_at) all read these rows.
+   protected_methods has no mask yet */
+enum { ML_CHAIN = 1, ML_INSTANCE = 2, ML_OBJECT = 4, ML_SINGLETON = 8 };
+static const struct { const char *name; int flags, mask; } mlist_tbl[] = {
+  { "instance_methods",           ML_CHAIN | ML_INSTANCE, 1 << SP_VIS_PUBLIC | 1 << SP_VIS_PROTECTED },
+  { "public_instance_methods",    ML_CHAIN | ML_INSTANCE, 1 << SP_VIS_PUBLIC },
+  { "private_instance_methods",   ML_INSTANCE,            1 << SP_VIS_PRIVATE },
+  { "protected_instance_methods", ML_INSTANCE,            1 << SP_VIS_PROTECTED },
+  { "methods",                    ML_CHAIN | ML_OBJECT,   1 << SP_VIS_PUBLIC | 1 << SP_VIS_PROTECTED },
+  { "public_methods",             ML_CHAIN | ML_OBJECT,   1 << SP_VIS_PUBLIC },
+  { "private_methods",            ML_OBJECT,              1 << SP_VIS_PRIVATE },
+  { "protected_methods",          ML_OBJECT,              0 },
+  { "singleton_methods",          ML_SINGLETON,           1 << SP_VIS_PUBLIC | 1 << SP_VIS_PROTECTED },
+};
+#define MLIST_N ((int)(sizeof mlist_tbl / sizeof mlist_tbl[0]))
+static const struct { const char *name; int mask; } mdef_tbl[] = {
+  { "method_defined?",           1 | 2 },
+  { "public_method_defined?",    1 },
+  { "private_method_defined?",   4 },
+  { "protected_method_defined?", 2 },
+};
+#define MDEF_N ((int)(sizeof mdef_tbl / sizeof mdef_tbl[0]))
+/* The i-th row whose flags include want (and none of the bits in skip), or NULL */
+static const char *mlist_name_with(int i, int want, int skip) {
+  for (int r = 0; i >= 0 && r < MLIST_N; r++)
+    if ((mlist_tbl[r].flags & want) == want && !(mlist_tbl[r].flags & skip) && i-- == 0) return mlist_tbl[r].name;
+  return NULL;
+}
+/* Every list but singleton_methods */
+const char *method_list_name_at(int i) { return mlist_name_with(i, 0, ML_SINGLETON); }
+/* singleton_methods first, then the object forms */
+const char *singleton_list_name_at(int i) {
+  return i == 0 ? mlist_name_with(0, ML_SINGLETON, 0) : mlist_name_with(i - 1, ML_OBJECT, 0);
+}
+const char *method_defined_name_at(int i) { return i >= 0 && i < MDEF_N ? mdef_tbl[i].name : NULL; }
+
 static void bn_trait_init(void) {
   BN_ADD(BN_ROUND_FAMILY, "round", "ceil", "floor", "truncate");
   BN_ADD(BN_BASIC_ARITH, "+", "-", "*", "/");
@@ -151,8 +192,7 @@ static void bn_trait_init(void) {
     "private_class_method", "public_class_method", "private_constant", "public_constant", "remove_method",
     "undef_method", "include", "extend", "prepend");
   BN_ADD(BN_CLASS_RELATIVES_QUERY, "ancestors", "superclass", "subclasses", "descendants", "included_modules");
-  BN_ADD(BN_METHOD_OBJECT_MAKER,
-    "method", "public_method", "singleton_method", "instance_method", "public_instance_method");
+  bn_trait_add_zlist(BN_METHOD_OBJECT_MAKER, method_object_maker_names);
   BN_ADD(BN_CONSTANT_OR_OBJECT_REFLECTION,
     "const_get", "const_source_location", "nesting", "attached_object", "each_object", "eval", "binding");
   BN_ADD(BN_MODULE_HOOK_NAME,
@@ -333,12 +373,12 @@ static void bn_trait_init(void) {
   BN_ADD(BN_KERNEL_MODULE_FUNCTION,
     "puts", "print", "p", "pp", "printf", "sprintf", "format", "putc",
     "raise", "fail", "exit", "exit!", "abort", "at_exit",
-    "rand", "srand", "sleep", "gets", "readline", "loop", "lambda", "proc",
+    "rand", "srand", "sleep", "gets", "readline", "readlines", "loop", "lambda", "proc",
     "block_given?", "catch", "throw", "caller", "binding", "__method__",
     "require", "require_relative", "load", "warn", "system", "exec", "spawn", "fork",
     "select",
     "Integer", "Float", "String", "Array", "Hash", "Rational", "Complex");
-  BN_ADD(BN_KERNEL_FN_USES_SELF, "binding", "puts", "print", "printf", "gets", "readline");
+  BN_ADD(BN_KERNEL_FN_USES_SELF, "binding", "puts", "print", "printf", "gets", "readline", "readlines");
   BN_ADD(BN_NUMERIC_OWNS,
     "%", "+@", "-@", "<=>", "abs", "abs2", "angle", "arg", "ceil", "clone", "coerce", "conj",
     "conjugate", "denominator", "div", "divmod", "dup", "eql?", "fdiv", "finite?", "floor", "i",
@@ -371,18 +411,12 @@ static void bn_trait_init(void) {
   BN_ADD(BN_COMPARABLE_MODULE_METHOD, "<", "<=", "==", ">", ">=", "between?", "clamp");
   BN_ADD(BN_ENUMERABLE_BUILTIN_CLASS,
     "Array", "Hash", "Range", "Enumerator", "Struct", "IO", "File", "Dir");
-  BN_ADD(BN_METHOD_PRESENCE_BY_NAME,
-    "respond_to?", "method_defined?", "public_method_defined?", "private_method_defined?",
-    "protected_method_defined?", "instance_method", "public_instance_method", "method",
-    "public_method");
-  BN_ADD(BN_METHOD_PRESENCE_LISTS,
-    "instance_methods", "public_instance_methods", "methods", "public_methods");
-  BN_ADD(BN_METHOD_PRESENCE_CHAIN_LISTS,
-    "private_instance_methods", "protected_instance_methods", "private_methods",
-    "protected_methods", "singleton_methods");
-  BN_ADD(BN_INSTANCE_METHOD_LIST,
-    "instance_methods", "public_instance_methods", "private_instance_methods",
-    "protected_instance_methods");
+  BN_ADD(BN_METHOD_PRESENCE_BY_NAME, "respond_to?", "instance_method", "public_instance_method", "method", "public_method");
+  bn_trait_add_iter(BN_METHOD_PRESENCE_BY_NAME, method_defined_name_at);
+  for (int i = 0; i < MLIST_N; i++) {
+    bn_trait_add_list(mlist_tbl[i].flags & ML_CHAIN ? BN_METHOD_PRESENCE_LISTS : BN_METHOD_PRESENCE_CHAIN_LISTS, &mlist_tbl[i].name, 1);
+    if (mlist_tbl[i].flags & ML_INSTANCE) bn_trait_add_list(BN_INSTANCE_METHOD_LIST, &mlist_tbl[i].name, 1);
+  }
   BN_ADD(BN_CLASS_VALUE_REFLECTION,
     "const_defined?", "class_variable_get", "class_variable_set", "class_variable_defined?");
   bn_trait_add_zlist(BN_STRUCT_NAMES, struct_names);
@@ -538,6 +572,7 @@ int is_send_family(const char *n) {
   return sp_streq(n, "send") || sp_streq(n, "__send__") || is_public_send(n);
 }
 const char *const send_family_names[] = { "send", "__send__", "public_send", NULL };
+const char *const method_object_maker_names[] = { "method", "public_method", "singleton_method", "instance_method", "public_instance_method", NULL };
 int is_public_send(const char *n) {
   return sp_streq(n, "public_send");
 }
@@ -1006,6 +1041,14 @@ int is_reflective_access(const char *n) {
 int is_unspelled_ivar_writer(const char *n) {
   return bn_has(n, BN_UNSPELLED_IVAR_WRITER);
 }
+/* The calls that reach an object's instance variables or methods by a name
+   or a block they are given, or hand the object on as a receiver: the ivar
+   reflections, the method lookups and sends, a block run with the object as
+   self, an Enumerator or Method made of it */
+int is_object_reach_reflection(const char *n) {
+  return n && (is_ivar_reflection_name(n) || is_unspelled_ivar_writer(n) || is_instance_eval_family(n) ||
+               is_method_name_reflection(n) || is_object_receiver_handoff(n));
+}
 /* The methods whose CRuby answer turns on the name they are given: a
    NameError for one not allowed as a name of its kind, or for one that is
    not there. The reflective accesses of a variable or constant by name and
@@ -1334,6 +1377,10 @@ int is_class_query(const char *n) {
   return sp_streq(n, "class");
 }
 
+int is_nil_query(const char *n) {
+  return sp_streq(n, "nil?");
+}
+
 int is_method_owner_query(const char *n) {
   return sp_streq(n, "owner");
 }
@@ -1484,6 +1531,10 @@ int is_marshal_dump(const char *recv, const char *meth) {
   return recv && meth && sp_streq(meth, "dump") && sp_streq(recv, "Marshal");
 }
 
+/* A Marshal load hook: `marshal_load`, or the class method `_load` (cmethod) */
+int is_marshal_load_hook(const char *n, int cmethod) {
+  return cmethod ? sp_streq(n, "_load") : sp_streq(n, "marshal_load");
+}
 /* `Marshal.load`, which builds the objects it reads without their initialize */
 int is_marshal_load(const char *recv, const char *meth) {
   return recv && meth && sp_streq(meth, "load") && sp_streq(recv, "Marshal");
@@ -1538,11 +1589,18 @@ int is_ivar_remove_name(const char *n) {
   return sp_streq(n, "remove_instance_variable");
 }
 
+int is_ivar_list_name(const char *n) {
+  return sp_streq(n, "instance_variables");
+}
+int is_format_call_name(const char *n) {
+  return is_format_alias(n) || is_printf_name(n);
+}
+
 /* A call that tells an ivar assigned from one never assigned: the
    reflective readers and removal, and the default inspect (inspect, and p
    and pp, which print it) */
 int is_ivar_presence_read(const char *n) {
-  return sp_streq(n, "instance_variables") || sp_streq(n, "instance_variable_defined?") ||
+  return is_ivar_list_name(n) || sp_streq(n, "instance_variable_defined?") ||
          is_ivar_remove_name(n) || is_inspect_name(n) || is_inspect_print(n);
 }
 
@@ -1709,6 +1767,10 @@ int is_open_constructor(const char *n) {
   return sp_streq(n, "open") || sp_streq(n, "new");
 }
 
+int cmethod_block_closes_handle(const char *cls, const char *n) {
+  return cls && n && sp_streq(n, "open") && (sp_streq(cls, "File") || sp_streq(cls, "Dir"));
+}
+
 int is_socket_pair_alias(const char *n) {
   return sp_streq(n, "pair") || sp_streq(n, "socketpair");
 }
@@ -1821,6 +1883,10 @@ int is_fill_name(const char *n) { return sp_streq(n, "fill"); }
 
 int is_first_or_take(const char *n) {
   return sp_streq(n, "first") || sp_streq(n, "take");
+}
+
+int is_uniq_family(const char *n) {
+  return sp_streq(n, "uniq") || sp_streq(n, "uniq!");
 }
 
 int is_map_bang_alias(const char *n) {
@@ -2366,7 +2432,7 @@ int builtin_numeric_owns(const char *cls, const char *m) {
    test/exception_respond_to_gated_accessor*.rb compare every name against
    CRuby for every class, which is what keeps the two in step. */
 static const struct { const char *name; const char *owners[4]; } gated_exc_acc[] = {
-  {"key", {"KeyError"}}, {"receiver", {"NameError", "KeyError", "FrozenError"}},
+  {"key", {"KeyError", "NoMatchingPatternKeyError"}}, {"matchee", {"NoMatchingPatternKeyError"}}, {"receiver", {"NameError", "KeyError", "FrozenError"}},
   {"args", {"NoMethodError"}}, {"private_call?", {"NoMethodError"}},
   {"reason", {"LocalJumpError"}}, {"exit_value", {"LocalJumpError"}},
   {"tag", {"UncaughtThrowError"}}, {"value", {"UncaughtThrowError"}},
@@ -2375,6 +2441,15 @@ static const struct { const char *name; const char *owners[4]; } gated_exc_acc[]
   {"name", {"NameError"}}, {"errno", {"SystemCallError"}},
   {"error_code", {"Socket::ResolutionError"}}, {"result", {"StopIteration"}},
   {"line", {"JSON::ParserError"}}, {"column", {"JSON::ParserError"}},
+  {"path", {"LoadError", "SyntaxError"}},
+  {"error_char", {"Encoding::UndefinedConversionError"}},
+  {"error_bytes", {"Encoding::InvalidByteSequenceError"}},
+  {"readagain_bytes", {"Encoding::InvalidByteSequenceError"}},
+  {"incomplete_input?", {"Encoding::InvalidByteSequenceError"}},
+  {"source_encoding_name", {"Encoding::UndefinedConversionError", "Encoding::InvalidByteSequenceError"}},
+  {"destination_encoding_name", {"Encoding::UndefinedConversionError", "Encoding::InvalidByteSequenceError"}},
+  {"source_encoding", {"Encoding::UndefinedConversionError", "Encoding::InvalidByteSequenceError"}},
+  {"destination_encoding", {"Encoding::UndefinedConversionError", "Encoding::InvalidByteSequenceError"}},
 };
 const char *const *gated_exception_accessor_owners(const char *n) {
   if (!n) return NULL;
@@ -2383,6 +2458,13 @@ const char *const *gated_exception_accessor_owners(const char *n) {
   return NULL;
 }
 int is_gated_exception_accessor(const char *n) { return gated_exception_accessor_owners(n) != NULL; }
+int is_enc_error_reader(const char *n) {
+  static const char *const T[] = { "source_encoding_name", "destination_encoding_name", "source_encoding",
+                                   "destination_encoding", "error_char", "error_bytes", "readagain_bytes",
+                                   "incomplete_input?", NULL };
+  for (int i = 0; n && T[i]; i++) if (sp_streq(n, T[i])) return 1;
+  return 0;
+}
 
 int is_symbol_exception_accessor(const char *n) {
   return bn_has(n, BN_SYMBOL_EXCEPTION_ACCESSOR);
@@ -2737,20 +2819,14 @@ int is_instance_method_list(const char *n) {
    protected methods, public_methods and a public_, protected_ or private_
    instance_methods form its one kind; 0 for any other name */
 int method_list_vis_mask(const char *n) {
-  static const struct { const char *name; int mask; } tbl[] = {
-    { "instance_methods",           1 << SP_VIS_PUBLIC | 1 << SP_VIS_PROTECTED },
-    { "methods",                    1 << SP_VIS_PUBLIC | 1 << SP_VIS_PROTECTED },
-    { "singleton_methods",          1 << SP_VIS_PUBLIC | 1 << SP_VIS_PROTECTED },
-    { "public_instance_methods",    1 << SP_VIS_PUBLIC },
-    { "public_methods",             1 << SP_VIS_PUBLIC },
-    { "protected_instance_methods", 1 << SP_VIS_PROTECTED },
-    { "private_instance_methods",   1 << SP_VIS_PRIVATE },
-    { "private_methods",            1 << SP_VIS_PRIVATE },
-  };
-  BnTraits t = bn_traits(n);
-  if (!BN_TEST(t, BN_METHOD_PRESENCE_LISTS) && !BN_TEST(t, BN_METHOD_PRESENCE_CHAIN_LISTS)) return 0;
-  for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++)
-    if (sp_streq(n, tbl[i].name)) return tbl[i].mask;
+  for (int i = 0; n && i < MLIST_N; i++)
+    if (sp_streq(n, mlist_tbl[i].name)) return mlist_tbl[i].mask;
+  return 0;
+}
+/* Any method list of the rows, whatever visibilities it shows (protected_methods, which has no mask yet, too) */
+int is_method_list(const char *n) {
+  for (int i = 0; n && i < MLIST_N; i++)
+    if (sp_streq(n, mlist_tbl[i].name)) return 1;
   return 0;
 }
 /* A list of the methods a chain answers (methods, public_methods and the instance-method lists, which a class
@@ -3095,20 +3171,24 @@ static int bmt_ancestors_have(const BuiltinMethodTable *t, const char *m, int si
   }
   return 0;
 }
-/* The class side of t ahead of Class's or Module's instance methods: a class's own and its superclasses'
-   singleton methods, a module's own; public m there is 1 (*who names the class or module that has it), an
-   undefine on the way -1, neither 0 */
-static int bmt_singleton_chain(const BuiltinMethodTable *t, const char *m, unsigned must, const char **who) {
-  if (!t->module) return bmt_ancestors_have(t, m, 1, must, 1, NULL, who);
+/* t's own singleton methods alone (a class's or a module's, not a superclass's): public m there 1, an undefine -1,
+   neither 0 */
+static int bmt_own_singleton(const BuiltinMethodTable *t, const char *m, unsigned must) {
   const BmtMemSlot *s = bmt_mem_find(t, 1, m, sp_strhash(m));
   if (!s) return 0;
-  if (s->has && (!must || ((s->flags & must) && (s->flags & BMT_PUBLIC)))) {
-    if (who) *who = t->name;
-    return 1;
-  }
+  if (s->has && (!must || ((s->flags & must) && (s->flags & BMT_PUBLIC)))) return 1;
   return s->undef ? -1 : 0;
 }
-int builtin_method_answers(const char *cls, const char *name, int sg, int certain) {
+/* The class side of t ahead of Class's or Module's instance methods: a class's own and its superclasses'
+   singleton methods (own: its own alone), a module's own; public m there is 1 (*who names the class or module that
+   has it), an undefine on the way -1, neither 0 */
+static int bmt_singleton_chain(const BuiltinMethodTable *t, const char *m, unsigned must, int own, const char **who) {
+  if (!own && !t->module) return bmt_ancestors_have(t, m, 1, must, 1, NULL, who);
+  int r = bmt_own_singleton(t, m, must);
+  if (r > 0 && who) *who = t->name;
+  return r;
+}
+int builtin_method_answers(const char *cls, const char *name, int certain) {
   const BuiltinMethodTable *t = bmt_find(cls);
   unsigned must = certain ? bmt_loaded() : 0;
   if (!name) return 0;
@@ -3117,28 +3197,42 @@ int builtin_method_answers(const char *cls, const char *name, int sg, int certai
      it is no sure answer */
   if (!t) return !certain && cls && (builtin_core_class_slot(cls) >= 0 || is_builtin_reopen_name(cls));
   if (must && !(t->flags & must)) return 0;
-  if (!sg) return bmt_ancestors_have(t, name, 0, must, 1, NULL, NULL) > 0;
-  /* a class's singleton chain: its own and its superclasses' singleton methods,
-     then Class's instance methods and its ancestors'; a module's own singleton
-     methods, then Module's. An undefine on the way ends it */
-  int own = bmt_singleton_chain(t, name, must, NULL);
-  if (own) return own > 0;
-  const BuiltinMethodTable *k = bmt_find(t->module ? "Module" : "Class");
-  return k && bmt_ancestors_have(k, name, 0, must, 1, NULL, NULL) > 0;
+  return bmt_ancestors_have(t, name, 0, must, 1, NULL, NULL) > 0;
 }
-const char *builtin_singleton_owner(const char *cls, const char *name) {
-  const BuiltinMethodTable *t = cls && name ? bmt_find(cls) : NULL;
-  unsigned must = bmt_loaded();
-  const char *who = NULL;
-  if (!t || !(t->flags & must)) return NULL;
-  return bmt_singleton_chain(t, name, must, &who) > 0 ? who : NULL;
+/* The class side of t for m: its singleton chain (bmt_singleton_chain), then Class's or Module's instance methods
+   (their ancestors'), as one lookup. must 0 counts every library and visibility. Sets *chain to the chain's own answer
+   (1 public there, -1 an undefine, 0 neither) and returns whether the lookup finds m. */
+static int bmt_class_side(const BuiltinMethodTable *t, const char *m, unsigned must, int use_class_chain, int own, const char **who,
+                          int *chain) {
+  *chain = bmt_singleton_chain(t, m, must, own, who);
+  if (*chain || !use_class_chain) return *chain > 0;
+  const BuiltinMethodTable *k = bmt_find(t->module ? "Module" : "Class");
+  return k && bmt_ancestors_have(k, m, 0, must, 1, NULL, NULL) > 0;
 }
 /* See builtin_names.h. */
-int builtin_singleton_undefines(const char *cls, const char *name) {
+int builtin_method_table_has(const char *cls) {
+  return cls && bmt_find(cls) != NULL;
+}
+/* See builtin_names.h. */
+BuiltinSingleton builtin_singleton(const char *cls, const char *name, unsigned want) {
+  BuiltinSingleton r = { 0, 0, NULL, 0 };
   const BuiltinMethodTable *t = cls && name ? bmt_find(cls) : NULL;
+  if (!name) return r;
+  if (!t) {   /* (a name CRuby defines on a builtin it has no table of may have the method: unknown, the any answer) */
+    r.any = (want & BSG_ANY) && cls && (builtin_core_class_slot(cls) >= 0 || is_builtin_reopen_name(cls));
+    return r;
+  }
   unsigned must = bmt_loaded();
-  if (!t || t->module || !(t->flags & must)) return 0;
-  return bmt_singleton_chain(t, name, must, NULL) < 0;
+  int chain;
+  if ((want & (BSG_CHAIN | BSG_CERTAIN)) && (t->flags & must)) {
+    const char *who = NULL;
+    int found = bmt_class_side(t, name, must, (want & BSG_CERTAIN) != 0, (want & BSG_OWN) != 0, &who, &chain);
+    if (want & BSG_CERTAIN) r.certain = found;
+    r.owner = chain > 0 ? who : NULL;
+    r.undefines = !t->module && chain < 0;
+  }
+  if (want & BSG_ANY) r.any = bmt_class_side(t, name, 0, 1, 0, NULL, &chain);
+  return r;
 }
 
 /* Does an ancestor of builtin class cls ahead of root (NULL: any ancestor) own instance method m, of any
@@ -3769,14 +3863,14 @@ static const struct { const char *cls; const char *m; int a; } sp_builtin_arity_
 #undef BAM
 #undef BAS
 #undef BAC
-#define BAI(c,m,a,...) {c,m,__VA_ARGS__,NULL},
+#define BAI(c,m,a,...) {c,m,__VA_ARGS__,BU_UNPROVED,0,NULL,NULL},
 #define BAM(...)
-#define BAS(...) {__VA_ARGS__,NULL},
+#define BAS(...) {__VA_ARGS__,BU_UNPROVED,0,NULL,NULL},
 #define BAC(...)
 static const SpAritySpec
 sp_builtin_arity_spec_tbl[] = {
 #include "builtin_arity.inc"
-  {NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, NULL, NULL}
+  {NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, NULL, BU_UNPROVED, 0, NULL, NULL}
 };
 #undef BAI
 #undef BAM
@@ -3789,13 +3883,13 @@ sp_builtin_arity_spec_tbl[] = {
 #define BAM(...)
 #define BAS(...)
 #define BAC(...)
-#define BAL(f, ...) {__VA_ARGS__, f},
+#define BAL(f, ...) {__VA_ARGS__, BU_UNPROVED, 0, NULL, f},
 #define BALC(...)
 #define BALK(...)
 static const SpAritySpec
 sp_builtin_lib_arity_spec_tbl[] = {
 #include "builtin_arity.inc"
-  {NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, NULL, NULL}
+  {NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, NULL, BU_UNPROVED, 0, NULL, NULL}
 };
 #undef BAL
 #undef BALC
@@ -3806,7 +3900,7 @@ sp_builtin_lib_arity_spec_tbl[] = {
 static const SpAritySpec
 sp_builtin_lib_cmeth_arity_spec_tbl[] = {
 #include "builtin_arity.inc"
-  {NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, NULL, NULL}
+  {NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, NULL, BU_UNPROVED, 0, NULL, NULL}
 };
 #undef BAL
 #undef BALC
@@ -3817,7 +3911,7 @@ sp_builtin_lib_cmeth_arity_spec_tbl[] = {
 static const SpAritySpec
 sp_builtin_cmeth_arity_spec_tbl[] = {
 #include "builtin_arity.inc"
-  {NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, NULL, NULL}
+  {NULL, NULL, 0, 0, NULL, NULL, 0, 0, NULL, NULL, BU_UNPROVED, 0, NULL, NULL}
 };
 #undef BAI
 #undef BAM
@@ -3999,11 +4093,13 @@ static void bi_spec_init(void) {
         h = (h + 1) & bi_cspec_mask;
       }
       if (bi_cspec_ht[h] < 0) bi_cspec_ht[h] = (int)i;
+      if (sp_builtin_cmeth_arity_spec_tbl[i].min == SP_ARITY_BLOCK_ONLY) continue;
       sp_strset_add_ref(&bi_cspec_mset, m, (int)cap);
       sp_strset_add_ref(&bi_cspec_all_mset, m, (int)cap);
     }
     for (int i = (int)nc - 1; i >= 0; i--) {
       const char *k = sp_builtin_cmeth_arity_spec_tbl[i].cls, *m = sp_builtin_cmeth_arity_spec_tbl[i].m;
+      if (sp_builtin_cmeth_arity_spec_tbl[i].min == SP_ARITY_BLOCK_ONLY) { bi_cspec_cls_next[i] = bi_cspec_m_next[i] = -1; continue; }
       bi_cspec_cls_next[i] = sp_strint_get(&bi_cspec_by_cls, k, -1);
       sp_strint_put_ref(&bi_cspec_by_cls, k, i, 256);
       if (m) {
@@ -4044,7 +4140,8 @@ static const SpAritySpec *bi_ispec_core(const char *cls, const char *m) {
   return NULL;
 }
 
-static const SpAritySpec *bi_cspec_core(const char *cls, const char *m) {
+/* The class-side row of cls.m, one of the block use only (SP_ARITY_BLOCK_ONLY) too */
+static const SpAritySpec *bi_cspec_row(const char *cls, const char *m) {
   if (!cls || !m) return NULL;
   if (!bi_spec_ready) bi_spec_init();
   if (!bi_cspec_ht) return NULL;
@@ -4053,6 +4150,10 @@ static const SpAritySpec *bi_cspec_core(const char *cls, const char *m) {
     if (sp_streq(sp_builtin_cmeth_arity_spec_tbl[i].cls, cls) && sp_streq(sp_builtin_cmeth_arity_spec_tbl[i].m, m))
       return &sp_builtin_cmeth_arity_spec_tbl[i];
   return NULL;
+}
+static const SpAritySpec *bi_cspec_core(const char *cls, const char *m) {
+  const SpAritySpec *r = bi_cspec_row(cls, m);
+  return r && r->min != SP_ARITY_BLOCK_ONLY ? r : NULL;
 }
 
 /* The row of one spec table (cside: 0 instance, 1 class/module) for (cls, name);
@@ -4246,6 +4347,23 @@ int builtin_cmethod_span(const char *cls, const char *name, int *lo, int *hi) {
   *lo = r->min; *hi = r->max;
   return r->min >= 0 && r->max >= 0;
 }
+/* See builtin_names.h. (cls's own row where the probe called cls.name itself, else the row of the class on
+   its singleton chain that has the method) */
+const SpAritySpec *builtin_cmethod_row(const char *cls, const char *name) {
+  const SpAritySpec *r = cls && name ? builtin_arity_spec_find(cls, name, 1, 0) : NULL;
+  if (r || !cls || !name) return r;
+  const char *owner = builtin_singleton(cls, name, BSG_CHAIN).owner;
+  return owner ? builtin_arity_spec_find(owner, name, 1, 0) : NULL;
+}
+/* See builtin_names.h. */
+BlockUse builtin_cmethod_block_use(const char *cls, const char *name, int *nyield, const char **ycls) {
+  const SpAritySpec *r = builtin_cmethod_row(cls, name);
+  if (!r) r = bi_cspec_row(cls, name);   /* (a row of the block use only) */
+  BlockUse u = r ? r->blk_use : BU_UNPROVED;
+  if (nyield) *nyield = u == BU_RUNS ? r->blk_nyield : 0;
+  if (ycls) *ycls = u == BU_RUNS ? r->blk_ycls : NULL;
+  return u;
+}
 int builtin_kernel_fn_span(const char *name, int with_block, int *lo, int *hi) {
   const SpAritySpec *r = bi_cspec_core("Kernel", name);
   if (!r) return 0;
@@ -4408,6 +4526,12 @@ int is_define_method_name(const char *n) {
   return n && sp_streq(n, DEFINE_METHOD_NAME);
 }
 int is_define_singleton_method_name(const char *n) { return n && sp_streq(n, "define_singleton_method"); }
+/* lambda define_method define_singleton_method: the builtins whose literal
+   block's `return` leaves only the block (a lambda's, a method body's) */
+const char *const block_return_binder_names[] = { "lambda", DEFINE_METHOD_NAME, "define_singleton_method", NULL };
+int is_block_return_binder_name(const char *n) {
+  return n && (is_lambda_constructor(n) || is_define_method_name(n) || is_define_singleton_method_name(n));
+}
 /* Kernel#singleton_class */
 int is_singleton_class_name(const char *n) { return n && sp_streq(n, "singleton_class"); }
 /* The receiver parameter of a method a builtin's reopening defines (String,
@@ -4438,20 +4562,16 @@ int is_method_defined_query(const char *n) {
 /* The visibilities a *method_defined? query counts (bit 1 public, 2 protected, 4 private), 0 for any other name:
    method_defined? is public and protected, each prefixed form its own */
 int method_defined_vis_mask(const char *n) {
-  static const struct { const char *name; int mask; } tbl[] = {
-    { "method_defined?",           1 | 2 },
-    { "public_method_defined?",    1 },
-    { "protected_method_defined?", 2 },
-    { "private_method_defined?",   4 },
-  };
-  if (!n) return 0;
-  for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++)
-    if (sp_streq(n, tbl[i].name)) return tbl[i].mask;
+  for (size_t i = 0; n && i < sizeof mdef_tbl / sizeof mdef_tbl[0]; i++)
+    if (sp_streq(n, mdef_tbl[i].name)) return mdef_tbl[i].mask;
   return 0;
 }
 /* respond_to? or a *method_defined? query: whether one method by name is there */
 int is_method_presence_name_query(const char *n) {
   return is_respond_to_name(n) || is_method_defined_query(n);
+}
+int is_method_presence_reader(const char *n) {
+  return is_method_presence_name_query(n) || is_method_list(n);
 }
 int is_undef_method_name(const char *n) { return n && sp_streq(n, "undef_method"); }
 int is_remove_method_name(const char *n) { return n && sp_streq(n, "remove_method"); }
@@ -4593,6 +4713,9 @@ static const LowerRow lower_rows[] = {
   /* IO.popen(cmd) { |io| ... }: read through a pipe, the child reaped */
   { LR_POPEN_BLOCK, "popen", LR_RECV_CONST, "IO", NULL, NULL, 0, -1, LR_BLOCK, 0, 0, 0,
     "__sp_popen", "builtins/io_popen" },
+  /* IO.pipe { |r, w| ... }: the pair yielded, both ends closed after */
+  { LR_PIPE_BLOCK, "pipe", LR_RECV_CONST, "IO", NULL, NULL, 0, 0, LR_BLOCK, 0, 0, 0,
+    "__sp_pipe", "builtins/io_pipe" },
   /* File.foreach(path).first(n): the first n lines, read one at a time */
   { LR_FOREACH_FIRST, "first", LR_RECV_CALL, "foreach", "File", NULL, 1, 1, LR_NO_BLOCK | LR_PLAIN_ARGS,
     1, 1, LR_NO_BLOCK | LR_PLAIN_ARGS, "__sp_foreach_first", "builtins/file_foreach_first" },
@@ -4642,6 +4765,59 @@ static const LowerRow lower_rows[] = {
     0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS, "__enumw_str_bytes_with_index", "builtins/enumerator" },
   { LR_STR_WALK, "with_index", LR_RECV_CALL, "each_codepoint", NULL, NULL, 0, 1, LR_BLOCK_LITERAL | LR_NO_SPLAT,
     0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS, "__enumw_str_codepoints_with_index", "builtins/enumerator" },
+  /* str.each_char.m with m an early answer (all?, find, first, ..): the
+     characters walked in place, the walk left at the answer; and
+     str.each_char.with_index(off).m { |c, i| } (desugar_str_stop_calls) */
+  { LR_STR_STOP, "all?", LR_RECV_CALL, "each_char", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_all", "builtins/enumerator" },
+  { LR_STR_STOP, "all?", LR_RECV_CALL, "each_char", NULL, NULL, 1, 1, LR_NO_BLOCK | LR_PLAIN_ARGS, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_all_p", "builtins/enumerator" },
+  { LR_STR_STOP, "any?", LR_RECV_CALL, "each_char", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_any", "builtins/enumerator" },
+  { LR_STR_STOP, "any?", LR_RECV_CALL, "each_char", NULL, NULL, 1, 1, LR_NO_BLOCK | LR_PLAIN_ARGS, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_any_p", "builtins/enumerator" },
+  { LR_STR_STOP, "none?", LR_RECV_CALL, "each_char", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_none", "builtins/enumerator" },
+  { LR_STR_STOP, "none?", LR_RECV_CALL, "each_char", NULL, NULL, 1, 1, LR_NO_BLOCK | LR_PLAIN_ARGS, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_none_p", "builtins/enumerator" },
+  { LR_STR_STOP, "one?", LR_RECV_CALL, "each_char", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_one", "builtins/enumerator" },
+  { LR_STR_STOP, "one?", LR_RECV_CALL, "each_char", NULL, NULL, 1, 1, LR_NO_BLOCK | LR_PLAIN_ARGS, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_one_p", "builtins/enumerator" },
+  { LR_STR_STOP, "find", LR_RECV_CALL, "each_char", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_find", "builtins/enumerator" },
+  { LR_STR_STOP, "detect", LR_RECV_CALL, "each_char", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_find", "builtins/enumerator" },
+  { LR_STR_STOP, "find_index", LR_RECV_CALL, "each_char", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_find_index", "builtins/enumerator" },
+  { LR_STR_STOP, "find_index", LR_RECV_CALL, "each_char", NULL, NULL, 1, 1, LR_NO_BLOCK | LR_PLAIN_ARGS, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_find_index_of", "builtins/enumerator" },
+  { LR_STR_STOP, "include?", LR_RECV_CALL, "each_char", NULL, NULL, 1, 1, LR_NO_BLOCK | LR_PLAIN_ARGS, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_include", "builtins/enumerator" },
+  { LR_STR_STOP, "member?", LR_RECV_CALL, "each_char", NULL, NULL, 1, 1, LR_NO_BLOCK | LR_PLAIN_ARGS, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_include", "builtins/enumerator" },
+  { LR_STR_STOP, "first", LR_RECV_CALL, "each_char", NULL, NULL, 0, 0, LR_NO_BLOCK, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_first", "builtins/enumerator" },
+  { LR_STR_STOP, "first", LR_RECV_CALL, "each_char", NULL, NULL, 1, 1, LR_NO_BLOCK | LR_PLAIN_ARGS, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_first_n", "builtins/enumerator" },
+  { LR_STR_STOP, "take_while", LR_RECV_CALL, "each_char", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 0, LR_NO_BLOCK | LR_HAS_RECV | LR_NO_ARGS,
+    "__strw_chars_take_while", "builtins/enumerator" },
+  { LR_STR_STOP, "all?", LR_RECV_CALL, "with_index", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 1, LR_NO_BLOCK | LR_HAS_RECV | LR_PLAIN_ARGS,
+    "__strw_chars_wi_all", "builtins/enumerator" },
+  { LR_STR_STOP, "any?", LR_RECV_CALL, "with_index", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 1, LR_NO_BLOCK | LR_HAS_RECV | LR_PLAIN_ARGS,
+    "__strw_chars_wi_any", "builtins/enumerator" },
+  { LR_STR_STOP, "none?", LR_RECV_CALL, "with_index", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 1, LR_NO_BLOCK | LR_HAS_RECV | LR_PLAIN_ARGS,
+    "__strw_chars_wi_none", "builtins/enumerator" },
+  { LR_STR_STOP, "one?", LR_RECV_CALL, "with_index", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 1, LR_NO_BLOCK | LR_HAS_RECV | LR_PLAIN_ARGS,
+    "__strw_chars_wi_one", "builtins/enumerator" },
+  { LR_STR_STOP, "find", LR_RECV_CALL, "with_index", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 1, LR_NO_BLOCK | LR_HAS_RECV | LR_PLAIN_ARGS,
+    "__strw_chars_wi_find", "builtins/enumerator" },
+  { LR_STR_STOP, "detect", LR_RECV_CALL, "with_index", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 1, LR_NO_BLOCK | LR_HAS_RECV | LR_PLAIN_ARGS,
+    "__strw_chars_wi_find", "builtins/enumerator" },
+  { LR_STR_STOP, "find_index", LR_RECV_CALL, "with_index", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 1, LR_NO_BLOCK | LR_HAS_RECV | LR_PLAIN_ARGS,
+    "__strw_chars_wi_find_index", "builtins/enumerator" },
+  { LR_STR_STOP, "take_while", LR_RECV_CALL, "with_index", NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_NO_SPLAT, 0, 1, LR_NO_BLOCK | LR_HAS_RECV | LR_PLAIN_ARGS,
+    "__strw_chars_wi_take_while", "builtins/enumerator" },
   /* Enumerable's other names for a definition builtins/enumerable.rb has */
   { LR_ENUM_NAME, "collect_concat", LR_RECV_ANY, NULL, NULL, NULL, 0, -1, 0, 0, 0, 0, "flat_map", "builtins/enumerable" },
   { LR_ENUM_NAME, "detect", LR_RECV_ANY, NULL, NULL, NULL, 0, -1, 0, 0, 0, 0, "find", "builtins/enumerable" },
@@ -4772,7 +4948,7 @@ int builtin_boxed_by_tag(int slot) {
 int core_reopen_calls_proc_form(int core) {
   return core == CORE_STRING || core == CORE_INTEGER || core == CORE_FLOAT || core == CORE_SYMBOL ||
          core == CORE_RANDOM || core == CORE_FIBER || core == CORE_THREAD || core == CORE_RANGE ||
-         core == CORE_TIME;
+         core == CORE_TIME || core == CORE_MATCHDATA;
 }
 /* The core class of a receiver kind; each reader keeps its own kind filter. */
 int core_of_type(TyKind t) {
@@ -5043,6 +5219,25 @@ const char *allocator_undefined_class_at(int i) {
 }
 
 /* The methods Kernel defines private (sp_kernel_private.h). */
+/* The count Kernel's private function m expects, as CRuby's ArgumentError words it, where argc is fewer than it
+   takes (a send of it on an object whose class has no method of the name); NULL where argc is enough, or for a
+   function that raises otherwise (format's "too few arguments") or one this table does not hold. */
+static const struct { const char *name; int min; const char *expected; } kernel_fn_counts[] = {
+  {"spawn", 1, "1+"}, {"exec", 1, "1+"}, {"system", 1, "1+"}, {"load", 1, "1..2"}, {"require", 1, "1"},
+  {"require_relative", 1, "1"}, {"autoload", 2, "2"}, {"select", 1, "1..4"}, {"putc", 1, "1"},
+  {"Integer", 1, "1..2"}, {"Float", 1, "1"}, {"String", 1, "1"}, {"Array", 1, "1"}, {"Hash", 1, "1"},
+  {"Rational", 1, "1..2"}, {"Complex", 1, "1..2"}, {"throw", 1, "1..2"}, {"open", 1, "1..3"},
+  {"trap", 1, "1..2"}, {"test", 2, "2..3"}, {"eval", 1, "1..4"},
+};
+const char *kernel_fn_too_few(const char *m, int argc) {
+  for (size_t i = 0; m && i < sizeof kernel_fn_counts / sizeof kernel_fn_counts[0]; i++)
+    if (sp_streq(m, kernel_fn_counts[i].name)) return argc < kernel_fn_counts[i].min ? kernel_fn_counts[i].expected : NULL;
+  return NULL;
+}
+/* The i-th name kernel_fn_too_few holds, NULL past the last */
+const char *kernel_fn_counted_at(int i) {
+  return i >= 0 && (size_t)i < sizeof kernel_fn_counts / sizeof kernel_fn_counts[0] ? kernel_fn_counts[i].name : NULL;
+}
 int kernel_private_method(const char *name) {
   return bn_has(name, BN_KERNEL_PRIVATE);
 }

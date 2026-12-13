@@ -257,7 +257,7 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
       int bb = nt_ref(nt, blk, "body");
       int bn = 0; const int *bs = bb >= 0 ? nt_arr(nt, bb, "body", &bn) : NULL;
       if (bn > 0 && (node_has_oint_form_ctx(c, bs[bn - 1], ctx) || nt_kind(nt, bs[bn - 1]) == NK_NilNode)) return 1;
-      return bb >= 0 && block_next_may_be_nil(c, bb);
+      return bb >= 0 && block_jump_may_be_nil(c, bb, VJ_NEXT);
     }
     /* Mutex#synchronize { ... } answers its block's value as well: its oint
        where the block's tail can be nil (`3 if c`, `c ? 3 : nil`) */
@@ -320,7 +320,7 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
       ReprQueryCtx sub = ctx;
       if (r >= 0 && is_instance_eval_family(nm) && sub.ie_nil_ivars != node + 1) sub.ie_nil_ivars = 0;
       return (bn > 0 && node_is_oint_ctx(c, bs[bn - 1], sub)) ||
-             (bb >= 0 && (block_next_may_be_nil(c, bb) || block_break_may_be_nil(c, bb)));
+             (bb >= 0 && (block_jump_may_be_nil(c, bb, VJ_NEXT) || block_jump_may_be_nil(c, bb, VJ_BREAK)));
     }
     /* Array's, Hash's or String's own method on an instance of a subclass
        of one (comp_arysub_call, a `super` into it too): the rows below for
@@ -943,8 +943,7 @@ static int repr_leaf_not_raise(const VpLeaf *lf, void *ud) {
   Compiler *c = ud;
   if (lf->kind != VPK_EXPR) return 1;
   int n = lf->node;
-  const char *nm = nt_kind(c->nt, n) == NK_CallNode && nt_ref(c->nt, n, "receiver") < 0 ? nt_str(c->nt, n, "name") : NULL;
-  return !(nm && is_raise_alias(nm) && !cplan_kernel_owned_in_tree(c, n));
+  return !cplan_kernel_raise(c, n, ie_class_of(c, n), -1);
 }
 int scope_always_raises(Compiler *c, int mi) {
   const Scope *s = mi > 0 && mi < c->nscopes ? &c->scopes[mi] : NULL;
@@ -1004,6 +1003,12 @@ static int repr_boxed_call_no_user_arm(Compiler *c, int v) {
   return 1;
 }
 
+/* The String a call answers through the program's method mi: that method's handle, or the splice's handle temp
+   where a yielding method is spliced into the call. */
+static int repr_target_answers_handle(Compiler *c, int mi, TyKind t) {
+  return repr_method_ret_is_handle(&c->scopes[mi]) || (c->scopes[mi].yields && t == TY_STRING);
+}
+
 /* A call with a native String result has an object to pass to its caller.
    Reflection keeps its callee's signature. A setter expression selects its
    argument independently of what the invoked method returns. */
@@ -1013,6 +1018,11 @@ int repr_native_call_handle(Compiler *c, int v) {
   NodeKind k = nt_kind(nt, v);
   if (k != NK_CallNode && k != NK_SuperNode && k != NK_ForwardingSuperNode) return 0;
   TyKind t = comp_ntype_settled(c, v);
+  /* a program's reopening of a builtin class answers that method's String (a block that may break wraps the call: its type alone says the answer is the method's) */
+  const CallPlan reopen = cplan_user(c, v);
+  if (k == NK_CallNode && (ty_is_string(t) || (nt_ref(nt, v, "block") < 0 && repr_of(c, v).kind != RK_BOXED)) && reopen.via == UC_REOPEN && reopen.dispatch == CP_DIRECT && reopen.mi >= 0 && !cplan_builtin_call(c, v) &&
+      !repr_boxed_call_no_user_arm(c, v))
+    return repr_target_answers_handle(c, reopen.mi, t);
   if (!ty_is_string(t)) return 0;
   if (k == NK_CallNode) {
     if (cplan_builtin_handle_row(c, v)) return 1;
@@ -1026,6 +1036,9 @@ int repr_native_call_handle(Compiler *c, int v) {
                repr_method_ret_is_handle(&c->scopes[method.mi]);
     }
   }
+  /* the call emitted as the builtin default arm of its own dispatch answers the builtin's face (its row's, above), not the dispatch's */
+  int builtin_arm = k == NK_CallNode && view_builtin_arm_call(v);
+  if (builtin_arm && reopen_arm_returns_handle(c, v)) return 1;
   const CallPlan plan = cplan_user(c, v);
   /* a boxed receiver's call that codegen takes as the builtin, where only a
      class method has the name (`K.pack` beside `@a.pack("n*")`): the
@@ -1041,7 +1054,7 @@ int repr_native_call_handle(Compiler *c, int v) {
   int main_target = plan.mi >= 0 && plan.mi < c->nscopes && c->scopes[plan.mi].class_id < 0 && !c->scopes[plan.mi].is_cmethod;
   int user = plan.dispatch != CP_NONE && !(k == NK_CallNode && !main_target && repr_boxed_call_no_user_arm(c, v));
   if (user && plan.dispatch == CP_DIRECT && plan.mi >= 0)
-    return repr_method_ret_is_handle(&c->scopes[plan.mi]);
+    return repr_target_answers_handle(c, plan.mi, t);
   if (!user || (plan.dispatch != CP_SWITCH && plan.dispatch != CP_PER_ARM)) {
     if (repr_native_string_reader(c, v)) return 1;
     return k == NK_CallNode ? repr_string_iterator_handle(c, v) || repr_boxed_native_handle(c, v)
@@ -1049,7 +1062,7 @@ int repr_native_call_handle(Compiler *c, int v) {
   }
   /* The switch has an explicit join even when its target set exceeds
      CPT_MAX. This says nothing about what an unknown arm does with arguments. */
-  return t == TY_STRING;
+  return t == TY_STRING && !builtin_arm;
 }
 int repr_call_returns_handle(Compiler *c, int v) {
   return repr_native_call_handle(c, nt_paren_single(c->nt, v));
@@ -1370,12 +1383,12 @@ static int repr_cache_eligible(const Compiler *c, int node) {
   return c->repr_sealed && c->node_repr && node >= 0 && node < c->node_repr_cap &&
          g_block_id < 0 && view_depth() == 0 && comp_scope_move_depth() == 0 &&
          c->nt->nstr_swaps == 0 && c->nt->str_swap_overflow == 0 &&
-         !imemo_dep_on && !ivs_in_flight() && comp_ty_edits != 0;
+         !imemo_dep_on && !ivs_in_flight(c) && comp_ty_edits != 0;
 }
 
 static inline unsigned repr_cache_epoch(Compiler *c) {
   unsigned long ty_edits = comp_ty_edits - comp_view_ty_edits;
-  unsigned ivs_gen = ivs_flush_gen();
+  unsigned ivs_gen = ivs_flush_gen(c);
   unsigned char hook = (unsigned char)((sp_yield_site_type_hook != NULL) | (g_scopes_settled ? 2 : 0));
   if (c->node_repr_epoch == 0 ||
       c->node_repr_ty_edits != ty_edits ||
@@ -1765,11 +1778,34 @@ void repr_check_ask(const Compiler *c, int node) {
   if (node >= 0 && node < c->nt->count) (void)repr_of(c, node);
 }
 
-ReprKind repr_slot_kind(const Compiler *c, const LocalVar *lv) {
+/* A local's slot holds its nil beside the value when the analysis says a
+   write can leave nil in it (nullable_int), when only its boxing has to
+   answer nil (box_nullable, a parameter bound from an unset ivar), when a
+   call passes a literal nil to the proc parameter (nil_passed), or when a
+   read can run before any write (or_written / maybe_unset: the slot starts
+   nil). A parameter is bound at entry, so the last two do not apply. */
+static int slot_is_oint_as(const LocalVar *lv, TyKind type) {
+  if (!lv || !oint_kind(type)) return 0;
+  /* the receiver parameter of a builtin written in Ruby (`__int_digits(self,
+     ...)`, enumerable.rb's inline frames): a nil receiver is a NoMethodError
+     naming the method, raised where the call unwraps it (sp_oint_val), so
+     the slot itself is plain */
+  if (lv->is_param && lv->name && sp_streq(lv->name, "__self")) return 0;
+  if (lv->nullable_int || lv->box_nullable || lv->nil_passed) return 1;
+  return (lv->or_written || lv->maybe_unset) && !lv->is_param && !lv->is_block_param;
+}
+
+int slot_is_oint(const LocalVar *lv) {
+  return lv && slot_is_oint_as(lv, lv->type);
+}
+
+ReprKind repr_slot_kind_as(const Compiler *c, const LocalVar *lv, TyKind type) {
   if (!lv) return RK_NONE;
-  /* an Integer or Float slot that holds its nil beside the value */
-  if (slot_is_oint(lv)) return RK_OPT;
-  return repr_kind_of_type(c, lv->type);
+  return slot_is_oint_as(lv, type) ? RK_OPT : repr_kind_of_type(c, type);
+}
+
+ReprKind repr_slot_kind(const Compiler *c, const LocalVar *lv) {
+  return lv ? repr_slot_kind_as(c, lv, lv->type) : RK_NONE;
 }
 /* Does node v's value come out as an Integer Range held by value (an
    sp_Range), not boxed? A call that takes the Range as one argument
@@ -1916,12 +1952,10 @@ static int repr_may_hold_string(const Compiler *c, TyKind t) {
   }
 }
 
-/* Does local lv of scope s hold a String the rule shares: one whose type
-   can hold a String, but the loop variable a define_method unroll
-   substitutes (collect_dm_each_unroll), which is no slot? */
+/* Does local lv of scope s hold a String the rule shares (one whose type
+   can hold a String)? */
 int repr_local_shares(const Compiler *c, const Scope *s, const LocalVar *lv) {
   if (!s || !lv) return 0;
-  if (s->dm_subst_name && lv->name && sp_streq(lv->name, s->dm_subst_name)) return 0;
   return repr_may_hold_string(c, lv->type);
 }
 

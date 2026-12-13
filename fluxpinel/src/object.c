@@ -460,6 +460,13 @@ static FxClass *fx_class_by_id(sp_int cls_id) {
   /* a class that only the runtime names, or a class of the kernel (host.c) */
   for (int j = 0; (cls_id <= FX_EXC_CLS_BASE || fx_kernel_cls(cls_id)) && j < L.nbuiltins; j++)
     if (L.builtins[j]->cls_id == cls_id) return L.builtins[j];
+  /* a builtin class that the kernel reopened (class Object): the kernel
+     gives it an id of its own, and the class of the walker answers the
+     name, so the id has no FxClass (fx_host_init) */
+  if (fx_kernel_cls(cls_id) && fx_kernel_hooks.class_name) {
+    const char *name = fx_kernel_hooks.class_name((sp_Class){ cls_id, NULL });
+    if (name && *name) return fx_builtin(name);
+  }
   return NULL;
 }
 
@@ -1120,15 +1127,46 @@ static FX_ANC_FN FxConst *fx_cvar_find(const FxClass *c, sp_sym name, FxClass **
   return NULL;
 }
 
-/* The class of a class variable access: the lexical class. At the top
-   level there is none, as in CRuby. */
-/* The class of the class variables of a scope. A singleton class has
-   none of its own: in the body of `class << self`, @@x is the variable
-   of the scope around it, as in CRuby. */
-static FxClass *fx_cvar_base(FxClass *cref) {
-  while (cref && cref->singleton) cref = cref->lexical;
-  if (!cref || cref == L.object) sp_raise_cls("RuntimeError", "class variable access from toplevel");
-  return cref;
+/* The lexical scopes of a place in the body of k, with the scopes outer
+   around that body (NULL for the top level). One pair has one node. */
+static const FxNest *fx_nest(FxClass *k, const FxNest *outer) {
+  for (int i = 0; i < k->nnests; i++)
+    if (k->nests[i]->outer == outer) return k->nests[i];
+  FxNest *n = malloc(sizeof *n);
+  n->klass = k;
+  n->outer = outer;
+  if (k->nnests == k->nests_cap) {
+    k->nests_cap = k->nests_cap ? k->nests_cap * 2 : 2;
+    k->nests = realloc(k->nests, sizeof *k->nests * (size_t)k->nests_cap);
+  }
+  k->nests[k->nnests++] = n;
+  return n;
+}
+
+/* The lexical scopes that the classes keep: k, then the class around its
+   first body, and so on out to the top level. They are the scopes of a
+   frame that has none of its own. */
+static const FxNest *fx_nest_kept(FxClass *k) {
+  if (!k || k == L.object) return NULL;
+  return fx_nest(k, k->lexical == k ? NULL : fx_nest_kept(k->lexical));
+}
+
+/* The lexical scopes of a frame, the innermost first. A class body, a
+   def and a String of an eval give a frame the scopes of the place where
+   the code is written. */
+static const FxNest *fx_frame_nest(const FxFrame *f) {
+  return f->nest ? f->nest : fx_nest_kept(f->cref);
+}
+
+/* The class of the class variables of a scope: the lexical class. At the
+   top level there is none, as in CRuby. A singleton class has none of its
+   own: in the body of `class << self`, @@x is the variable of the scope
+   around it, as in CRuby. */
+static FxClass *fx_cvar_base(const FxFrame *f) {
+  const FxNest *n = fx_frame_nest(f);
+  while (n && n->klass->singleton) n = n->outer;
+  if (!n || n->klass == L.object) sp_raise_cls("RuntimeError", "class variable access from toplevel");
+  return n->klass;
 }
 
 static void fx_cvar_check_name(const char *n) {
@@ -1219,23 +1257,38 @@ static int fx_const_path(const FxClass *scope, sp_sym name, sp_RbVal *out) {
   return fx_const_in(scope, name, out, scope == L.object, 1);
 }
 
-/* A constant as a bare name reads it: the lexical scopes from cref out
-   (but the top level), then the ancestors of cref, then Object. */
-static int fx_const_lookup_load(const FxClass *cref, sp_sym name, sp_RbVal *out, int load) {
-  for (const FxClass *k = cref; k && k != L.object; k = k->lexical) {
-    FxConst *c = fx_const_find(k, name, load);
+/* A constant as a bare name reads it: the lexical scopes nest from the
+   innermost out, then the ancestors of cref, the innermost one, then
+   Object. The top level is no scope of nest. Object is one when a place
+   is in a body of Object (`class ::Object` in a module) or in a String
+   of an eval on it, and its constants then come before those of the
+   scopes around, as in CRuby. A builtin class is a constant of Object
+   that no table keeps (fx_const_in). */
+static int fx_const_lookup_load(const FxNest *nest, const FxClass *cref, sp_sym name, sp_RbVal *out, int load) {
+  for (const FxNest *n = nest; n; n = n->outer) {
+    FxConst *c = fx_const_find(n->klass, name, load);
     if (c) { *out = c->value; return 1; }
+    FxClass *b = n->klass == L.object ? fx_builtin(sp_sym_to_s(name)) : NULL;
+    if (b) { *out = fx_class_box(b); return 1; }
   }
   if (fx_const_in(cref, name, out, 1, load)) return 1;
   return fx_const_in(L.object, name, out, 1, load);
 }
 
-static int fx_const_lookup(const FxClass *cref, sp_sym name, sp_RbVal *out) {
-  return fx_const_lookup_load(cref, name, out, 1);
+/* a constant that the code of a frame reads as a bare name */
+static int fx_const_lookup_frame(const FxFrame *f, sp_sym name, sp_RbVal *out) {
+  return fx_const_lookup_load(fx_frame_nest(f), f->cref, name, out, 1);
 }
 
-static int fx_const_lookup_peek(const FxClass *cref, sp_sym name, sp_RbVal *out) {
-  return fx_const_lookup_load(cref, name, out, 0);
+/* the same for defined?, which loads no file of an autoload */
+static int fx_const_lookup_peek(const FxFrame *f, sp_sym name, sp_RbVal *out) {
+  return fx_const_lookup_load(fx_frame_nest(f), f->cref, name, out, 0);
+}
+
+/* a constant as a bare name with no frame: cref and the scopes that its
+   class keeps */
+static int fx_const_lookup(const FxClass *cref, sp_sym name, sp_RbVal *out) {
+  return fx_const_lookup_load(fx_nest_kept((FxClass *)cref), cref, name, out, 1);
 }
 
 /* The class of k that is no singleton class: k itself, else the class of
@@ -1915,7 +1968,9 @@ static int fx_comparable(const char *op, sp_RbVal a, sp_RbVal b, sp_RbVal *out) 
   int eq = !strcmp(op, "==");
   if (!(lt || le || gt || ge || eq)) return 0;
   FxClass *comparable = fx_builtin("Comparable");
-  if (eq && !fx_is_a(a, comparable)) return 0;
+  /* String#== is its own method: an instance of a subclass of String is
+     == by its bytes, whatever <=> the program wrote */
+  if (eq && (!fx_is_a(a, comparable) || fx_is_string_class(fx_lookup_class(a)))) return 0;
   FxMethod *cmp = fx_find_method(fx_lookup_class(a), sp_sym_intern("<=>"));
   if (!cmp && !fx_is_a(a, comparable)) return 0;
   /* no <=> in the program: Object#<=>, 0 for the same object or for an
@@ -1963,6 +2018,26 @@ static sp_RbVal fx_hook_binop(const char *op, sp_RbVal a, sp_RbVal b, sp_bool *h
   return r;
 }
 
+/* The eql? of an instance of a program's subclass of String, which the
+   runtime asks where it compares two String handles. */
+static sp_RbVal fx_hook_eql_user_u(sp_RbVal a, sp_RbVal b, sp_bool *handled) {
+  SP_GC_ROOT_RBVAL(a);
+  SP_GC_ROOT_RBVAL(b);
+  FxMethod *m = fx_find_method(fx_lookup_class(a), sp_sym_intern("eql?"));
+  if (!m) return sp_box_nil();
+  *handled = TRUE;
+  return fx_invoke(m, a, 1, &b);
+}
+
+static sp_RbVal fx_hook_eql_user(const char *op, sp_RbVal a, sp_RbVal b, sp_bool *handled) {
+  (void)op;
+  *handled = FALSE;
+  if (!fx_is_fx_object(a)) return sp_box_nil();
+  sp_RbVal r;
+  FX_HOOKED(r = fx_hook_eql_user_u(a, b, handled));
+  return r;
+}
+
 /* The coerce protocol: `5 * obj` is `x, y = obj.coerce(5); x * y`. */
 static sp_RbVal fx_hook_coerce_u(const char *op, sp_RbVal num, sp_RbVal obj, sp_bool *handled) {
   SP_GC_ROOT_RBVAL(num);
@@ -1988,6 +2063,27 @@ static sp_RbVal fx_hook_coerce(const char *op, sp_RbVal num, sp_RbVal obj, sp_bo
   sp_RbVal r;
   FX_HOOKED(r = fx_hook_coerce_u(op, num, obj, handled));
   return r;
+}
+
+/* Runtime readers such as sp_strface_b_box ask about a builtin ancestor.
+   The kernel's class table cannot interpret the walker's class ids. */
+static FX_ANC_FN int fx_hook_class_kind_of_name(int cls_id, const char *name) {
+  if (fx_kernel_cls(cls_id) && fx_kernel_hooks.class_kind_of_name)
+    return fx_kernel_hooks.class_kind_of_name(cls_id, name);
+  int found = 0;
+  FX_HOOKED({
+    const FxClass *k = fx_class_by_id(cls_id);
+    const FxClass *anc[128];
+    int n = k ? fx_ancestors(k, anc, 128) : 0;
+    /* A constant can be rebound to a module with the same name. Only
+       the builtin itself justifies a runtime reader using its layout. */
+    sp_int builtin = fx_builtin_id(name);
+    for (int i = 0; i < n; i++) {
+      if (anc[i] == k) continue;
+      if (builtin ? anc[i]->cls_id == builtin : !strcmp(anc[i]->name, name)) { found = 1; break; }
+    }
+  });
+  return found;
 }
 
 static int fx_hook_class_is_module(sp_Class c) {
@@ -2034,7 +2130,9 @@ static void fx_object_init(void) {
   sp_obj_to_s_fn = fx_hook_obj_to_s;
   sp_obj_inspect_fn = fx_hook_obj_inspect;
   sp_class_is_module_fn = fx_hook_class_is_module;
+  sp_class_kind_of_name_fn = fx_hook_class_kind_of_name;
   SP_INSTALL_HOOK(sp_user_binop_hook, fx_hook_binop);
+  SP_INSTALL_HOOK(sp_user_eql_hook, fx_hook_eql_user);
   /* the coerce hook has a library twin from spinel 268fb1885 on, which the
      runtime's arithmetic reads (FX_HOOK_LIB, Makefile) */
 #ifdef FX_HOOK_LIB
@@ -2042,8 +2140,7 @@ static void fx_object_init(void) {
 #else
   sp_user_coerce_hook = fx_hook_coerce;
 #endif
-  L.main = fx_new_object(L.object);
-  _sp_gc_root_push((void **)((uintptr_t)&L.main | (uintptr_t)1));
+  L.main = fx_new_object(L.object);   /* a root of fx_body */
 }
 
 /* ---- builtin methods of every object ---- */

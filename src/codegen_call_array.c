@@ -71,46 +71,6 @@ static const QuantArm *quant_arm_find(const char *s) {
   return NULL;
 }
 
-/* A merged keyword hash copies its entries. The last source of buffer:
-   still owns a value-form String's write-back. The ordinary argument
-   bindings keep every source at the value it had when evaluated. */
-static void emit_pack_kw_writeback(Compiler *c, int kwh, int tr, Buf *b) {
-  const NodeTable *nt = c->nt;
-  int en = 0, close = 0;
-  const int *el = nt_arr(nt, kwh, "elements", &en);
-  int sym = comp_sym_intern(c, "buffer");
-  for (int e = en - 1; e >= 0; e--) {
-    int v = nt_ref(nt, el[e], "value"), key = nt_ref(nt, el[e], "key");
-    if (nt_kind(nt, el[e]) == NK_AssocSplatNode) {
-      int th = hold_operand(c, v, TY_POLY, 1, ++g_tmp, 1, " ", b);
-      buf_printf(b, "if (!sp_poly_nil_p(_t%d) && sp_poly_has_key(_t%d, sp_box_sym((sp_sym)%d))) { sp_poly_set_sym(_t%d, (sp_sym)%d, _t%d); }\nelse { ", th, th, sym, th, sym, tr);
-      close++;
-      continue;
-    }
-    if (nt_kind(nt, key) == NK_SymbolNode && !sp_streq(nt_str(nt, key, "value"), "buffer")) continue;
-    if (nt_kind(nt, key) == NK_StringNode) continue;
-    int dynamic = nt_kind(nt, key) != NK_SymbolNode;
-    if (dynamic) {
-      buf_puts(b, "if (sp_poly_eq("); emit_boxed(c, key, b);
-      buf_printf(b, ", sp_box_sym((sp_sym)%d))) { ", sym);
-    }
-    HolderRef h; Buf ref; char val[32];
-    memset(&ref, 0, sizeof ref);
-    int vslot = nt_paren_single(c->nt, v), rebound = 0;
-    for (int j = e + 1; j < en; j++)
-      rebound |= read_rebound_by(c, v, nt_ref(nt, el[j], "value"));
-    if (!rebound && holder_of_node(c, vslot, &h) && holder_slot_buf(c, &h, &ref) &&
-        (h.r.kind == RK_BOXED || h.r.as_ty == TY_STRING)) {
-      snprintf(val, sizeof val, "_t%d", tr);
-      buf_printf(b, "%s = ", ref.p); emit_unbox_text_h(c, h.r.as_ty, h.r.handle, val, b); buf_puts(b, "; ");
-    }
-    free(ref.p);
-    if (!dynamic) break;
-    buf_puts(b, "}\nelse { "); close++;
-  }
-  while (close-- > 0) buf_puts(b, "} ");
-}
-
 /* A keyword buffer is an operand, then the destination and the answer.
    Keep a carried handle; value slots take the packed bytes back. */
 int emit_op_array_pack_buffer(Compiler *c, const BopCtx *x, Buf *b) {
@@ -154,13 +114,6 @@ int emit_op_array_pack_buffer(Compiler *c, const BopCtx *x, Buf *b) {
     buf_printf(b, "sp_RbVal _t%d = sp_box_nullable_obj(%s, SP_BUILTIN_STRBUF); SP_GC_ROOT_RBVAL(_t%d); ", tb, ref.p, tb);
   else if (kh < 0) tb = hold_operand(c, ob, TY_POLY, 1, tb, 1, " ", b);
   buf_printf(b, "sp_RbVal _t%d = sp_poly_pack_buffer(_t%d, _t%d, _t%d); ", tr, ta, tf, tb);
-  if (kh >= 0) {
-    buf_printf(b, "if (!sp_poly_nil_p(_t%d) && !sp_poly_is_strbuf(_t%d)) { SP_GC_ROOT_RBVAL(_t%d); ", tb, tb, tr);
-    if (en == 1 && nt_kind(c->nt, el[0]) == NK_AssocSplatNode)
-      buf_printf(b, "sp_poly_set_sym(_t%d, (sp_sym)%d, _t%d); ", kh, comp_sym_intern(c, "buffer"), tr);
-    else emit_pack_kw_writeback(c, argv[1], tr, b);
-    buf_puts(b, "} ");
-  }
   view_unbind(kwmark);
   if (slot && (h.r.kind == RK_BOXED || h.r.as_ty == TY_STRING)) {
     char val[32]; snprintf(val, sizeof val, "_t%d", tr);
@@ -188,7 +141,8 @@ static void emit_combinator_enum_label(const char *name, int argc, int tn, Buf *
 }
 
 /* shift(n) / pop(n): the removed subarray, via the slice! splice (pop takes
-   the tail, shift the head; n clamps to the length) */
+   the tail, shift the head; n clamps to the length). A frozen receiver
+   raises before the count converts or is found negative, as in CRuby. */
 int emit_op_array_shift_n(Compiler *c, const BopCtx *x, Buf *b) {
   static const ArrArm k_shift_arms[] = {
     { "pop",   1, 1, 1, NULL, 0 },
@@ -202,7 +156,8 @@ int emit_op_array_shift_n(Compiler *c, const BopCtx *x, Buf *b) {
   if (x->rt == TY_POLY_ARRAY) {
     int t = ++g_tmp, tn2 = ++g_tmp;
     buf_printf(b, "({ sp_PolyArray *_t%d = ", t); emit_expr(c, recv, b);
-    buf_printf(b, "; SP_GC_ROOT(_t%d); sp_int _t%d = ", t, tn2); emit_int_expr(c, argv[0], b);
+    buf_printf(b, "; SP_GC_ROOT(_t%d); sp_int _t%d = ", t, tn2);
+    emit_index_after_frozen(c, argv[0], t, x->rt, 1, b);
     buf_printf(b, "; if (_t%d < 0) sp_raise_cls(\"ArgumentError\", \"negative array size\");", tn2);
     buf_printf(b, " if (_t%d > _t%d->len) _t%d = _t%d->len;", tn2, t, tn2, t);
     if (is_pop)
@@ -215,7 +170,7 @@ int emit_op_array_shift_n(Compiler *c, const BopCtx *x, Buf *b) {
   int t = ++g_tmp, tn2 = ++g_tmp;
   /* rooted across the count, as the poly arm roots its receiver */
   buf_printf(b, "({ sp_%sArray *_t%d = ", k, t); emit_recv_rooted(c, recv, t, "SP_GC_ROOT", b);
-  buf_printf(b, "sp_int _t%d = ", tn2); emit_int_expr(c, argv[0], b);
+  buf_printf(b, "sp_int _t%d = ", tn2); emit_index_after_frozen(c, argv[0], t, x->rt, 1, b);
   buf_printf(b, "; if (_t%d < 0) sp_raise_cls(\"ArgumentError\", \"negative array size\");", tn2);
   buf_printf(b, " if (_t%d > _t%d->len) _t%d = _t%d->len;", tn2, t, tn2, t);
   if (is_pop)
@@ -1335,22 +1290,26 @@ int emit_op_array_insert_n(Compiler *c, const BopCtx *x, Buf *b) {
     int t = ++g_tmp;
     buf_printf(b, "({ sp_PolyArray *_t%d = ", t); emit_expr(c, recv, b);
     /* rooted across the index and the value, as the typed arm is */
-    buf_printf(b, "; SP_GC_ROOT(_t%d); sp_PolyArray_insert(_t%d, ", t, t); emit_int_expr(c, argv[0], b);
+    buf_printf(b, "; SP_GC_ROOT(_t%d); sp_PolyArray_insert(_t%d, ", t, t);
+    emit_index_after_frozen(c, argv[0], t, TY_POLY_ARRAY, 0, b);
     buf_puts(b, ", "); emit_boxed(c, argv[1], b); buf_printf(b, "); _t%d; })", t);
     return 1;
   }
   {
     int t = ++g_tmp, ti2 = ++g_tmp, to2 = ++g_tmp;
     buf_printf(b, "({ sp_PolyArray *_t%d = ", t); emit_expr(c, recv, b);
-    buf_printf(b, "; SP_GC_ROOT(_t%d); sp_int _t%d = ", t, ti2); emit_int_expr(c, argv[0], b);
+    buf_printf(b, "; SP_GC_ROOT(_t%d); sp_int _t%d = ", t, ti2);
+    emit_index_after_frozen(c, argv[0], t, TY_POLY_ARRAY, 0, b);
     buf_puts(b, ";");
     /* normalize ONCE (per-element normalization would drift as the array
-       grows), keeping the too-negative IndexError the helper would raise */
+       grows), keeping the too-negative IndexError the helper would raise,
+       after a frozen receiver's FrozenError as in CRuby */
     buf_printf(b, " sp_int _t%d = _t%d; if (_t%d < 0) { _t%d += (_t%d ? _t%d->len : 0) + 1;"
-                  " if (_t%d < 0) sp_raise_cls(\"IndexError\","
+                  " if (_t%d < 0) { if (_t%d && _t%d->frozen) sp_raise_frozen_array_at(_t%d, SP_BUILTIN_POLY_ARRAY);"
+                  " sp_raise_cls(\"IndexError\","
                   " sp_sprintf(\"index %%lld too small for array; minimum: %%lld\","
-                  " (long long)_t%d, (long long)(-((_t%d ? _t%d->len : 0) + 1)))); }",
-               to2, ti2, ti2, ti2, t, t, ti2, to2, t, t);
+                  " (long long)_t%d, (long long)(-((_t%d ? _t%d->len : 0) + 1)))); } }",
+               to2, ti2, ti2, ti2, t, t, ti2, t, t, t, to2, t, t);
     for (int a2 = 1; a2 < argc; a2++) {
       buf_printf(b, " sp_PolyArray_insert(_t%d, _t%d + %d, ", t, ti2, a2 - 1);
       emit_boxed(c, argv[a2], b); buf_puts(b, ");");
@@ -2753,6 +2712,29 @@ int aset_range_held(Compiler *c, TyKind rt, const int *argv) {
   TyKind vt = repr_as_ty(c, argv[1]);
   return vt == et || (vt == TY_NIL && et != TY_STRING);
 }
+/* The caller has evaluated and rooted the box and tested its tag.
+   Range and Regexp use the ordinary representation readers. Strings
+   read bytes, and the Array element arm still checks its Integer.
+   String#slice! defers its Integer conversion until after frozen? and
+   passes the original box instead. */
+int bind_boxed_index_arm(Compiler *c, int node, int temp, TyKind kind) {
+  int mark = view_mark();
+  Buf read = {0};
+  if (kind == TY_INT) buf_printf(&read, "sp_poly_arg_int_chk(_t%d)", temp);
+  else if (kind == TY_STRING) buf_printf(&read, "sp_rbval_string_bytes(_t%d)", temp);
+  else {
+    char value[32];
+    snprintf(value, sizeof value, "_t%d", temp);
+    if (kind == TY_REGEX) buf_puts(&read, "(");
+    emit_unbox_text(c, kind, value, &read);
+    if (kind == TY_REGEX) buf_puts(&read, ")");
+  }
+  view_bind(node, "%s", read.p);
+  free(read.p);
+  view_push(c, node, kind);
+  return mark;
+}
+
 void emit_aset_range_held(Compiler *c, int id, int recv, TyKind rt, const int *argv, Buf *b) {
   buf_puts(b, "({ ");
   int tr = hold_operand(c, recv, rt, 0, ++g_tmp, 1, " ", b);
@@ -2767,21 +2749,15 @@ void emit_aset_range_held(Compiler *c, int id, int recv, TyKind rt, const int *a
     int tv = ++g_tmp;
     buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_RbVal _t%d = ", ti, tv); emit_boxed(c, argv[1], b);
     buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); if ((_t%d = sp_poly_frange_ix(_t%d)).tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_RANGE) { (void)", tv, ti, ti, ti);
-    int vbind = view_bind_temp(argv[1], tv);
-    int vv = view_push(c, argv[1], TY_POLY);
-    int bind = view_bind(argv[0], "(*(sp_Range *)_t%d.v.p)", ti);
-    int v = view_push(c, argv[0], TY_RANGE);
+    int vv = view_bind_typed_temp(c, argv[1], tv, TY_POLY);
+    int v = bind_boxed_index_arm(c, argv[0], ti, TY_RANGE);
     emit_array_splice(c, id, recv, rt, -1, -1, argv[0], argv[1], b);
-    view_pop(c, v);
-    view_unbind(bind);
+    view_unwind(v);
     buf_puts(b, "; }\nelse { (void)");
-    bind = view_bind(argv[0], "sp_poly_arg_int_chk(_t%d)", ti);
-    v = view_push(c, argv[0], TY_INT);
+    v = bind_boxed_index_arm(c, argv[0], ti, TY_INT);
     emit_call_array_arms(c, id, b, c->nt, "[]=", recv, 2, argv, rt);
-    view_pop(c, v);
-    view_unbind(bind);
-    view_pop(c, vv);
-    view_unbind(vbind);
+    view_unwind(v);
+    view_unwind(vv);
     view_unbind(rbind);
     buf_puts(b, "; } ");
     Repr ir = repr_of(c, id);
@@ -2798,17 +2774,13 @@ void emit_aset_range_held(Compiler *c, int id, int recv, TyKind rt, const int *a
      store the String's bytes; both arms answer the bytes) */
   int one_s = ty_array_elem(rt) == TY_STRING;
   if (one_s) buf_puts(b, "SP_STR_B(");
-  int bind = view_bind(argv[0], "(*(sp_Range *)_t%d.v.p)", ti);
-  int v = view_push(c, argv[0], TY_RANGE);
+  int v = bind_boxed_index_arm(c, argv[0], ti, TY_RANGE);
   emit_array_splice(c, id, recv, rt, -1, -1, argv[0], argv[1], b);
-  view_pop(c, v);
-  view_unbind(bind);
+  view_unwind(v);
   buf_puts(b, one_s ? ") : SP_STR_B(" : " : ");
-  bind = view_bind(argv[0], "sp_poly_arg_int_chk(_t%d)", ti);
-  v = view_push(c, argv[0], TY_INT);
+  v = bind_boxed_index_arm(c, argv[0], ti, TY_INT);
   emit_call_array_arms(c, id, b, c->nt, "[]=", recv, 2, argv, rt);
-  view_pop(c, v);
-  view_unbind(bind);
+  view_unwind(v);
   view_unbind(rbind);
   buf_puts(b, one_s ? "); })" : "; })");
 }
@@ -2830,27 +2802,23 @@ static void emit_slice_bang_range_held(Compiler *c, int id, int recv, TyKind rt,
   buf_printf(b, "sp_RbVal _t%d = ", ti); emit_expr(c, argv[0], b);
   buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); ((_t%d = sp_poly_frange_ix(_t%d)).tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_RANGE) ? ", ti, ti, ti, ti);
   Buf ab; memset(&ab, 0, sizeof ab);
-  int bind = view_bind(argv[0], "(*(sp_Range *)_t%d.v.p)", ti);
-  int v = view_push(c, argv[0], TY_RANGE);
+  int v = bind_boxed_index_arm(c, argv[0], ti, TY_RANGE);
   emit_call_array_arms(c, id, &ab, c->nt, "slice!", recv, 1, argv, rt);
-  view_pop(c, v);
-  view_unbind(bind);
+  view_unwind(v);
   emit_boxed_text(c, rt, ab.p ? ab.p : "NULL", b);
   free(ab.p); memset(&ab, 0, sizeof ab);
   buf_puts(b, " : ");
-  bind = view_bind(argv[0], "sp_poly_arg_int_chk(_t%d)", ti);
-  v = view_push(c, argv[0], TY_INT);
+  v = bind_boxed_index_arm(c, argv[0], ti, TY_INT);
   /* the row that guards no index kind: the Integer index's row states the
      element, and this branch takes the element's nil beside it (oint_box) */
   if (!emit_builtin_op_unguarded(c, id, recv, rt, "slice!", &ab))
     emit_call_array_arms(c, id, &ab, c->nt, "slice!", recv, 1, argv, rt);
-  view_pop(c, v);
-  view_unbind(bind);
+  view_unwind(v);
   view_unbind(rbind);
   TyKind et = ty_array_elem(rt);
   const char *e = ab.p ? ab.p : "";
   if (rt == TY_POLY_ARRAY) buf_puts(b, e);
-  else if (et == TY_STRING) buf_printf(b, "SP_STR_BOX(%s)", e);
+  else if (et == TY_STRING) buf_printf(b, "sp_box_str_new(%s)", e);
   else buf_printf(b, "%s(%s)", oint_box(et), e);
   free(ab.p);
   buf_puts(b, "; })");
@@ -3007,7 +2975,7 @@ int emit_call_array_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const
             int t = ++g_tmp, ti = ++g_tmp, tv = ++g_tmp;
             buf_printf(b, "({ sp_%sArray *_t%d = ", k, t); emit_expr(c, recv, b); buf_puts(b, "; ");
             emit_index_recv_root(c, rt, id, recv, argv, 2, t, 1, b);
-            buf_printf(b, "sp_int _t%d = ", ti); emit_int_expr(c, argv[0], b); buf_puts(b, "; ");
+            buf_printf(b, "sp_int _t%d = ", ti); emit_index_after_frozen(c, argv[0], t, rt, 0, b); buf_puts(b, "; ");
             if (rt == TY_POLY_ARRAY) {
               buf_printf(b, "sp_RbVal _t%d = ", tv); emit_boxed(c, argv[1], b);
             }
@@ -3213,7 +3181,7 @@ int emit_scalar_array_transpose(Compiler *c, int id, int recv, TyKind rt,
    under the kind the inference pinned it to (infer_arysub_call), as a boxed
    receiver's face does (emit_face_arm). A call whose answer is its receiver
    answers the instance. */
-typedef struct { int bound, vr, vf, vi, nv, views[16]; TyKind nat; int copy, copy_class, trecv, tcls, string_receiver, range_receiver; } ArysubView;
+typedef struct { int bound, vr, vi, nv, views[16]; TyKind nat; int copy, copy_class, trecv, tcls, string_receiver, range_receiver; } ArysubView;
 /* The receiver a view reads as its Time, and its Time subclass (-1: none):
    the Time emitters see the face, so they ask here what it stands for */
 CgTimesubView g_timesub_view = { -1, -1 };
@@ -3244,7 +3212,7 @@ static int arysub_bind(Compiler *c, int n, TyKind k, int keep, int *held) {
     /* a method a reopening of String adds (keep): self is the instance,
        as in CRuby; the copy made it another String, so `equal?(self)` was
        false and an ivar it kept was written under the copy and lost */
-    if (keep) return view_bind(n, "_t%d", t);
+    if (keep) { int s = view_bind_temp(n, t); view_hold_handle(s); return s; }
     /* (one representation: the read face is the payload itself, which a
        String slot takes back to the instance; the copy is made here, or
        `m.to_s` answered m) */
@@ -3323,7 +3291,7 @@ static int arysub_view_open(Compiler *c, int id, ArysubView *v) {
   int recv = nt_ref(nt, id, "receiver");
   TyKind rt = recv >= 0 ? repr_as_ty(c, recv) : TY_UNKNOWN, k = TY_UNKNOWN;
   TyKind rt0 = rt;
-  v->bound = -1; v->vr = v->vf = v->vi = -1; v->nv = 0; v->nat = TY_UNKNOWN; v->copy = 0; v->copy_class = 0;
+  v->bound = -1; v->vr = v->vi = -1; v->nv = 0; v->nat = TY_UNKNOWN; v->copy = 0; v->copy_class = 0;
   v->string_receiver = -1; v->range_receiver = 0;
   v->trecv = g_timesub_view_recv; v->tcls = g_timesub_view_cls;
   int str = recv >= 0 && ty_is_object(rt) && comp_ary_is_str(c, ty_object_class(rt));
@@ -3340,10 +3308,9 @@ static int arysub_view_open(Compiler *c, int id, ArysubView *v) {
     int plain = rng && vn && is_text_conversion(vn) && cplan_builtin_call(c, id);
     v->bound = arysub_bind(c, recv, k, plain || (str && up.mi >= 0 && sci >= 0 && c->scopes[up.mi].class_id == sci), &v->string_receiver);
     v->range_receiver = rng;
-    v->vr = view_push(c, recv, k);
     /* (a Range subclass instance is its Range boxed, whose call opens its
        own faces: the face here only keeps the receiver's kind) */
-    v->vf = rng ? view_push_retype_face(recv, k) : view_push_face(recv, k);
+    v->vr = view_push_typed_face(c, recv, k, rng);
     /* a call that answers its receiver: the Array emitter's answer -- the
        Array itself, or boxed where a `!` method answers nil when it
        changed nothing (BOPF_SELF_OR_NIL) -- is turned back into the
@@ -3401,7 +3368,6 @@ static void arysub_view_close(Compiler *c, ArysubView *v) {
   g_timesub_view_recv = v->trecv; g_timesub_view_cls = v->tcls;
   for (int i = v->nv - 1; i >= 0; i--) view_pop(c, v->views[i]);
   if (v->vi >= 0) view_pop(c, v->vi);
-  if (v->vf >= 0) view_pop(c, v->vf);
   if (v->vr >= 0) view_pop(c, v->vr);
   view_unbind(v->bound);
 }

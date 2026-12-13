@@ -510,8 +510,8 @@ const char *sp_file_readlink(const char *path) {SP_GC_ROOT_STR(path); sp_file_pa
 /* `exception: false` asks Kernel#Complex / #Rational for nil rather than a
    raise on an unparseable String. The parsers below set this instead of
    raising while it is on; the caller reads it back and answers nil (#3893). */
-sp_bool sp_convert_soft = 0;
-sp_bool sp_convert_failed = 0;
+SP_TLS sp_bool sp_convert_soft = 0;
+SP_TLS sp_bool sp_convert_failed = 0;
 /* A rational-syntax denominator written as digits that reads zero raises
    ZeroDivisionError, as CRuby's does, with `exception: false` too. The raise
    leaves the parse before its caller clears sp_convert_soft, so it is
@@ -545,7 +545,7 @@ static double sp_c_num(const char *p, char **end) {
   }
   size_t n = (size_t)(q - p), k = 0;
   char sb[64], *buf = n < sizeof sb ? sb : (char *)malloc(n + 1);
-  if (!buf) sp_raise_cls("NoMemoryError", "failed to allocate memory");
+  if (!buf) { sp_convert_soft = 0; sp_raise_cls("NoMemoryError", "failed to allocate memory"); }
   for (const char *c = p; c < q; c++) if (*c != '_') buf[k++] = *c;
   buf[k] = '\0';
   double v = strtod(buf, NULL);
@@ -2378,7 +2378,7 @@ SP_NORETURN static void sp_typed_replace_elem_error(sp_RbVal v, const char *kind
    Float array; any other element raises before the receiver changes. */
 static void sp_typed_array_replace_boxed(sp_RbVal recv, sp_RbVal src) {
   SP_GC_ROOT_RBVAL(recv); SP_GC_ROOT_RBVAL(src);
-  sp_int frozen = recv.cls_id == SP_BUILTIN_INT_ARRAY ? ((sp_IntArray *)recv.v.p)->frozen
+  sp_int frozen = recv.cls_id == SP_BUILTIN_INT_ARRAY || recv.cls_id == SP_BUILTIN_SYM_ARRAY ? ((sp_IntArray *)recv.v.p)->frozen
                 : recv.cls_id == SP_BUILTIN_FLT_ARRAY ? ((sp_FloatArray *)recv.v.p)->frozen
                 : recv.cls_id == SP_BUILTIN_STR_ARRAY ? ((sp_StrArray *)recv.v.p)->frozen
                 : ((sp_PtrArray *)recv.v.p)->frozen;
@@ -2393,6 +2393,16 @@ static void sp_typed_array_replace_boxed(sp_RbVal recv, sp_RbVal src) {
         if (e.tag == SP_TAG_INT) sp_IntArray_push(st, e.v.i);
         else if (e.tag == SP_TAG_NIL) sp_IntArray_push_nil(st);
         else sp_typed_replace_elem_error(e, "Integer");
+      }
+      sp_IntArray_replace((sp_IntArray *)recv.v.p, st);
+      break;
+    }
+    case SP_BUILTIN_SYM_ARRAY: {
+      sp_IntArray *st = sp_IntArray_new(); SP_GC_ROOT(st);
+      for (sp_int i = 0; i < els->len; i++) {
+        sp_RbVal e = els->data[i];
+        if (e.tag == SP_TAG_SYM) sp_IntArray_push(st, e.v.i);
+        else sp_typed_replace_elem_error(e, "Symbol");
       }
       sp_IntArray_replace((sp_IntArray *)recv.v.p, st);
       break;
@@ -2446,6 +2456,8 @@ sp_RbVal sp_poly_replace(sp_RbVal recv, sp_RbVal src) {SP_GC_ROOT_RBVAL(recv);SP
   if (src.tag != SP_TAG_OBJ) return recv;
   if (recv.cls_id == SP_BUILTIN_INT_ARRAY && src.cls_id == SP_BUILTIN_INT_ARRAY)
     sp_IntArray_replace((sp_IntArray *)recv.v.p, (sp_IntArray *)src.v.p);
+  else if (recv.cls_id == SP_BUILTIN_SYM_ARRAY && src.cls_id == SP_BUILTIN_SYM_ARRAY)
+    sp_IntArray_replace((sp_IntArray *)recv.v.p, (sp_IntArray *)src.v.p);
   else if (recv.cls_id == SP_BUILTIN_FLT_ARRAY && src.cls_id == SP_BUILTIN_FLT_ARRAY)
     sp_FloatArray_replace((sp_FloatArray *)recv.v.p, (sp_FloatArray *)src.v.p);
   else if (recv.cls_id == SP_BUILTIN_STR_ARRAY && src.cls_id == SP_BUILTIN_STR_ARRAY)
@@ -2460,17 +2472,19 @@ sp_RbVal sp_poly_replace(sp_RbVal recv, sp_RbVal src) {SP_GC_ROOT_RBVAL(recv);SP
     d->len = 0;
     for (sp_int i = 0; i < sa->len; i++) sp_PtrArray_push(d, sa->data[i]);
   }
-  else if ((recv.cls_id == SP_BUILTIN_INT_ARRAY || recv.cls_id == SP_BUILTIN_FLT_ARRAY ||
-            recv.cls_id == SP_BUILTIN_STR_ARRAY || recv.cls_id == SP_BUILTIN_PTR_ARRAY) &&
-           (src.cls_id == SP_BUILTIN_INT_ARRAY || src.cls_id == SP_BUILTIN_FLT_ARRAY ||
-            src.cls_id == SP_BUILTIN_STR_ARRAY || src.cls_id == SP_BUILTIN_PTR_ARRAY ||
-            src.cls_id == SP_BUILTIN_POLY_ARRAY))
+  else if ((recv.cls_id == SP_BUILTIN_INT_ARRAY || recv.cls_id == SP_BUILTIN_SYM_ARRAY ||
+            recv.cls_id == SP_BUILTIN_FLT_ARRAY || recv.cls_id == SP_BUILTIN_STR_ARRAY ||
+            recv.cls_id == SP_BUILTIN_PTR_ARRAY) &&
+           (src.cls_id == SP_BUILTIN_INT_ARRAY || src.cls_id == SP_BUILTIN_SYM_ARRAY ||
+            src.cls_id == SP_BUILTIN_FLT_ARRAY || src.cls_id == SP_BUILTIN_STR_ARRAY ||
+            src.cls_id == SP_BUILTIN_PTR_ARRAY || src.cls_id == SP_BUILTIN_POLY_ARRAY))
     sp_typed_array_replace_boxed(recv, src);
   else if (recv.cls_id == SP_BUILTIN_POLY_ARRAY) {
     sp_PolyArray *d = (sp_PolyArray *)recv.v.p;
     d->len = 0;
     switch (src.cls_id) {
       case SP_BUILTIN_INT_ARRAY: { sp_IntArray *s = (sp_IntArray *)src.v.p; for (sp_int i = 0; i < s->len; i++) sp_PolyArray_push(d, sp_IntArray_box_elem(s, i)); break; }
+      case SP_BUILTIN_SYM_ARRAY: { sp_IntArray *s = (sp_IntArray *)src.v.p; for (sp_int i = 0; i < s->len; i++) sp_PolyArray_push(d, sp_box_sym((sp_sym)s->data[s->start + i])); break; }
       case SP_BUILTIN_FLT_ARRAY: { sp_FloatArray *s = (sp_FloatArray *)src.v.p; for (sp_int i = 0; i < s->len; i++) sp_PolyArray_push(d, sp_FloatArray_box_elem(s, i)); break; }
       case SP_BUILTIN_STR_ARRAY: { sp_StrArray *s = (sp_StrArray *)src.v.p; for (sp_int i = 0; i < s->len; i++) sp_PolyArray_push(d, SP_SEBOX(s->data[i])); break; }
       case SP_BUILTIN_POLY_ARRAY: { sp_PolyArray *s = (sp_PolyArray *)src.v.p; for (sp_int i = 0; i < s->len; i++) sp_PolyArray_push(d, s->data[i]); break; }
@@ -4347,7 +4361,10 @@ const char *sp_file_read_len(const char *path, sp_int n) {SP_GC_ROOT_STR(path); 
   if (!fp)
     sp_raise_cls("Errno::ENOENT",
                  sp_sprintf("No such file or directory @ rb_sysopen - %s", path ? path : ""));
-  if (n < 0) n = 0;
+  if (n < 0) {
+    fclose(fp);
+    sp_raise_cls("ArgumentError", sp_sprintf("negative length %lld given", (long long)n));
+  }
   sp_file_read_refuse_dir(fp, path);
   char *r = sp_str_alloc(n);
   size_t got = SP_SIG_BLOCKING(fread(r, 1, (size_t)n, fp));
@@ -5225,7 +5242,7 @@ sp_StrArray *sp_Dir_entries_h(sp_Dir *d, sp_int children) {SP_GC_ROOT(d);
     if (sp_enc_default_ext_bin) sp_str_mark_binary((char *)name);
     sp_StrArray_push_e(a, sp_String_new_shared(name));
   }
-  rewinddir(d->dp);
+  /* (the cursor stays at the end, as CRuby's Dir#entries and #children leave it: a read after answers nil) */
   return a;
 }
 sp_int sp_Dir_fchdir(sp_int fd) {
@@ -7414,14 +7431,15 @@ const char*sp_int_chr_utf8(sp_int n){
 }
 /* Integer#chr(Encoding::US_ASCII) and chr(Encoding::BINARY): one byte, 7-bit
    for US-ASCII. A code past the encoding's range is CRuby's RangeError: out
-   of char range beyond 32 bits, an invalid codepoint of the encoding below. */
-static const char*sp_int_chr_byte_enc(sp_int n,sp_int max,const char*en){
+   of char range beyond 32 bits, an invalid codepoint of the encoding below.
+   BINARY asks for bytes, so every byte of it is BINARY, 0..127 too, as
+   "A".b is; US-ASCII is the text side. */
+static void sp_int_chr_byte_check(sp_int n,sp_int max,const char*en){
   if(n<0||(int64_t)n>0xFFFFFFFFLL)sp_raise_cls("RangeError",sp_sprintf("%lld out of char range",(long long)n));
   if(n>max)sp_raise_cls("RangeError",sp_sprintf("invalid codepoint 0x%llX in %s",(long long)n,en));
-  return sp_int_chr(n);
 }
-const char*sp_int_chr_ascii(sp_int n){return sp_int_chr_byte_enc(n,127,"US-ASCII");}
-const char*sp_int_chr_binary(sp_int n){return sp_int_chr_byte_enc(n,255,"ASCII-8BIT");}
+const char*sp_int_chr_ascii(sp_int n){sp_int_chr_byte_check(n,127,"US-ASCII");return sp_plain_char((unsigned char)n);}
+const char*sp_int_chr_binary(sp_int n){sp_int_chr_byte_check(n,255,"ASCII-8BIT");return sp_bin_char((unsigned char)n);}
 /* Integer#chr(enc) with an encoding known only at run time (an Encoding
    or a name, resolved as Encoding.find does: an unknown name is its
    ArgumentError). Spinel's Strings are UTF-8 or ASCII-8BIT, so another
@@ -7805,6 +7823,26 @@ sp_StrArray *sp_argf_readlines(void) {
   while ((line = sp_argf_gets())) sp_StrArray_push_e(a, sp_String_new_shared(line));
   return a;
 }
+/* ARGF's line under a separator, a limit or chomp:, as IO#gets reads them
+   (sp_File_gets_limit), from the file ARGF is on; at the end of one it goes
+   on to the next. */
+const char *sp_argf_gets_limit(const char *sep, sp_oint limit, sp_bool chomp) {SP_GC_ROOT_STR(sep);
+  for (;;) {
+    if (!sp_argf_ensure()) return NULL;
+    const char *r = sp_File_gets_limit(sp_io_argf(sp_argf_obj.cur), sep, limit, chomp);
+    if (r) return r;
+    if (sp_argf_obj.cur != stdin) fclose(sp_argf_obj.cur);
+    sp_argf_obj.cur = NULL;
+    sp_io_argf(NULL);
+  }
+}
+sp_StrArray *sp_argf_readlines_sep(const char *sep, sp_int limit, sp_bool chomp) {SP_GC_ROOT_STR(sep);
+  sp_StrArray *a = sp_StrArray_new(); SP_GC_ROOT(a);
+  const char *line;
+  while ((line = sp_argf_gets_limit(sep, limit ? sp_oint_of(limit) : sp_oint_nil(), chomp)))
+    sp_StrArray_push_e(a, sp_String_new_shared(line));
+  return a;
+}
 /* CRuby opens the next file to name it, so ARGV loses it here too */
 const char *sp_argf_filename(void) {
   sp_argf_ensure();
@@ -8146,13 +8184,23 @@ sp_Enumerator *sp_srange_stepped_enum(sp_RbVal src, sp_int n, const char *label,
 const char *sp_float_opt_inspect(sp_ofloat v) { return v.nil ? "nil" : sp_float_to_s(v.v); }
 const char *sp_float_opt_to_s(sp_ofloat v)    { return v.nil ? "" : sp_float_to_s(v.v); }
 /* Float#numerator / #denominator. A non-finite Float has no rational form, so
-   CRuby answers the value itself and 1 rather than converting (#3011). */
+   CRuby answers the value itself and 1 rather than converting (#3011).
+   Each part is read on its own: a whole Float's denominator is 1 however
+   large its numerator, and a fraction's numerator is its odd mantissa
+   however small its denominator ((-1e-20).numerator fits; its Rational
+   does not). */
 sp_int sp_float_denominator(sp_float f) {
-  if (isnan(f) || isinf(f)) return 1;
+  if (isnan(f) || isinf(f) || f == floor(f)) return 1;
   return sp_float_to_rational(f).den;
 }
 sp_RbVal sp_float_numerator(sp_float f) {
   if (isnan(f) || isinf(f)) return sp_box_float(f);
+  if (f != floor(f)) {
+    int e;
+    double m = frexp((double)f, &e);
+    while (m != floor(m)) m *= 2.0;
+    if (fabs(m) <= (double)INTPTR_MAX) return sp_box_int((sp_int)m);
+  }
   return sp_box_int(sp_float_to_rational(f).num);
 }
 /* Float#to_i whose integer value escapes int64: CRuby promotes to Bignum;
@@ -9038,12 +9086,24 @@ sp_File *sp_io_for_fd(sp_int fd, const char *mode, sp_bool autoclose) {SP_GC_ROO
   if (!autoclose) {
     int d = dup((int)fd);
     if (d < 0) sp_raise_cls("SystemCallError", sp_sprintf("dup(2) failed for fd %d", (int)fd));
-    sp_File *f = sp_io_fdopen_ex(d, mode && *mode ? mode : SPL("r"), 0);
+    sp_File *f = sp_io_fdopen_ex(d, mode && *mode ? mode : SPL("r"), 1);  /* (the dup is ours: closed if fdopen fails) */
     if (f) { f->no_autoclose = 1; f->fno_plus1 = (int)fd + 1; sp_io_take_own_buf(f); }
     return f;
   }
   sp_File *f = sp_io_fdopen_ex((int)fd, mode && *mode ? mode : SPL("r"), 0);
   if (f) sp_io_take_own_buf(f);
+  return f;
+}
+
+/* File.new(fd [, mode] [, path:, autoclose:]): IO.for_fd's handle, whose
+   #path is the path: given (nil without one), as CRuby's File.new of a
+   descriptor answers -- Tempfile.create(anonymous: true) names its unlinked
+   file "#{tmpdir}/" this way. */
+sp_File *sp_File_for_fd_path(sp_int fd, const char *mode, sp_bool autoclose, const char *path) {
+  if (path) path = sp_str_keep(path);   /* (a copy of a live payload, as File.open's) */
+  SP_GC_ROOT_STR(path);
+  sp_File *f = sp_io_for_fd(fd, mode, autoclose);
+  if (f && path) { f->path = path; f->is_file = 1; }
   return f;
 }
 
@@ -10235,8 +10295,35 @@ static const char *sp_enc_cp_desc(const unsigned char *p, size_t w) {
   return sp_sprintf("U+%04X", cp);
 }
 static int sp_enc_repl_kind(const char *r) { return sp_str_is_binary(r) ? 2 : 1; }
+/* n bytes at p as a String, binary where the source is ASCII-8BIT */
+static const char *sp_enc_bytes_str(const char *p, size_t n, int binary) {
+  char *out = sp_str_alloc_raw(n + 1);
+  memcpy(out, p, n);
+  out[n] = 0;
+  sp_str_set_len(out, n);
+  return binary ? sp_str_as_binary(out) : out;
+}
+/* Stages the Array the error's readers read from, on the xkey slot: [source
+   name, destination name, the n bytes of the character or bytes (binary when
+   asked), the byte that cut a sequence short or nil, whether the String
+   ended inside a sequence]. */
+void sp_enc_stage_info(const char *sn, const char *dn, const char *bytes, size_t n, int binary,
+                       const char *again, int incomplete) {
+  SP_GC_ROOT_STR(again);
+  sp_PolyArray *info = sp_PolyArray_new();
+  SP_GC_ROOT(info);
+  sp_PolyArray_push(info, sp_box_str_new(sp_str_dup(sn)));
+  sp_PolyArray_push(info, sp_box_str_new(sp_str_dup(dn)));
+  sp_PolyArray_push(info, sp_box_str_new(sp_enc_bytes_str(bytes, n, binary)));
+  sp_PolyArray_push(info, again ? sp_box_str_new(again) : sp_box_nil());
+  sp_PolyArray_push(info, sp_box_bool(incomplete));
+  sp_pending_exc_key = sp_box_poly_array(info);
+  sp_pending_exc_flags |= 2;
+}
 /* The conversion error at s[i] (w bytes, of bl): the bytes quoted, or the
-   character as U+XXXX, rooted while the message is built */
+   character as U+XXXX, rooted while the message is built. The error's
+   readers (source_encoding_name, error_char, error_bytes, ...) read from
+   the Array sp_enc_stage_info stages. */
 static void sp_enc_raise_at(const char *s, size_t i, size_t w, size_t bl, int bad, int from, int to,
                             const char *sn, const char *dn) {
   unsigned char b = (unsigned char)s[i];
@@ -10244,21 +10331,28 @@ static void sp_enc_raise_at(const char *s, size_t i, size_t w, size_t bl, int ba
                 : sp_enc_bytes_desc(s + i, bad && from == 1 ? w : 1);
   SP_GC_ROOT_STR(d);
   const char *msg;
+  const char *again = NULL;
+  int incomplete = 0;
   if (bad && from == 3) msg = sp_sprintf("%s on US-ASCII", d);
   else if (bad) {
     /* a lead byte cut short names what cut it, or that the String ended */
     int lead = b >= 0xC2 && b <= 0xF4;
     if (!lead) msg = sp_sprintf("%s on UTF-8", d);
-    else if (i + w >= bl) msg = sp_sprintf("incomplete %s on UTF-8", d);
+    else if (i + w >= bl) { msg = sp_sprintf("incomplete %s on UTF-8", d); incomplete = 1; }
     else {
       const char *nx = sp_enc_bytes_desc(s + i + w, 1);
       SP_GC_ROOT_STR(nx);
       msg = sp_sprintf("%s followed by %s on UTF-8", d, nx);
+      again = sp_enc_bytes_str(s + i + w, 1, 1);
     }
-  } else if (from == 2 && to == 3)
+  } else if (from == 2 && to == 3) {
+    sn = "ASCII-8BIT"; dn = "UTF-8";   /* the hop that failed */
     msg = sp_sprintf("%s to UTF-8 in conversion from ASCII-8BIT to UTF-8 to US-ASCII", d);
-  else
+  } else
     msg = sp_sprintf("%s from %s to %s", d, sn, dn);
+  SP_GC_ROOT_STR(msg);
+  SP_GC_ROOT_STR(again);
+  sp_enc_stage_info(sn, dn, s + i, from == 1 ? w : 1, bad || from == 2, again, incomplete);
   sp_raise_cls(bad ? "Encoding::InvalidByteSequenceError" : "Encoding::UndefinedConversionError", msg);
 }
 const char *sp_str_encode(const char *s, int npos, sp_RbVal dst, sp_RbVal src,
