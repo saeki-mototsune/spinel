@@ -405,6 +405,9 @@ int emit_handle_var_ref(Compiler *c, int a, Buf *b) {
      the new String by now (ran_first_handle, as emit_boxed asks it) */
   int th = ran_first_handle(a);
   if (th >= 0) { buf_printf(b, "_t%d", th); return 1; }
+  if (ty_is_string(repr_of(c, a).as_ty))
+    for (int i = g_n_argov - 1; i >= 0; i--)
+      if (g_argov_node[i] == a) { emit_argov_handle(i, b); return 1; }
   return strbuf_slot_text(c, a, b);
 }
 /* Bind an inlined yielding method's parameters from a call's arguments:
@@ -1121,7 +1124,7 @@ int emit_inline_call_x(Compiler *c, int id, Buf *b, int indent, int as_expr) {
     if (ro && !co) buf_printf(b, "%s(_t%d);\n", oint_arg(rt), rtag);
     else if (!ro && co) buf_printf(b, "%s(_t%d);\n", oint_of(rt), rtag);
     else if (rt_h && call_handle_read_as_bytes(c, id))
-      buf_printf(b, "SP_STR_B(_t%d);\n", rtag);
+      buf_printf(b, "sp_strbuf_read(_t%d);\n", rtag);
     else buf_printf(b, "_t%d;\n", rtag);
   }
   else {
@@ -2462,6 +2465,7 @@ void emit_block_binds(Compiler *c, int blk, const int *yargs, int yc,
     buf_printf(b, "lv_%s = ", bpr);
     if (poly_splat_tmp >= 0) {
       LocalVar *bl = bsc ? scope_local(bsc, bp) : NULL;
+      if (!bl && bsc) bl = scope_local(bsc, bpr);
       Repr br = bl ? repr_of_slot(c, bl) : (Repr){ .as_ty = TY_UNKNOWN };
       TyKind bt = br.as_ty; int bh = br.handle;
       char psrc[160];
@@ -2480,6 +2484,7 @@ void emit_block_binds(Compiler *c, int blk, const int *yargs, int yc,
          a parameter that is the shared handle takes a handle yielded to it
          itself (yield_splice_handles) */
       LocalVar *bl = bsc ? scope_local(bsc, bp) : NULL;
+      if (!bl && bsc) bl = scope_local(bsc, bpr);
       Buf hb; memset(&hb, 0, sizeof hb);
       if (repr_of_slot(c, bl).handle && emit_handle_var_ref(c, yargs[k], b)) {}
       /* a boxed parameter takes the handle's own box, or nil when the
@@ -2491,6 +2496,7 @@ void emit_block_binds(Compiler *c, int blk, const int *yargs, int yc,
     }
     else {
       LocalVar *bl = scope_local(bsc, bp);
+      if (!bl && bsc) bl = scope_local(bsc, bpr);
       TyKind bt = bl ? bl->type : TY_INT;
       /* a parameter the yield leaves out is nil: an oint slot holds that */
       if (bl && oint_kind(bt) && slot_is_oint(bl)) buf_puts(b, oint_nil(bt));
@@ -3472,10 +3478,14 @@ static int emit_poly_recv_block_dispatch_x(Compiler *c, int id, Buf *b, int inde
   int block = nt_ref(nt, id, "block");
   if (g_prbd_skip == id) return 0;
   int cand[CPB_MAX_CANDS];
+  unsigned char no_send[CPB_MAX_CANDS];
   const PolyPlan plan = cplan_poly_block(c, id);
   int nc = 0;
   for (int i = 0; i < plan.n; i++)
-    if (plan.arm[i].kind == PA_USER && nc < CPB_MAX_CANDS) cand[nc++] = plan.arm[i].key;
+    if ((plan.arm[i].kind == PA_USER || plan.arm[i].kind == PA_NO_SEND) && nc < CPB_MAX_CANDS) {
+      no_send[nc] = plan.arm[i].kind == PA_NO_SEND;
+      cand[nc++] = plan.arm[i].key;
+    }
   if (nc == 0) return 0;
   int trecv = ++g_tmp;
   /* Build the whole switch into a scratch buffer first. `emit_inline_call`
@@ -3505,6 +3515,25 @@ static int emit_poly_recv_block_dispatch_x(Compiler *c, int id, Buf *b, int inde
     int k = cand[i];
     emit_indent(&sw, indent);
     buf_printf(&sw, "case %d: {\n", k);
+    /* (the plan's PA_NO_SEND: the blank slate raises for the send the call
+       was rewritten from, after its arguments, as the call's guard does in
+       value position; the method and the block do not run) */
+    if (no_send[i]) {
+      emit_indent(&sw, indent + 1);
+      Buf rs = {0};
+      CgPre sv_pre = cg_pre_enter(&rs, 0);
+      emit_blank_slate_nomethod(c, id, nt_str(nt, id, "sent_by"), 1, trecv, &rs);
+      cg_pre_leave(sv_pre);
+      buf_printf(&sw, "{ %s }\n", rs.p ? rs.p : "");
+      free(rs.p);
+      emit_indent(&sw, indent + 1); buf_puts(&sw, "break;\n");
+      emit_indent(&sw, indent); buf_puts(&sw, "}\n");
+      if (g_plan_check) {
+        pa_resume(pa_frame);
+        pa_observe(PA_NO_SEND, k, call_target(c, id, k, name, 0, NULL), TY_UNKNOWN, PC_VOID);
+      }
+      continue;
+    }
     char castbuf[96];
     /* a by-value (value-type) class is stored inline: the inline entry binds
        self as `sp_X _tN = <expr>`, so hand it the struct, not the pointer */
@@ -3519,8 +3548,18 @@ static int emit_poly_recv_block_dispatch_x(Compiler *c, int id, Buf *b, int inde
        receiver is declared (the inlined value's own goes to the caller's prelude, outside the switch) */
     int sv_gid = g_prot_guard_id;
     if (result >= 0 && emit_protected_self_closed_ahead(c, id, &sw, indent + 1)) g_prot_guard_id = id;
+    /* what the inlined call puts ahead of itself (its arguments, the
+       count check of this arm's method) is this arm's: ahead of the
+       switch it ran for every class, raising the ArgumentError of a
+       method another arm's receiver never reaches */
+    Buf ab = {0}, ap = {0};
+    CgPre sv_arm_pre = cg_pre_enter(&ap, indent + 1);
+    int armed = emit_inline_call_x(c, id, &ab, indent + 1, result >= 0);
+    cg_pre_leave(sv_arm_pre);
+    if (ap.len) buf_puts(&sw, ap.p);
     if (result >= 0) buf_printf(&sw, "_t%d = ", result);
-    int armed = emit_inline_call_x(c, id, &sw, indent + 1, result >= 0);
+    if (ab.len) buf_puts(&sw, ab.p);
+    free(ap.p); free(ab.p);
     g_prot_guard_id = sv_gid;
     if (result >= 0) { buf_puts(&sw, ";\n"); view_pop(c, rv); }
     int empty = !armed || sw.len == before;
@@ -4334,7 +4373,7 @@ int emit_tap_then_expr(Compiler *c, int id, Buf *b) {
   else if (is_tap && ro && !repr_opt_producer(c, id)) buf_printf(b, "%s(_t%d)", oint_arg(et), tr);
   /* (one representation: a then the mode collected as the handle answers
      its bytes face where the node is a String) */
-  else if (!is_tap && !native_handle_wanted(c, id) && repr_as_ty(c, id) == TY_STRING) buf_printf(b, "SP_STR_B(_t%d)", tres);
+  else if (!is_tap && !native_handle_wanted(c, id) && repr_as_ty(c, id) == TY_STRING) buf_printf(b, "sp_strbuf_read(_t%d)", tres);
   else buf_printf(b, "_t%d", is_tap ? tr : tres);
   return 1;
 }
@@ -5550,7 +5589,7 @@ static void iter_hold_built_str_recv(Compiler *c, int recv, const int *argv, int
   if (!beside) return;
   int th = ++g_tmp;
   emit_indent(b, indent);
-  buf_printf(b, "const char *_t%d = SP_STR_B(%s); SP_GC_ROOT(_t%d);\n", th, rb->p ? rb->p : "", th);
+  buf_printf(b, "const char *_t%d = %s; SP_GC_ROOT(_t%d);\n", th, rb->p ? rb->p : "", th);
   free(rb->p); memset(rb, 0, sizeof *rb);
   buf_printf(rb, "_t%d", th);
 }
@@ -5765,10 +5804,10 @@ static int iter_tap_slice_string_arms(Compiler *c, int id, Buf *b, int indent, c
         buf_printf(b, ", %s, ", rb.p ? rb.p : "");
       }
       else {
-        buf_printf(b, "sp_str_split_limit(%s, ", rb.p ? rb.p : ""); emit_str_pattern_expr(c, sp_argv[0], b);
-        buf_puts(b, ", ");
+        emit_str_split_limit(c, rb.p ? rb.p : "", sp_argv[0], sp_argv[1], b);
+        buf_puts(b, ";\n");
       }
-      emit_int_expr(c, sp_argv[1], b); buf_puts(b, ");\n");
+      if (reli >= 0 || repr_as_ty(c, sp_argv[0]) == TY_REGEX) { emit_int_expr(c, sp_argv[1], b); buf_puts(b, ");\n"); }
     }
     free(rb.p);
     emit_indent(b, indent); buf_printf(b, "SP_GC_ROOT(_t%d);\n", tm);
@@ -7941,7 +7980,7 @@ void emit_srange_walk_open(Compiler *c, int recv, int stride, char *elem, size_t
              ti, tk, ti, ta, ti, ta, ti, tk, tk, tx, ta, tx, tn);
   emit_indent(b, indent + 1);
   /* (the typed Array's element is a handle, read as its bytes here) */
-  buf_printf(b, "const char *_t%d = _t%d ? SP_STR_B(sp_StrArray_get%s(_t%d, _t%d)) : _t%d;\n", tc, ta,
+  buf_printf(b, "const char *_t%d = _t%d ? sp_strbuf_read(sp_StrArray_get%s(_t%d, _t%d)) : _t%d;\n", tc, ta,
              typed_elem_store_sfx(TY_STR_ARRAY), ta, ti, tx);
   emit_indent(b, indent + 1);
   buf_printf(b, "if (!_t%d) _t%d = sp_str_succ_n(_t%d, _t%d);\n", ta, tn, tx, tk);

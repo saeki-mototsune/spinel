@@ -116,6 +116,31 @@ void sp_strbuf_append_as_bytes(sp_String *s, sp_int argc, const sp_RbVal *args) 
   sp_fd_publish(s);
 }
 
+/* s.append_as_bytes(src.byteslice(start, len)) without the slice: the bytes
+   byteslice would answer are copied from src, which may be s's own. A span
+   byteslice answers nil for is append_as_bytes's TypeError, after s's
+   frozen check, as the two calls raise. */
+void sp_strbuf_append_byteslice(sp_String *s, const char *src, sp_int start, sp_int len) {
+  SP_GC_ROOT_STR(src);
+  sp_int bl = (sp_int)sp_str_byte_len(src);
+  if (start < 0) start += bl;
+  int nil = start < 0 || start > bl || len < 0;
+  sp_strbuf_check_modifiable(s, "append_as_bytes");
+  if (nil) sp_raise_cls("TypeError", "wrong argument type NilClass (expected String or Integer)");
+  if (len > bl - start) len = bl - start;
+  if (len <= 0) return;
+  int64_t size = s->len;
+  if (len > UINT32_MAX - size) sp_raise_cls("ArgumentError", "string size too big");
+  size += len;
+  int own = src == s->data;
+  if ((uint64_t)size > (SIZE_MAX - SP_FD_OVH - 16) / 2 || !sp_fd_grow(s, size))
+    sp_raise_cls("NoMemoryError", "failed to allocate memory");
+  memmove(s->data + s->len, (own ? s->data : src) + start, (size_t)len);
+  s->data[size] = 0;
+  s->len = size;
+  sp_fd_publish(s);
+}
+
 /* CRuby's encoding check ahead of a String operand of concat_list joining
    s: a text with bytes past 127 meeting one in the other encoding raises
    Encoding::CompatibilityError (sp_str_enc_step); otherwise the append
@@ -713,6 +738,13 @@ sp_RbVal sp_poly_puts_operand(sp_RbVal v) { return sp_poly_ary_operand(v); }
 
 void sp_poly_puts(sp_RbVal v)
 {
+  /* the program's reopened #to_s of a builtin; puts of an Array prints its elements */
+  if (sp_builtin_display_fn && !(v.tag == SP_TAG_OBJ && sp_poly_is_array_kind(v.cls_id))) {
+    int found = 0;
+    SP_GC_ROOT_RBVAL(v);
+    const char *us = sp_strface_b_box(sp_builtin_display_fn(v, 0, &found));
+    if (found && us) { sp_puts_line(us); return; }
+  }
   switch (v.tag) {
     case SP_TAG_INT: printf("%lld\n", (long long)v.v.i); break;
     case SP_TAG_FLT: sp_puts_line(sp_float_to_s(v.v.f)); break;
@@ -832,6 +864,12 @@ const char *sp_obj_to_s_fallback(sp_RbVal v)
 
 static const char *sp_poly_to_s_impl(sp_RbVal v, size_t *length)
 {
+  if (sp_builtin_display_fn) {
+    int found = 0;
+    SP_GC_ROOT_RBVAL(v);
+    const char *us = sp_strface_b_box(sp_builtin_display_fn(v, 0, &found));
+    if (found && us) return sp_display_counted_bytes(us, length);
+  }
   switch (v.tag) {
     case SP_TAG_INT: return sp_int_to_s(v.v.i);
     case SP_TAG_FLT: return sp_float_to_s(v.v.f);
@@ -1227,6 +1265,12 @@ const char *sp_pp_inspect(sp_RbVal v) {
 }
 const char *sp_poly_inspect(sp_RbVal v)
 {
+  if (sp_builtin_display_fn) {
+    int found = 0;
+    SP_GC_ROOT_RBVAL(v);
+    const char *us = sp_strface_b_box(sp_builtin_display_fn(v, 1, &found));
+    if (found && us) return us;
+  }
   /* a String, where the program reopens String#inspect (pp prints a String by its inspect too) */
   if (sp_str_user_inspect_fn && sp_rbval_is_string(v)) {
     const char *r = sp_str_user_inspect_fn(v);
@@ -2359,17 +2403,37 @@ void sp_poly_hash_merge_into(sp_RbVal dst, sp_RbVal src)
   }
 }
 
+/* A Data's keyword key: a Symbol, a String, or an object whose to_str returns the name (rb_check_id) */
+static const char *sp_kw_key_name_data(sp_RbVal k) {
+  const char *n = sp_kw_key_name(k);
+  return n ? n : sp_poly_check_str(k);
+}
+
 sp_RbVal sp_kw_splat_check(sp_RbVal h, const char *const *mem, int n, const unsigned char *lit, int is_data)
 {
   SP_GC_ROOT_RBVAL(h);
   char buf[1024]; size_t len = 0; int cnt = 0;
   buf[0] = 0;
   sp_int nk = sp_poly_length(h);
+  /* a Data key that is an object converts through its to_str once: the names it returned, one per key (nil for a
+     Symbol or String key), serve the loops below, and the hash returned names the members by Symbol so the reads
+     of sp_kw_member_val convert nothing */
+  sp_PolyArray *conv = NULL;
+  SP_GC_ROOT(conv);
+  int nconv = 0;
   if (is_data) {
+    conv = sp_PolyArray_new();
     for (sp_int j = 0; j < nk; j++) {
       sp_RbVal k, v;
       sp_poly_hash_pair(h, j, &k, &v);
-      sp_poly_to_name(k);
+      sp_RbVal nm = sp_box_nil();
+      if (!sp_kw_key_name(k)) {
+        const char *cn = sp_poly_check_str(k);
+        if (!cn) sp_poly_to_name(k);
+        nm = sp_box_str_new(cn);
+        nconv++;
+      }
+      sp_PolyArray_push(conv, nm);
     }
     for (int i = 0; i < n; i++) {
       if (lit && lit[i]) continue;
@@ -2377,7 +2441,8 @@ sp_RbVal sp_kw_splat_check(sp_RbVal h, const char *const *mem, int n, const unsi
       for (sp_int j = 0; j < nk && !f; j++) {
         sp_RbVal k, v;
         sp_poly_hash_pair(h, j, &k, &v);
-        f = sp_kw_key_names(sp_kw_key_name(k), mem[i]);
+        sp_RbVal nm = sp_PolyArray_get(conv, j);
+        f = sp_kw_key_names(nm.tag == SP_TAG_NIL ? sp_kw_key_name(k) : sp_rbval_string_bytes(nm), mem[i]);
       }
       if (f) continue;
       if (len < sizeof buf) len += (size_t)snprintf(buf + len, sizeof buf - len, "%s:%s", cnt ? ", " : "", mem[i]);
@@ -2387,6 +2452,7 @@ sp_RbVal sp_kw_splat_check(sp_RbVal h, const char *const *mem, int n, const unsi
   }
   sp_PolyPolyHash *named = NULL;
   SP_GC_ROOT(named);
+  if (nconv) named = sp_PolyPolyHash_new();
   for (sp_int j = 0; j < nk && !is_data && !named; j++) {
     sp_RbVal k, v;
     sp_poly_hash_pair(h, j, &k, &v);
@@ -2395,7 +2461,10 @@ sp_RbVal sp_kw_splat_check(sp_RbVal h, const char *const *mem, int n, const unsi
   for (sp_int j = 0; j < nk; j++) {
     sp_RbVal k, v;
     sp_poly_hash_pair(h, j, &k, &v);
-    const char *kn = sp_kw_key_name(k);
+    const char *kn;
+    sp_RbVal nm_conv = is_data ? sp_PolyArray_get(conv, j) : sp_box_nil();
+    if (is_data) kn = nm_conv.tag == SP_TAG_NIL ? sp_kw_key_name(k) : sp_rbval_string_bytes(nm_conv);
+    else kn = sp_kw_key_name(k);
     int at = -1;
     sp_int idx = 0;
     for (int i = 0; kn && i < n && at < 0; i++) if (sp_kw_key_names(kn, mem[i])) at = i;
@@ -2405,7 +2474,7 @@ sp_RbVal sp_kw_splat_check(sp_RbVal h, const char *const *mem, int n, const unsi
       continue;
     }
     if (len < sizeof buf) len += (size_t)snprintf(buf + len, sizeof buf - len, "%s%s", cnt ? ", " : "",
-                                                  is_data ? sp_poly_inspect(k) : kn ? kn : sp_int_to_s(idx));
+                                                  is_data ? sp_poly_inspect(nm_conv.tag == SP_TAG_NIL ? k : nm_conv) : kn ? kn : sp_int_to_s(idx));
     cnt++;
   }
   /* a Struct's own wording names its keys bare and always plural
@@ -2762,6 +2831,10 @@ sp_RbVal sp_poly_hash_slice(sp_RbVal v, int n, sp_RbVal *keys)
         }
         continue;
       }
+      if (rk.tag == SP_TAG_OBJ && rk.cls_id == SP_BUILTIN_STRBUF && rk.v.p &&
+          !((sp_gc_hdr *)((char *)rk.v.p - sizeof(sp_gc_hdr)))->scan &&
+          !sp_str_is_frozen_val(sp_String_cstr((sp_String *)rk.v.p)))
+        rk = sp_box_str_new(sp_hash_key_from_str(sp_String_cstr((sp_String *)rk.v.p)));
       sp_int hs = sp_hash_slot(sp_rbval_hash_key(rk));
       sp_int si = sp_pph_find_slot_prehashed(src, rk, hs);
       if (si < 0) continue;
@@ -2794,11 +2867,6 @@ sp_RbVal sp_poly_hash_slice(sp_RbVal v, int n, sp_RbVal *keys)
         sp_gc_wb(h);
         h->vals[idx] = val;
       } else {
-        if (rk.tag == SP_TAG_OBJ && rk.cls_id == SP_BUILTIN_STRBUF && rk.v.p) {
-          sp_String *rs = (sp_String *)rk.v.p;
-          if (!((sp_gc_hdr *)((char *)rs - sizeof(sp_gc_hdr)))->scan && !sp_String_is_frozen(rs))
-            rk = sp_box_str_new(sp_hash_key_str(sp_String_cstr(rs)));
-        }
         sp_gc_wb(h);
         h->keys[idx] = rk;
         h->vals[idx] = val;
@@ -3971,6 +4039,11 @@ sp_bool sp_poly_eq_slow(sp_RbVal a, sp_RbVal b) {
   { sp_RbVal _u; if (a.tag == SP_TAG_OBJ && sp_poly_is_array_kind(a.cls_id) && sp_poly_is_user_obj(b) && sp_obj_to_ary_fn &&
                      sp_obj_to_ary_fn((sp_RbVal){ .tag = SP_TAG_OBJ, .cls_id = b.cls_id }).tag == SP_TAG_BOOL &&
                      sp_poly_user_cmp("==", b, a, &_u)) return sp_poly_truthy(_u); }
+  /* Hash#== with an operand that is no Hash checks for a public #to_hash
+     on the operand (row 10), and then returns `operand == hash` (rb_hash_equal) */
+  { sp_RbVal _u; if (sp_poly_is_hash_kind(a.cls_id) && a.tag == SP_TAG_OBJ && sp_poly_is_user_obj(b) && b.v.p && sp_obj_conv_fn &&
+                     sp_obj_conv_fn((int)b.cls_id, b.v.p, 10, NULL) && sp_poly_user_cmp("==", b, a, &_u))
+      return sp_poly_truthy(_u); }
   /* String#== with an operand that is no String asks whether the operand
      has #to_str, and then answers `operand == string`; to_str is not called
      (ActiveModel::Name#==) */
@@ -5087,8 +5160,74 @@ sp_RbVal sp_poly_index_poly(sp_RbVal recv, sp_RbVal idx) {
 
 static sp_RbVal sp_pph_remove_slot(sp_PolyPolyHash *h, sp_int idx, sp_int order_pos);
 
-static sp_RbVal sp_PolyPolyHash_delete_value(sp_PolyPolyHash *h, sp_RbVal k) {
-  if (SP_UNLIKELY(!h)) return sp_box_nil();
+SP_NOINLINE sp_bool sp_PolyPolyHash_try_get_mutated(
+    sp_PolyPolyHash *h, sp_RbVal k, sp_RbVal found_k, sp_RbVal found_v,
+    sp_int hs, sp_int idx, sp_bool ident_before, sp_bool eq, sp_RbVal *out) {
+  SP_GC_ROOT(h); SP_GC_ROOT_RBVAL(k);
+  SP_GC_ROOT_RBVAL(found_k); SP_GC_ROOT_RBVAL(found_v);
+  if (eq) {
+    if (h->ident == ident_before && idx < h->cap && h->occ[idx] &&
+        h->hs[idx] == hs && sp_rbval_raw_eq(h->keys[idx], found_k)) {
+      *out = h->vals[idx];
+      return TRUE;
+    }
+    for (sp_int m = 0; m < h->len; m++) {
+      sp_int oi = h->order[m];
+      if (sp_rbval_raw_eq(h->keys[oi], found_k)) {
+        *out = h->vals[oi];
+        return TRUE;
+      }
+    }
+    *out = found_v;
+    return TRUE;
+  }
+  if (h->len == 0) return FALSE;
+  for (int attempt = 0; attempt < 64; attempt++) {
+    if (SP_UNLIKELY(h->ident != ident_before)) {
+      ident_before = h->ident;
+      hs = sp_hash_slot(sp_pph_hash_key(h, k));
+    }
+    uint32_t gen = h->mod_gen;
+    sp_int cur = (sp_int)(hs & h->mask);
+    int restart = 0;
+    while (h->occ[cur]) {
+      if (h->hs[cur] == hs) {
+        found_k = h->keys[cur];
+        found_v = h->vals[cur];
+        sp_bool meq = sp_pph_eql_key(h, found_k, k);
+        if (SP_LIKELY(h->mod_gen == gen && h->ident == ident_before)) {
+          if (meq) { *out = h->vals[cur]; return TRUE; }
+        } else {
+          if (meq) {
+            if (h->ident == ident_before && cur < h->cap && h->occ[cur] &&
+                h->hs[cur] == hs && sp_rbval_raw_eq(h->keys[cur], found_k)) {
+              *out = h->vals[cur];
+              return TRUE;
+            }
+            for (sp_int m = 0; m < h->len; m++) {
+              sp_int oi = h->order[m];
+              if (sp_rbval_raw_eq(h->keys[oi], found_k)) {
+                *out = h->vals[oi];
+                return TRUE;
+              }
+            }
+            *out = found_v;
+            return TRUE;
+          }
+          if (h->len == 0) return FALSE;
+          restart = 1;
+          break;
+        }
+      }
+      cur = (cur + 1) & h->mask;
+    }
+    if (!restart) return FALSE;
+  }
+  return FALSE;
+}
+
+sp_RbVal sp_PolyPolyHash_delete_value(sp_PolyPolyHash *h, sp_RbVal k) {
+  if (SP_UNLIKELY(!h)) sp_nil_recv("delete");
   SP_GC_ROOT(h); SP_GC_ROOT_RBVAL(k);
   sp_bool ident_before = h->ident;
   sp_int hs = sp_hash_slot(sp_pph_hash_key(h, k));
@@ -5135,8 +5274,8 @@ static sp_RbVal sp_PolyPolyHash_delete_value(sp_PolyPolyHash *h, sp_RbVal k) {
   return sp_box_nil();
 }
 
-static sp_RbVal sp_SymPolyHash_delete_value(sp_SymPolyHash *h, sp_sym k) {
-  if (SP_UNLIKELY(!h)) return sp_box_nil();
+sp_RbVal sp_SymPolyHash_delete_value(sp_SymPolyHash *h, sp_sym k) {
+  if (SP_UNLIKELY(!h)) sp_nil_recv("delete");
   sp_int idx = (sp_int)(((sp_int)k) & h->mask);
   while (h->keys[idx] >= 0) {
     if (h->keys[idx] == k) {
@@ -5429,6 +5568,18 @@ sp_bool sp_poly_eql(sp_RbVal a, sp_RbVal b) {
     sp_bool r;
     if (sp_str_sub_eql(a, b, &r)) return r;
     return sp_str_eq(sp_String_cstr((sp_String *)a.v.p), sp_String_cstr((sp_String *)b.v.p));
+  }
+  /* Hash#eql? with an operand that is no Hash: `operand.eql?(hash)` when the operand has a public #to_hash */
+  if (a.tag == SP_TAG_OBJ && sp_poly_is_hash_kind(a.cls_id) && sp_poly_is_user_obj(b) && b.v.p && sp_obj_conv_fn &&
+      sp_obj_conv_fn((int)b.cls_id, b.v.p, 10, NULL)) {
+    /* only the operand's own eql? decides; Object#eql? is identity, which a Hash is not */
+    sp_bool h = FALSE;
+    sp_RbVal u = sp_box_nil();
+    if (sp_user_eql_hook) {
+      SP_GC_ROOT_RBVAL(a); SP_GC_ROOT_RBVAL(b);
+      u = sp_user_eql_hook("eql?", b, a, &h);
+    }
+    return h && sp_poly_truthy(u);
   }
   /* an object of a program's class against a value of another class: its own eql? where the class has one,
      else Object's, identity; not its ==, which a class may define alone */
@@ -8629,10 +8780,44 @@ sp_RbVal sp_poly_hash_merge_blk(sp_RbVal recv, sp_RbVal other, sp_Proc *blk, con
           rh->len * 2 < rh->cap && idx < rh->cap && !rh->occ[idx] &&
           (!eql_ran || !sp_rbval_key_may_callback(k))) {
         sp_RbVal sk = k;
+        int copied = 0;
         if (!rh->ident) {
           const char *bytes = sp_rbval_string_bytes(sk);
-          if (bytes && !((sp_gc_hdr *)((char *)sk.v.p - sizeof(sp_gc_hdr)))->scan)
+          if (bytes && !((sp_gc_hdr *)((char *)sk.v.p - sizeof(sp_gc_hdr)))->scan) {
             sk = sp_box_str_new(sp_hash_key_str(bytes));
+            copied = 1;
+          }
+        }
+        if (copied) {
+          /* a copy made under a concurrent write may hash off the probed
+             bucket: probe again with the copy's own slot hash */
+          sp_int hs2 = sp_hash_slot(sp_pph_hash_key(rh, sk));
+          if (hs2 == hs && rh->ident == ident_before && rh->cap == cap_before &&
+              rh->len == len_before && idx < rh->cap && !rh->occ[idx]) {
+            /* the probe compared pre-copy bytes: re-walk the chain */
+            sp_int idx2 = (sp_int)(hs & rh->mask);
+            int hit2 = 0;
+            while (rh->occ[idx2]) {
+              if (rh->hs[idx2] == hs && sp_pph_eql_key(rh, rh->keys[idx2], sk)) { hit2 = 1; break; }
+              idx2 = (idx2 + 1) & rh->mask;
+            }
+            if (hit2) {
+              sp_gc_wb(rh);
+              rh->vals[idx2] = v;
+              continue;
+            }
+            sp_hash_iter_check_add(rh);
+            sp_gc_wb(rh);
+            rh->keys[idx2] = sk;
+            rh->vals[idx2] = v;
+            rh->hs[idx2] = hs;
+            rh->occ[idx2] = TRUE;
+            rh->order[rh->len++] = idx2;
+            rh->mod_gen++;
+            continue;
+          }
+          sp_PolyPolyHash_set_hashed(rh, sk, v, hs2);
+          continue;
         }
         if (rh->ident == ident_before && rh->cap == cap_before && rh->len == len_before &&
             idx < rh->cap && !rh->occ[idx]) {
@@ -8713,6 +8898,7 @@ sp_RbVal sp_enum_gen_each(sp_Enumerator *e, sp_Proc *blk) {
   if (!run || !run->gen) r = sp_enum_walk_result(run);
   return r;
 }
+#define SP_GSUB_WALK_SNAP 615
 sp_RbVal sp_enum_gsub_each(sp_Enumerator *e, sp_Proc *blk) {
   SP_GC_ROOT(e); SP_GC_ROOT(blk);
   sp_RbVal pat = e->sub_pat, recv = e->source;
@@ -8724,6 +8910,20 @@ sp_RbVal sp_enum_gsub_each(sp_Enumerator *e, sp_Proc *blk) {
   if (!re && !sp_rbval_is_string(pat)) sp_scan_bad_pattern(pat);
   const char *cur = sp_poly_to_s(recv);
   sp_int len = (sp_int)sp_str_byte_len(cur);
+  /* the receiver's write token: a block that writes the receiver raises,
+     as CRuby's gsub does (past the snapshot size: a 0xfd payload's write
+     generation, a 0xfe payload's hash word, as the walk) */
+  int live = sp_rbval_is_string(recv);
+  uint32_t gen0 = 0; uint64_t hv0 = 0; int tok = 0;
+  if (live) {
+    unsigned char m = ((const unsigned char *)cur)[-1];
+    if (m == 0xfd && len > SP_GSUB_WALK_SNAP) { gen0 = sp_str_fd_gen(((sp_str_hdr *)(cur - 1)) - 1); tok = 1; }
+    else if (m == 0xfe && len > SP_GSUB_WALK_SNAP) {
+      sp_str_hdr *hd = ((sp_str_hdr *)(cur - 1)) - 1;
+      if (!sp_str_hash_word_load(hd)) { uint64_t hh = sp_str_hash(cur); sp_str_hash_word_store(hd, hh ? hh : 1); }
+      hv0 = sp_str_hash_word_load(hd); tok = 2;
+    }
+  }
   /* a copy: the block may change the receiver while the walk reads it */
   const char *s = sp_str_substr(cur, 0, len); SP_GC_ROOT_STR(s);
   const char *ps = re ? NULL : sp_poly_to_s(pat); SP_GC_ROOT_STR(ps);
@@ -8750,6 +8950,18 @@ sp_RbVal sp_enum_gsub_each(sp_Enumerator *e, sp_Proc *blk) {
     sp_String_append_n(out, s + pos, (size_t)(st - pos));
     sp_RbVal r = sp_penum_call1(blk, sp_box_str_new(sp_str_substr(s, st, en - st)));
     sp_String_append_bin(out, sp_poly_to_s(r));
+    if (live) {
+      const char *cur2 = sp_poly_to_s(recv);
+      if ((sp_int)sp_str_byte_len(cur2) != len || (cur2 != cur && len > SP_GSUB_WALK_SNAP))
+        sp_raise_cls("RuntimeError", "string modified");
+      if (tok == 1) {
+        if (((const unsigned char *)cur2)[-1] != 0xfd ||
+            sp_str_fd_gen(((sp_str_hdr *)(cur2 - 1)) - 1) != gen0)
+          sp_raise_cls("RuntimeError", "string modified");
+      } else if (tok == 2 &&
+                 sp_str_hash_word_load(((sp_str_hdr *)(cur2 - 1)) - 1) != hv0)
+        sp_raise_cls("RuntimeError", "string modified");
+    }
     if (en == st) { if (st < len) sp_String_append_n(out, s + st, 1); pos = en + 1; }
     else pos = en;
   }
@@ -8765,7 +8977,6 @@ sp_RbVal sp_enum_gsub_each(sp_Enumerator *e, sp_Proc *blk) {
    The match registers take a copy of the subject. For a subject of up to SP_GSUB_WALK_SNAP bytes each match
    copies it, so `$~` has the bytes of its own search, as in CRuby, which embeds a String of up to 615 bytes. A longer
    subject is copied once, before the walk, so its matches do not copy it. */
-#define SP_GSUB_WALK_SNAP 615
 void sp_enum_gsub_walk_init(sp_GsubWalk *w, sp_Enumerator *e) {
   memset(w, 0, sizeof *w);
   w->pat = sp_box_nil();
@@ -8793,10 +9004,11 @@ static const char *sp_enum_gsub_walk_text(sp_GsubWalk *w) {
   return w->live ? sp_poly_to_s(w->e->source) : w->s;
 }
 /* The header of a subject past SP_GSUB_WALK_SNAP bytes that a block can write in place, or NULL. CRuby raises
-   for a write of such a subject, whose bytes it shares with the match. The header's hash word is 0 after a
-   write of the bytes (sp_fd_publish, the setbyte functions), so sp_enum_gsub_walk_next sets it to the hash
-   before a block call and keeps the word, and sp_enum_gsub_walk_put compares it after: a walk of the same
-   receiver inside the block sets the word again, to the hash of the bytes as written. */
+   for a write of such a subject, whose bytes it shares with the match. A 0xfd subject's write generation
+   (sp_str_fd_gen) moves on every write of its bytes or encoding tag, so sp_enum_gsub_walk_next keeps it
+   before a block call and sp_enum_gsub_walk_put compares it after; a hash lookup in the block no longer
+   hides a write by repopulating the header hash. A 0xfe subject keeps the older token, its hash word,
+   which a write zeroes (sp_str_setbyte_cow) and a nested walk sets again to the hash of the bytes as written. */
 static sp_str_hdr *sp_enum_gsub_walk_hdr(sp_GsubWalk *w, const char *cur) {
   if (!w->live || w->len <= SP_GSUB_WALK_SNAP) return NULL;
   unsigned char m = ((const unsigned char *)cur)[-1];
@@ -8847,8 +9059,11 @@ int sp_enum_gsub_walk_next(sp_GsubWalk *w, sp_PolyArray *items) {
   s = sp_enum_gsub_walk_text(w);
   w->matched = 1; w->st = st; w->en = en;
   sp_str_hdr *hd = sp_enum_gsub_walk_hdr(w, s);
-  if (hd && !hd->hash) { uint64_t h = sp_str_hash(s); hd->hash = h ? h : 1; }
-  if (hd) w->hv = hd->hash;
+  if (hd && ((const unsigned char *)s)[-1] == 0xfd) { w->hv = sp_str_fd_gen(hd); w->hv_gen = 1; }
+  else if (hd) {
+    if (!sp_str_hash_word_load(hd)) { uint64_t h = sp_str_hash(s); sp_str_hash_word_store(hd, h ? h : 1); }
+    w->hv = sp_str_hash_word_load(hd); w->hv_gen = 0;
+  }
   sp_enum_gsub_walk_sub(w, s, w->pos, st - w->pos);
   sp_PolyArray_push(items, w->re ? sp_box_str_new(sp_str_substr(s, st, en - st)) : w->pat);
   return 1;
@@ -8867,7 +9082,9 @@ void sp_enum_gsub_walk_put(sp_GsubWalk *w, sp_RbVal v) {
       sp_raise_cls("RuntimeError", "string modified");
     w->ob = cur;
     sp_str_hdr *hd = sp_enum_gsub_walk_hdr(w, cur);
-    if (hd && hd->hash != w->hv) sp_raise_cls("RuntimeError", "string modified");
+    if (hd && w->hv_gen && ((const unsigned char *)cur)[-1] == 0xfd) {
+      if (sp_str_fd_gen(hd) != w->hv) sp_raise_cls("RuntimeError", "string modified");
+    } else if (hd && sp_str_hash_word_load(hd) != w->hv) sp_raise_cls("RuntimeError", "string modified");
   }
   /* (an empty match steps over one character, one byte of a binary String, as CRuby's does) */
   if (w->en == w->st) {
@@ -11647,7 +11864,7 @@ sp_int sp_String_setbyte(sp_String *s, sp_int i, sp_int v) {
   if (SP_LIKELY(((const unsigned char *)d)[-1] == 0xfd && j >= 0 && j < n)) {
     sp_str_hdr *h = (sp_str_hdr *)sp_fd_base(d);
     if (!((h->size & SP_STR_SIZE_ASCII7) && (unsigned char)v < 0x80)) sp_str_lcache_drop(d);
-    h->hash = 0;
+    sp_str_hash_word_store(h, 0); sp_str_fd_gen_bump(h);
     d[j] = (char)(v & 0xff);
     return v;
   }
@@ -14778,22 +14995,42 @@ static void sp_PolyPolyHash_set_hashed(sp_PolyPolyHash *h, sp_RbVal k, sp_RbVal 
   sp_gc_wb(h);
   SP_GC_ROOT(h); SP_GC_ROOT_RBVAL(k); SP_GC_ROOT_RBVAL(v);
   if (h->len * 2 >= h->cap) sp_PolyPolyHash_grow(h);
-  sp_int idx = hs & h->mask;
-  while (h->occ[idx]) {
-    if (h->hs[idx] == hs && sp_pph_eql_key(h, h->keys[idx], k)) {
-      h->vals[idx] = v;
-      return;
+  sp_int idx;
+  for (;;) {
+    idx = hs & h->mask;
+    while (h->occ[idx]) {
+      if (h->hs[idx] == hs && sp_pph_eql_key(h, h->keys[idx], k)) {
+        h->vals[idx] = v;
+        return;
+      }
+      idx = (idx + 1) & h->mask;
     }
-    idx = (idx + 1) & h->mask;
-  }
-  sp_hash_iter_check_add(h);
-  /* An identity Hash stores the very value whose identity it hashed.
-     An ordinary Hash stores a frozen copy of a mutable String key; an
-     instance of a String subclass (a String with a scan of its class's
-     own) is stored as it is, as CRuby copies only a String's own. */
-  if (!h->ident) {
-    const char *bytes = sp_rbval_string_bytes(k);
-    if (bytes && !((sp_gc_hdr *)((char *)k.v.p - sizeof(sp_gc_hdr)))->scan) k = sp_box_str_new(sp_hash_key_str(bytes));
+    sp_hash_iter_check_add(h);
+    /* An identity Hash stores the very value whose identity it hashed.
+       An ordinary Hash stores a frozen copy of a mutable String key; an
+       instance of a String subclass (a String with a scan of its class's
+       own) is stored as it is, as CRuby copies only a String's own. */
+    int copied = 0;
+    if (!h->ident) {
+      const char *bytes = sp_rbval_string_bytes(k);
+      if (bytes && !((sp_gc_hdr *)((char *)k.v.p - sizeof(sp_gc_hdr)))->scan) { k = sp_box_str_new(sp_hash_key_str(bytes)); copied = 1; }
+    }
+    if (!copied) break;
+    /* a mutation that raced the copy moved its hash off the probed
+       bucket: probe again with the copy's own hash. The probe above
+       compared the pre-copy bytes, so a copy under the same slot hash
+       re-walks the chain before it is stored. */
+    sp_int hs2 = sp_hash_slot(sp_pph_hash_key(h, k));
+    if (hs2 != hs) { hs = hs2; continue; }
+    idx = hs & h->mask;
+    while (h->occ[idx]) {
+      if (h->hs[idx] == hs && sp_pph_eql_key(h, h->keys[idx], k)) {
+        h->vals[idx] = v;
+        return;
+      }
+      idx = (idx + 1) & h->mask;
+    }
+    break;
   }
   sp_gc_wb(h);
   h->keys[idx] = k;
@@ -16670,7 +16907,7 @@ sp_RbVal sp_kw_member_val(sp_RbVal h, const char *name) {
   for (sp_int j = 0; j < nk; j++) {
     sp_RbVal k, v;
     sp_poly_hash_pair(h, j, &k, &v);
-    if (sp_kw_key_names(sp_kw_key_name(k), name)) r = v;
+    if (sp_kw_key_names(sp_kw_key_name_data(k), name)) r = v;
   }
   return r;
 }
@@ -19075,22 +19312,40 @@ void sp_StrPolyHash_set(sp_StrPolyHash *h, const char *k, sp_RbVal v) {
     return;
   }
   if (h->len * 2 >= h->cap) sp_StrPolyHash_grow(h);
-  sp_int idx = (sp_int)(sp_str_hash(k) & h->mask);
-  while (h->keys[idx]) {
-    if (sp_str_probe_eq(h->keys[idx], k)) {
-      h->vals[idx] = v;
-      return;
+  sp_int idx;
+  for (;;) {
+    sp_bool kf = sp_str_slice_arg_frozen(k);
+    uint64_t hv = sp_str_hash(k);
+    idx = (sp_int)(hv & h->mask);
+    while (h->keys[idx]) {
+      if (sp_str_probe_eq(h->keys[idx], k)) {
+        h->vals[idx] = v;
+        return;
+      }
+      idx = (idx + 1) & h->mask;
     }
-    idx = (idx + 1) & h->mask;
-  }
-  sp_hash_iter_check_add(h);
-  if (!sp_str_is_frozen_val(k)) {
+    sp_hash_iter_check_add(h);
+    if (kf) break;
     SP_GC_ROOT(h);
     SP_GC_ROOT_STR(k);
     SP_GC_ROOT_RBVAL(v);
-    k = sp_hash_key_from_bytes(k, sp_str_byte_len(k), sp_str_is_binary(k));
+    k = sp_hash_key_from_str(k);
     /* Allocating the frozen copy can collect and clear the remembered set. */
     sp_gc_wb((void *)h);
+    /* a mutation that raced the copy moved its hash off the probed
+       bucket: probe again with the copy's own hash. The probe above
+       compared the pre-copy bytes, so a copy under the same hash
+       re-walks the chain before it is stored. */
+    if (sp_str_hash(k) != hv) continue;
+    idx = (sp_int)(hv & h->mask);
+    while (h->keys[idx]) {
+      if (sp_str_probe_eq(h->keys[idx], k)) {
+        h->vals[idx] = v;
+        return;
+      }
+      idx = (idx + 1) & h->mask;
+    }
+    break;
   }
   h->keys[idx] = k;
   h->vals[idx] = v;
@@ -19457,6 +19712,18 @@ sp_RbVal sp_Object_ivar_set(sp_Object *o, sp_sym k, sp_RbVal v){
   if(!o->ivars){ sp_SymPolyHash *t=sp_SymPolyHash_new(); sp_gc_wb((void*)o); o->ivars=t; }
   sp_SymPolyHash_set(o->ivars,k,v);
   return v;
+}
+/* Object.new instance's remove_instance_variable: the value removed, FrozenError
+   on a frozen object, NameError for a name it has not set */
+sp_RbVal sp_Object_ivar_remove(sp_Object *o, sp_sym k){
+  SP_GC_ROOT(o);
+  if(o&&sp_gc_is_frozen(o)) sp_raise_frozen_obj(sp_box_obj(o,SP_BUILTIN_OBJECT),(&("\xff" "can't modify frozen Object")[1]));
+  if(!o||!o->ivars||!sp_SymPolyHash_has_key(o->ivars,k)){
+    sp_exc_stage_recv(sp_box_obj(o,SP_BUILTIN_OBJECT));   /* NameError#receiver = the object */
+    sp_exc_stage_name(sp_sym_to_s(k));   /* and #name, whole: the message holds it to 127 bytes */
+    sp_raise_cls("NameError", sp_sprintf("instance variable %s not defined", sp_sym_to_s(k)));
+  }
+  return sp_SymPolyHash_delete_value(o->ivars,k);
 }
 sp_PolyArray *sp_Object_ivars(sp_Object *o){
   SP_GC_ROOT(o);

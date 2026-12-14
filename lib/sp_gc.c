@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <time.h>
 #include "sp_gc.h"
+#include "sp_alloc.h"  /* sp_str_hash_word_store (retirement publication) */
 #include <signal.h>
 #include <unistd.h>
 #include "sp_marshal.h"   /* sp_marshal_vt -- the instance lives here (always linked) */
@@ -93,6 +94,7 @@ int (*sp_obj_is_data_fn)(int) = NULL;
 sp_RbVal (*sp_obj_with_fn)(sp_RbVal, sp_RbVal) = NULL;
 sp_RbVal (*sp_obj_inspect_fn)(int cls_id, void *p, int *found) = NULL;
 sp_RbVal (*sp_obj_to_s_fn)(int cls_id, void *p, int *found) = NULL;
+sp_RbVal (*sp_builtin_display_fn)(sp_RbVal v, int inspect, int *found) = NULL;
 sp_int (*sp_obj_to_int_fn)(int cls_id, void *p, int *ok) = NULL;
 sp_RbVal (*sp_obj_to_str_fn)(int cls_id, void *p, int *found) = NULL;
 const char *(*sp_bm_desc_fn)(void *bm) = NULL;
@@ -1516,7 +1518,7 @@ static void sp_ivt_drain(void) { sp_gc_mark_drain_all(); sp_gc_mkl_fold(); }
    takes no lock (a shared one under contention cost bm_threaded_render a
    fifth more instructions); the collector reads them all with the world
    stopped. */
-typedef struct { char **v; int n, cap; char _pad[64 - sizeof(char **) - 2 * sizeof(int)]; } sp_fd_retired_t;
+typedef struct { char **v; size_t *sz; int n, cap; char _pad[64 - sizeof(char **) - sizeof(size_t *) - 2 * sizeof(int)]; } sp_fd_retired_t;
 #ifdef SP_THREADS
 static sp_fd_retired_t sp_fd_retired[SP_MAX_WORKERS];
 #define SP_FD_RETIRED_MINE (&sp_fd_retired[sp_worker_id])
@@ -1527,20 +1529,48 @@ static sp_fd_retired_t sp_fd_retired[1];
 #define SP_FD_RETIRED_LISTS 1
 #endif
 static int sp_fd_nretired;   /* any list non-empty since the last full sweep */
-void sp_fd_retire(char *base) {
+/* The bytes the lists hold. Past SP_FD_RETIRED_BUDGET a full cycle is due:
+   no minor one frees a retired block, and the growth that made it moved the
+   live count by the difference alone (sp_fd_grow), so the blocks of a
+   String grown and dropped once per request piled up to the next scheduled
+   full cycle, gigabytes at a large live heap. The count is pushed past the
+   trigger once, so the cycle comes where nothing else allocates too. */
+#define SP_FD_RETIRED_BUDGET ((size_t)16 << 20)
+static size_t sp_fd_retired_bytes;
+static int sp_fd_retired_kicked;
+void sp_fd_retire(char *base, size_t bytes) {
   sp_str_hdr *fh = (sp_str_hdr *)base;
-  fh->hash = 0;
+  sp_str_hash_word_store(fh, 0);
+#ifdef SP_THREADS
+  SP_ATOMIC_STORE(&base[sizeof(sp_str_hdr)], (char)0xf9, __ATOMIC_RELEASE);
+#else
   base[sizeof(sp_str_hdr)] = (char)0xf9;
+#endif
 #ifndef SP_GC_NONE   /* (--gc=none: no sweep frees it, so no list holds it; #10699) */
   sp_fd_retired_t *r = SP_FD_RETIRED_MINE;
   if (r->n == r->cap) {
     int nc = r->cap ? r->cap * 2 : 64;
     char **nv = (char **)realloc(r->v, sizeof(char *) * (size_t)nc);
-    if (!nv) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
-    r->v = nv; r->cap = nc;
+    size_t *ns = (size_t *)realloc(r->sz, sizeof(size_t) * (size_t)nc);
+    if (!nv || !ns) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    r->v = nv; r->sz = ns; r->cap = nc;
   }
+  r->sz[r->n] = bytes;
   r->v[r->n++] = base;
   if (!sp_fd_nretired) sp_fd_nretired = 1;
+  SP_GC_CTR_ADD(sp_fd_retired_bytes, bytes);
+  size_t total = SP_GC_CTR_GET(sp_fd_retired_bytes);
+  /* (as much again as the old generation held live at the last full cycle,
+     where that is more: a full cycle's cost grows with what it marks) */
+  size_t budget = 2 * sp_gc_old_live > SP_FD_RETIRED_BUDGET ? 2 * sp_gc_old_live : SP_FD_RETIRED_BUDGET;
+  /* (workers retire at once: one of them takes the latch and adds the bytes) */
+  if (total > budget && !SP_ATOMIC_LOAD(&sp_fd_retired_kicked, __ATOMIC_RELAXED) &&
+      !SP_ATOMIC_EXCHANGE(&sp_fd_retired_kicked, 1, __ATOMIC_RELAXED)) {
+    sp_gc_full_next = 1;
+    sp_gc_bytes_add(total);
+  }
+#else
+  (void)bytes;
 #endif
 }
 static void sp_fd_retired_sweep(void) {
@@ -1549,11 +1579,17 @@ static void sp_fd_retired_sweep(void) {
     int keep = 0;
     for (int i = 0; i < r->n; i++) {
       sp_str_hdr *fh = (sp_str_hdr *)r->v[i];
-      if (fh->hash == (uint64_t)sp_gc_mark_gen) r->v[keep++] = r->v[i];
+      if (fh->hash == (uint64_t)sp_gc_mark_gen) { r->sz[keep] = r->sz[i]; r->v[keep++] = r->v[i]; }
       else free(r->v[i]);
     }
     r->n = keep;
   }
+  /* (what a view still reaches is kept, and counts toward the next budget) */
+  size_t held = 0;
+  for (int w = 0; w < SP_FD_RETIRED_LISTS; w++)
+    for (int i = 0; i < sp_fd_retired[w].n; i++) held += sp_fd_retired[w].sz[i];
+  SP_GC_CTR_SET(sp_fd_retired_bytes, held);
+  SP_ATOMIC_STORE(&sp_fd_retired_kicked, 0, __ATOMIC_RELAXED);
   sp_fd_nretired = 0;
   for (int w = 0; w < SP_FD_RETIRED_LISTS && !sp_fd_nretired; w++) sp_fd_nretired = sp_fd_retired[w].n > 0;
 }

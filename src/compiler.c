@@ -125,6 +125,7 @@ static void comp_node_pbases_walk(Compiler *c, int *stack, int sp, int *capp, in
    arrays (TY_UNKNOWN == 0). Shared by comp_resize_node_arrays() and
    comp_free_node_arrays() so allocation, growth, and teardown cannot drift. */
 #define COMP_NODE_ZERO_ARRAYS(X) \
+  X(ntype_view,           NodeTypeView) \
   X(ntype,                TyKind) \
   X(nilnarrow,            TyKind) \
   X(ffi_str_raw,          unsigned char) \
@@ -197,6 +198,7 @@ Compiler *comp_new(const NodeTable *nt) {
   if (!c) return NULL;
   c->nt = nt;
   if (g_method_table_check) c->mtab = mtab_new();
+  c->io_builtin_node = -1;
   c->toplevel_class = -1;
   ty_ref_set(c, &c->argv_type, TY_STR_ARRAY);
   c->node_class_gen = 1;
@@ -1502,6 +1504,20 @@ static VoAction range_value_node(VoWalk *w, int node, int depth, void *ud) {
   }
 }
 
+static int walk_range_source(Compiler *c, int node, VoNodeFn visit) {
+  VoConfig cfg = {
+    .flags = VO_FOLLOW_VP | VO_VP_AND_LEFT,
+    .max_depth = 16,
+    .is_pred = 1,
+    .absorb = 1,
+    .capped_val = 1,
+    .cycle_val = 0,
+    .on_node = visit,
+    .on_vp_special = range_vp_special
+  };
+  return vo_walk_run(c, &cfg, node, c);
+}
+
 /* Can node's value be a Range, by its form: a Range-typed value, a read of
    a slot one was written into, an arm of a conditional, or a call of a
    method whose value can be one (Scope.ret_range)? Read through VoWalk
@@ -1526,17 +1542,7 @@ int value_may_be_range(Compiler *c, int node) {
   default:
     break;
   }
-  VoConfig cfg = {
-    .flags = VO_FOLLOW_VP | VO_VP_AND_LEFT,
-    .max_depth = 16,
-    .is_pred = 1,
-    .absorb = 1,
-    .capped_val = 1,
-    .cycle_val = 0,
-    .on_node = range_value_node,
-    .on_vp_special = range_vp_special
-  };
-  return vo_walk_run(c, &cfg, node, c);
+  return walk_range_source(c, node, range_value_node);
 }
 
 int index_may_be_range(Compiler *c, int node) {
@@ -1568,7 +1574,13 @@ static int array_src_holds_non_int(VoWalk *w, Compiler *c, int recv, int depth) 
       /* `[*src]` holds src's elements */
       int src = nt_ref(nt, el[k], "expression");
       if (src < 0) continue;
-      TyKind et = ty_array_elem(comp_ntype(c, src));
+      TyKind st = comp_ntype(c, src);
+      if (!ty_is_array(st)) {
+        /* a value other than an Array is held itself (nil, none) */
+        r = vo_walk_node(w, src, depth + 1);
+        continue;
+      }
+      TyKind et = ty_array_elem(st);
       r = (et != TY_INT && et != TY_NIL && et != TY_POLY && et != TY_UNKNOWN) ||
           array_src_holds_non_int(w, c, src, depth + 1);
     }
@@ -1599,6 +1611,24 @@ static int array_src_holds_non_int(VoWalk *w, Compiler *c, int recv, int depth) 
   return 0;
 }
 
+/* Does a `next` the block body `n` owns answer a non-Integer? A `next` in
+   a nested block, method or loop answers that one instead. */
+static int block_next_non_int(VoWalk *w, const NodeTable *nt, int n, int depth) {
+  if (n < 0 || depth > 200) return 0;
+  NodeKind k = nt_kind(nt, n);
+  if (nt_is_callable_kind(k) || nt_is_while_or_until_kind(k) || k == NK_ForNode) return 0;
+  if (k == NK_NextNode) {
+    int an; const int *av = nt_call_args(nt, n, &an);
+    if (an == 0) return 0;  /* nil */
+    if (an > 1 || nt_kind(nt, av[0]) == NK_SplatNode) return 1;  /* an Array */
+    return vo_walk_node(w, av[0], depth + 1);
+  }
+  int ch;
+  for (NtChildIter ci = nt_children(nt, n); nt_child_next(nt, &ci, &ch); )
+    if (block_next_non_int(w, nt, ch, depth + 1)) return 1;
+  return 0;
+}
+
 static VoAction non_int_value_node(VoWalk *w, int node, int depth, void *ud) {
   Compiler *c = ud;
   const NodeTable *nt = c->nt;
@@ -1618,7 +1648,8 @@ static VoAction non_int_value_node(VoWalk *w, int node, int depth, void *ud) {
       if (na >= 2 && vo_walk_node(w, args[1], depth + 1)) return VO_STOP_1;
       int blk = nt_ref(nt, node, "block");
       int body = blk >= 0 && nt_kind(nt, blk) == NK_BlockNode ? nt_ref(nt, blk, "body") : -1;
-      if (body >= 0 && vo_walk_node(w, body, depth + 1)) return VO_STOP_1;
+      if (body >= 0 && (vo_walk_node(w, body, depth + 1) ||
+                        block_next_non_int(w, nt, body, depth + 1))) return VO_STOP_1;
     }
     return VO_STOP_0;
   }
@@ -1639,6 +1670,15 @@ int value_may_be_non_int(Compiler *c, int node) {
     .on_vp_special = range_vp_special
   };
   return vo_walk_run(c, &cfg, node, c);
+}
+
+static VoAction range_element_node(VoWalk *w, int node, int depth, void *ud) {
+  if (depth == 0) return array_src_holds_range(w, ud, node, depth) ? VO_STOP_1 : VO_STOP_0;
+  return range_value_node(w, node, depth, ud);
+}
+
+int array_may_yield_range(Compiler *c, int recv) {
+  return walk_range_source(c, recv, range_element_node);
 }
 
 /* Runtime typedefs `sp_<X>` a user class name could redefine. A user class whose
@@ -2086,6 +2126,18 @@ int name_idx_find(NameIdx *x, char *const *list, int n, const char *name) {
 int comp_ivar_index(ClassInfo *ci, const char *name) {
   IMEMO_DEP_CLASS(ci->idx);
   return name_idx_find(&ci->ivars_ix, ci->ivars, ci->nivars, name);
+}
+
+/* Resolve the backing slot with the same spelling in inference and emission. */
+int comp_attr_ivar_index(ClassInfo *ci, const char *base) {
+  char local[258];
+  size_t len = strlen(base);
+  char *ivar = len + 2 <= sizeof local ? local : sp_xmalloc(len + 2);
+  ivar[0] = '@';
+  memcpy(ivar + 1, base, len + 1);
+  int idx = comp_ivar_index(ci, ivar);
+  if (ivar != local) free(ivar);
+  return idx;
 }
 
 int comp_ivar_intern(ClassInfo *ci, const char *name, int side) {
@@ -4424,6 +4476,17 @@ int proc_parameters_lambda_mode(const NodeTable *nt, int argc, const int *argv) 
   if (vk == NK_IntegerNode || vk == NK_FloatNode || vk == NK_StringNode || vk == NK_SymbolNode) return 1;
   return -2;
 }
+
+/* Use the caller's scratch space for common names without limiting the
+   spelling that capture, table lookup and field access can resolve. */
+char *setter_base_of(const char *name, char *scratch, size_t cap) {
+  if (!name_is_plain_setter(name)) return NULL;
+  size_t len = strlen(name);
+  char *base = len <= cap ? scratch : sp_xmalloc(len);
+  memcpy(base, name, len - 1);
+  base[len - 1] = '\0';
+  return base;
+}
 /* The attribute a setter name writes: "x=" -> "x". 0 when the name is not a
    plain setter or does not fit. */
 int setter_base_name(const char *name, char *out, size_t cap) {
@@ -4457,18 +4520,19 @@ void comp_add_sg_writer(ClassInfo *ci, const char *name) {
   name_add(&ci->sg_writers, &ci->nsg_writers, &ci->csg_writers, name);
 }
 void comp_add_sg_decl(ClassInfo *ci, const char *base, int writer, int node) {
-  char nm[260];
-  if (snprintf(nm, sizeof nm, "%s%s", base, writer ? "=" : "") >= (int)sizeof nm) return;
+  char *setter = writer ? setter_name_of(base) : NULL;
+  const char *nm = writer ? setter : base;
   int n0 = ci->nsg_decl, cap0 = ci->csg_decl;
   name_add(&ci->sg_decl, &ci->nsg_decl, &ci->csg_decl, nm);
   if (ci->csg_decl != cap0 || !ci->sg_decl_node) {
     ci->sg_decl_node = sp_xrealloc(ci->sg_decl_node,
                                    sizeof(int) * (size_t)(ci->csg_decl > 0 ? ci->csg_decl : 1));
   }
-  if (ci->nsg_decl > n0) { ci->sg_decl_node[ci->nsg_decl - 1] = node; return; }
+  if (ci->nsg_decl > n0) ci->sg_decl_node[n0] = node;
   /* declared again: the latest declaration is the one in force */
-  for (int i = 0; i < ci->nsg_decl; i++)
+  else for (int i = 0; i < ci->nsg_decl; i++)
     if (sp_streq(ci->sg_decl[i], nm) && node > ci->sg_decl_node[i]) ci->sg_decl_node[i] = node;
+  free(setter);
 }
 void comp_add_sg_civ(ClassInfo *ci, const char *name) {
   if (name) name_add(&ci->sg_civ, &ci->nsg_civ, &ci->csg_civ, name);

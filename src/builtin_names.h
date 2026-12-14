@@ -703,9 +703,13 @@ typedef enum {
   OSA_KERNEL_FALSE, OSA_FROZEN, OSA_SELF
 } ObjectSuperArm;
 ObjectSuperArm object_super_arm(const char *n);
-/* The same of a `super` in a class method: Class#subclasses, Class#superclass, Module#ancestors, Module#include?.
+/* The same of a `super` in a class method: Class#subclasses, Class#superclass, Module#ancestors, Module#include?,
+   Object#instance_variable_get, Object#instance_variable_set, Object#instance_variable_defined?.
    CSA_NONE for any other name. */
-typedef enum { CSA_NONE, CSA_SUBCLASSES, CSA_SUPERCLASS, CSA_ANCESTORS, CSA_INCLUDE_P } ClassSuperArm;
+typedef enum {
+  CSA_NONE, CSA_SUBCLASSES, CSA_SUPERCLASS, CSA_ANCESTORS, CSA_INCLUDE_P,
+  CSA_IVAR_GET, CSA_IVAR_SET, CSA_IVAR_DEFINED_P
+} ClassSuperArm;
 ClassSuperArm class_super_arm(const char *n);
 int is_backtick_name(const char *n);   /* ` (Kernel#`) */
 int is_with_name(const char *n);   /* with (Data#with) */
@@ -898,6 +902,7 @@ enum {
   LR_INDEX_BLOCK,      /* desugar_builtin_enum_calls: Array#index with a block */
   LR_WITH_OBJECT,      /* a stored Enumerator's with_object */
   LR_STR_STOP,         /* a String's each_char walk an early answer may leave (desugar_str_stop_calls) */
+  LR_STR_CHAIN,        /* each_char's Enumerator handed on to an early answer (desugar_str_chain_call) */
   LR_TO_SET,           /* to_set -> Set.new(recv.to_a) */
   LR_BT_LOCATIONS      /* desugar_backtrace_locations */
 };

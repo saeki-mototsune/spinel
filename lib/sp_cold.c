@@ -5468,6 +5468,19 @@ sp_RbVal sp_enum_with_index_value(sp_Enumerator *e) {SP_GC_ROOT(e);
                           e->meth ? e->meth : "generator"));
   return sp_box_nil();
 }
+int sp_enum_with_index_streams(sp_Enumerator *e) {
+  return e && e->gen && e->gen != sp_enum_direct_generate && !e->items &&
+         e->source.tag == SP_TAG_NIL && e->meth && strcmp(e->meth, "each") == 0;
+}
+int sp_enum_with_index_gen_pull(sp_Enumerator *run, sp_Fiber **fiber, sp_int *cursor, sp_RbVal feed,
+                            sp_RbVal *out, sp_RbVal *ret) {
+  SP_GC_ROOT(run); SP_GC_ROOT_RBVAL(feed);
+  sp_RbVal v = sp_box_nil(); SP_GC_ROOT_RBVAL(v);
+  sp_EnumRunStep step = sp_enum_run_pull(run, fiber, cursor, feed, &v);
+  if (step == SP_ENUM_RUN_YIELD) { *out = v; return 1; }
+  if (step == SP_ENUM_RUN_RETURN) *ret = v;
+  return 0;
+}
 sp_RbVal sp_enum_with_index_result(sp_Enumerator *e, sp_PolyArray *mapped) {SP_GC_ROOT(e);
   if (e->meth && (strcmp(e->meth, "map") == 0 || strcmp(e->meth, "collect") == 0))
     return sp_box_poly_array(mapped);
@@ -5500,6 +5513,9 @@ sp_Fiber *sp_Enumerator_new_fiber(sp_Enumerator *e) {
   if (!e || !e->gen) return NULL;
   SP_GC_ROOT(e);
   sp_Fiber *f = sp_Fiber_new(e->gen);
+  /* its block reads and writes the `$~` of the frame it was made in, not a
+     fiber's own: the registers of the fiber that runs #next */
+  f->re_shared = 1;
   if (e->gen_cap) {
     sp_gc_wb(f);
     f->user_data = e->gen_cap;
@@ -7155,7 +7171,8 @@ const char *sp_str_setbyte_cow(const char *s, sp_int i, sp_int v) {SP_GC_ROOT_ST
   {
     unsigned char m = ((const unsigned char *)s)[-1];
     if (m == 0xfe || m == 0xfd) {
-      (((sp_str_hdr *)(s - 1)) - 1)->hash = 0;  /* invalidate cached key hash */
+      sp_str_hash_word_store(((sp_str_hdr *)(s - 1)) - 1, 0);  /* invalidate cached key hash */
+      if (m == 0xfd) sp_str_fd_gen_bump(((sp_str_hdr *)(s - 1)) - 1);
       (((sp_str_hdr *)(s - 1)) - 1)->size &= ~SP_STR_SIZE_ASCII7;  /* and the 7-bit answer */
       /* and the character count: an invalid byte changes it, and the
          count is what tells valid UTF-8 (sp_str_check_valid) */
