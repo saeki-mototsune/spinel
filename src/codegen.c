@@ -2688,9 +2688,19 @@ static const char *array_lift_fn(TyKind t) {
 void emit_array_lifted(Compiler *c, int node, TyKind t, Buf *b) {
   int lt = ++g_tmp;
   char ln[24]; snprintf(ln, sizeof ln, "_t%d", lt);
+  /* the new Array is held in a temp rooted from the prelude: the value is
+     an argument of a call that may allocate before it stores it (a
+     constructor allocates its object before initialize roots its
+     parameters; a push may grow the Array first) */
+  int tr = g_pre ? ++g_tmp : -1;
+  if (tr >= 0) {
+    emit_indent(g_pre, g_indent);
+    buf_printf(g_pre, "sp_PolyArray *_t%d = NULL; SP_GC_ROOT(_t%d);\n", tr, tr);
+  }
   buf_printf(b, "({ %s%s = ", t == TY_INT_ARRAY ? "sp_IntArray *" : t == TY_FLOAT_ARRAY ? "sp_FloatArray *" : "sp_StrArray *", ln);
   emit_expr(c, node, b);
   buf_puts(b, "; ");
+  if (tr >= 0) buf_printf(b, "_t%d = ", tr);
   emit_array_lifted_text(t, ln, b);
   buf_puts(b, "; })");
 }
@@ -3631,7 +3641,7 @@ static int pattern_holds_regex(Compiler *c, int id) {
 static int node_performs_match(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
   static const char *const mnames[] = {
-    "=~", "!~", "match", "match?", "scan", "gsub", "gsub!", "sub", "sub!",
+    "=~", "!~", "match", "scan", "gsub", "gsub!", "sub", "sub!",
     "split", "slice", "index", "rindex", "partition", "rpartition",
     "start_with?", "end_with?", "grep", "grep_v", "[]", "===", NULL };
   /* `when /re/` matches its subject with the pattern's === (a method_missing
@@ -3685,7 +3695,7 @@ static int scope_performs_match(Compiler *c, int si) {
 
 /* Whether code under `id` writes the registers itself, a nested block's
    included (a method it calls keeps its own) */
-static int subtree_performs_match(Compiler *c, int id) {
+int subtree_performs_match(Compiler *c, int id) {
   if (id < 0) return 0;
   if (nt_is_scope_owner_kind(nt_kind(c->nt, id))) return 0;
   if (node_performs_match(c, id)) return 1;
@@ -11404,6 +11414,27 @@ static int g_spliced_n, g_spliced_known;
 /* (blk: the block the splice's yields run, -1 for none, -2 for one only
    the run time knows, a proc) */
 void emit_inlined_locals(Compiler *c, Scope *m, int tag, Buf *b, int din, int blk) {
+  emit_inlined_locals_x(c, m, tag, b, din, blk, 0);
+}
+/* (defer_frame: the call's arguments write the registers themselves, which
+   the frame snapshot must follow: emit_inline_match_frame runs after they
+   are evaluated) */
+int g_bind_frame_blk = -3;
+void emit_inline_match_frame(Compiler *c, Scope *m, int tag, Buf *b, int din, int blk) {
+  int si = (int)(m - c->scopes);
+  /* A method that matches, spliced in, saves the caller's registers as its
+     function would (emit_scope_decls_ends): a call in its block to another
+     that matches, itself spliced, left that call's $1 in this body. Only
+     where the block writes none itself: a block's match is the caller's,
+     and the frame would put it back at the end of the method. */
+  if (si >= 0 && si < c->nscopes && blk != -2 && g_reads_match_regs && m->name && m->def_node >= 0 &&
+      scope_performs_match(c, si) &&
+      (blk < 0 || (nt_kind(c->nt, blk) == NK_BlockNode && !subtree_performs_match(c, nt_ref(c->nt, blk, "body"))))) {
+    emit_indent(b, din);
+    buf_printf(b, "sp_re_frame _sp_rf_y%d SP_CLEANUP(sp_re_frame_pop); sp_re_frame_push(&_sp_rf_y%d);\n", tag, tag);
+  }
+}
+void emit_inlined_locals_x(Compiler *c, Scope *m, int tag, Buf *b, int din, int blk, int defer_frame) {
   int si = (int)(m - c->scopes);
   if (si >= 0 && si < c->nscopes) {
     if (si >= g_spliced_n) {
@@ -11413,16 +11444,7 @@ void emit_inlined_locals(Compiler *c, Scope *m, int tag, Buf *b, int din, int bl
       g_spliced_n = n;
     }
     g_spliced[si] = 1;
-    /* A method that matches, spliced in, saves the caller's registers as its
-       function would (emit_scope_decls_ends): a call in its block to another
-       that matches, itself spliced, left that call's $1 in this body. Only
-       where the block writes none itself: a block's match is the caller's,
-       and the frame would put it back at the end of the method. */
-    if (blk != -2 && g_reads_match_regs && m->name && m->def_node >= 0 && scope_performs_match(c, si) &&
-        (blk < 0 || (nt_kind(c->nt, blk) == NK_BlockNode && !subtree_performs_match(c, nt_ref(c->nt, blk, "body"))))) {
-      emit_indent(b, din);
-      buf_printf(b, "sp_re_frame _sp_rf_y%d SP_CLEANUP(sp_re_frame_pop); sp_re_frame_push(&_sp_rf_y%d);\n", tag, tag);
-    }
+    if (!defer_frame) emit_inline_match_frame(c, m, tag, b, din, blk);
   }
   for (int i = 0; i < m->nlocals; i++) {
     LocalVar *lv = &m->locals[i];
@@ -13645,12 +13667,16 @@ const char *obj_str_cname(Compiler *c, int site, int cid, int want_inspect) {
 /* That C function's whole name: the resolved method's (for an alias,
    `alias inspect readable_inspect`, the target's), or the generated
    struct/data method's. */
-const char *obj_str_fn(Compiler *c, int site, int cid, int want_inspect) {
-  int mi = cid < 0 || cid >= c->nclasses ? -1 : display_method_scope(c, site, cid, want_inspect, NULL);
+static const char *obj_str_fn_of(Compiler *c, int cid, int mi, int want_inspect) {
   if (mi >= 0) return mc_method(c, &c->scopes[mi]);
   /* the generated one, in mc_method's ring */
   return mc_ring_setf(c, "sp_%s_%s", cid < 0 || cid >= c->nclasses ? "" : c->classes[cid].c_name,
                       want_inspect ? "inspect" : "to_s");
+}
+/* (at site, display_method_scope) */
+const char *obj_str_fn(Compiler *c, int site, int cid, int want_inspect) {
+  return obj_str_fn_of(c, cid, cid < 0 || cid >= c->nclasses ? -1 : display_method_scope(c, site, cid, want_inspect, NULL),
+                       want_inspect);
 }
 
 /* Does the display at site of an object held as class cid switch on the
@@ -13665,6 +13691,8 @@ int obj_display_varies(Compiler *c, int site, int cid, int want_inspect) {
 }
 
 static int emit_obj_display_direct(Compiler *c, int site, int cid, DisplayUse use, const char *recv, int armed, Buf *b);
+static int emit_obj_display_of(Compiler *c, int cid, int mi, int owner, DisplayUse use, const char *recv, int armed,
+                               Buf *b);
 /* A display consumer reads the result of the method selected at this site.
    The receiver stays rooted across that call and its non-String fallback. */
 int emit_obj_display(Compiler *c, int site, int cid, DisplayUse use, const char *recv, Buf *b) {
@@ -13713,8 +13741,13 @@ int emit_obj_display(Compiler *c, int site, int cid, DisplayUse use, const char 
    the first class of the arm's group: an object of any of them, boxed by
    its own class id where the display falls back to the default text. */
 static int emit_obj_display_direct(Compiler *c, int site, int cid, DisplayUse use, const char *recv, int armed, Buf *b) {
+  int owner = cid, mi = display_method_scope(c, site, cid, use == DISPLAY_INSPECT, &owner);
+  return emit_obj_display_of(c, cid, mi, owner, use, recv, armed, b);
+}
+/* emit_obj_display_direct's display of method mi, defined in class owner (-1 for the generated one) */
+static int emit_obj_display_of(Compiler *c, int cid, int mi, int owner, DisplayUse use, const char *recv, int armed,
+                               Buf *b) {
   int inspect = use == DISPLAY_INSPECT;
-  int owner = cid, mi = display_method_scope(c, site, cid, inspect, &owner);
   /* Every String-returning user method and generated Struct/Data renderer
      returns sp_String *. */
   int handle = mi >= 0 ? repr_method_ret_is_handle(&c->scopes[mi]) : 1;
@@ -13733,14 +13766,15 @@ static int emit_obj_display_direct(Compiler *c, int site, int cid, DisplayUse us
   }
 
   Buf call = {0};
-  buf_printf(&call, "%s(", obj_str_fn(c, site, cid, inspect));
+  const char *blk = mi >= 0 ? bridge_blk_arg(c, mi) : "";
+  buf_printf(&call, "%s(", obj_str_fn_of(c, cid, mi, inspect));
   if (mi >= 0 && display_self_boxed(c, owner, cid)) {
     emit_boxed_text(c, self_ty, self, &call);
-    buf_printf(&call, "%s)", obj_str_blockarg(c, site, cid, inspect));
+    buf_printf(&call, "%s)", blk);
   }
   else {
     if (mi >= 0 && owner != cid) buf_printf(&call, "(sp_%s *)", c->classes[owner].c_name);
-    buf_printf(&call, "%s%s)", self, obj_str_blockarg(c, site, cid, inspect));
+    buf_printf(&call, "%s%s)", self, blk);
   }
   {
     int v = ++g_tmp;
@@ -13764,7 +13798,8 @@ static int emit_obj_display_direct(Compiler *c, int site, int cid, DisplayUse us
       }
       if (retain) buf_puts(b, "sp_String_new_fresh(");
       buf_puts(b, "sp_obj_to_s_fallback(");
-      if (armed) buf_printf(b, "sp_box_nullable_obj_dyn((void *)%s, 0)", self);
+      /* (an exception carries its class name, not an id: it boxes as its type does) */
+      if (armed && !class_is_exc_subclass(c, cid)) buf_printf(b, "sp_box_nullable_obj_dyn((void *)%s, 0)", self);
       else emit_boxed_text(c, self_ty, self, b);
       buf_puts(b, retain ? "))" : ")");
     }
@@ -13774,6 +13809,29 @@ static int emit_obj_display_direct(Compiler *c, int site, int cid, DisplayUse us
   if (!value_self && !armed) buf_puts(b, retain ? " : NULL" : inspect ? " : SPL(\"nil\")" : " : sp_str_empty");
   buf_puts(b, "; })");
   return retain;
+}
+
+/* See codegen_internal.h. */
+int emit_boxed_display_arms(Compiler *c, int site, const char *v, Buf *b) {
+  int *ks = sp_xmalloc(sizeof(int) * (size_t)(c->nclasses + 1)), *mis = sp_xmalloc(sizeof(int) * (size_t)(c->nclasses + 1));
+  int n = cplan_boxed_implied_arms(c, ic_operand_host(c, site), site, "to_s", ks, mis, c->nclasses + 1), r = 0;
+  for (int i = 0; i < n; i++) {
+    int k = ks[i];
+    const ClassInfo *ci = &c->classes[k];
+    /* (the arm calls the display of the method the plan answers, its `__noarg` sibling for one that takes parameters:
+       one that still takes some, or yields, keeps the run-time display, as the typed switch's default arm does) */
+    int owner = c->scopes[mis[i]].class_id, mi = cplan_display_method(c, k, mis[i], 0, &owner);
+    if (!ci->instantiated || ci->is_native_class || comp_class_is_module(c, ci) || comp_ty_value_obj(c, ty_object(k)) ||
+        mi < 0 || c->scopes[mi].yields || c->scopes[mi].nparams > 0) continue;
+    char self[160];
+    snprintf(self, sizeof self, "((sp_%s *)%s.v.p)", ci->c_name, v);
+    if (!r) r = ++g_tmp;
+    buf_printf(b, "if (%s.tag == SP_TAG_OBJ && %s.cls_id == %d && %s.v.p) _t%d = ", v, v, k, v, r);
+    emit_obj_display_of(c, k, mi, owner, DISPLAY_INTERP_PART, self, 1, b);
+    buf_puts(b, "; else ");
+  }
+  free(ks); free(mis);
+  return r;
 }
 
 /* Return the builtin exception parent name for user exc subclass ci,
@@ -15678,17 +15736,23 @@ static void emit_obj_to_json_dispatch(Compiler *c, Buf *b) {
 static int obj_deconstruct_keys_method(Compiler *c, int ci, int *defc) {
   int dc = -1;
   int mi = comp_deconstruct_keys_method(c, -1, ci, &dc);
-  if (mi < 0) return -1;
+  if (mi < 0 || !comp_deconstruct_keys_callable(c, mi)) return -1;
+  if (defc) *defc = dc;
+  return mi;
+}
+/* Can a boxed value's #deconstruct_keys call method mi: an instance method
+   this TU emits that answers a Hash, of no parameter or of one the keys
+   (an Array, or nil) fit. */
+int comp_deconstruct_keys_callable(Compiler *c, int mi) {
   Scope *m = &c->scopes[mi];
-  if (m->is_cmethod || !ty_is_hash(m->ret) || !m->reachable) return -1;
-  if (m->nparams > 1 || (m->nparams == 1 && m->rest_idx == 0)) return -1;
+  if (m->is_cmethod || !ty_is_hash(m->ret) || !m->reachable) return 0;
+  if (m->nparams > 1 || (m->nparams == 1 && m->rest_idx == 0)) return 0;
   if (m->nparams == 1) {
     LocalVar *plv = scope_local(m, m->pnames[0]);
     if (!plv || (plv->type != TY_POLY_ARRAY && plv->type != TY_POLY &&
-                 plv->type != TY_UNKNOWN)) return -1;
+                 plv->type != TY_UNKNOWN)) return 0;
   }
-  if (defc) *defc = dc;
-  return mi;
+  return 1;
 }
 
 /* Class#subclasses' entry for the program's class k, pushed onto the
@@ -15942,9 +16006,9 @@ static void emit_obj_to_h_dispatch(Compiler *c, Buf *b) {
                (plv && plv->type == TY_POLY_ARRAY) ? "sp_PolyArray_new()" : "sp_box_nil()");
     }
     char callb[256];
-    snprintf(callb, sizeof callb, "%s(%s(sp_%s *)v.v.p%s)",
+    snprintf(callb, sizeof callb, "%s(%s(sp_%s *)v.v.p%s%s)",
              mc_method(c, m), vobj ? "*" : "",
-             c->classes[defc].c_name, argb);
+             c->classes[defc].c_name, argb, bridge_blk_arg(c, mi));
     buf_printf(b, "    case %d: return ", i);
     Buf bx; memset(&bx, 0, sizeof bx);
     emit_boxed_ret_call(c, m, callb, &bx);
@@ -16453,11 +16517,22 @@ static int user_deconstruct_scope(Compiler *c, int i, int *defcls) {
   ClassInfo *ci = &c->classes[i];
   if (!ci->instantiated || ci->is_native_class || ci->is_data) return -1;
   int mi = comp_deconstruct_method(c, -1, i, defcls);
-  if (mi < 0) return -1;
-  Scope *m = &c->scopes[mi];
-  if (!m->reachable || m->yields || m->nparams != 0 || scope_is_shadowed(c, mi) ||
-      m->is_transplanted_source) return -1;
-  return mi;
+  return mi >= 0 && comp_deconstruct_callable(c, mi) ? mi : -1;
+}
+/* Can a boxed value's #deconstruct call method mi: one whose function the
+   program has (scope_is_emitted: not one that yields), of no parameter. */
+int comp_deconstruct_callable(Compiler *c, int mi) {
+  const Scope *m = &c->scopes[mi];
+  return scope_is_emitted(c, mi) && m->nparams == 0 && !m->is_transplanted_source;
+}
+/* The boxed answer of #deconstruct method mi, defined in class dcls, called
+   on the object boxed in v (and no block, for a `&b` parameter) */
+void emit_obj_deconstruct_call(Compiler *c, int mi, int dcls, const char *v, Buf *b) {
+  Buf call; memset(&call, 0, sizeof call);
+  buf_printf(&call, "%s(%s(sp_%s *)%s.v.p%s)", mc_method(c, &c->scopes[mi]),
+             comp_ty_value_obj(c, ty_object(dcls)) ? "*" : "", c->classes[dcls].c_name, v, bridge_blk_arg(c, mi));
+  emit_boxed_text_h(c, c->scopes[mi].ret, repr_method_ret_is_handle(&c->scopes[mi]), call.p, b);
+  free(call.p);
 }
 static int obj_deconstruct_any(Compiler *c) {
   for (int i = 0; i < c->nclasses; i++) {
@@ -16478,12 +16553,8 @@ static void emit_obj_deconstruct_dispatch(Compiler *c, Buf *b) {
        Pt read out of a mixed array) */
     int dcls = -1, dmi = user_deconstruct_scope(c, i, &dcls);
     if (dmi >= 0) {
-      const char *dcn = c->classes[dcls].c_name;
-      char call[256];
-      snprintf(call, sizeof call, "%s(%s(sp_%s *)v.v.p)",
-               mc_method(c, &c->scopes[dmi]), c->classes[dcls].is_value_type ? "*" : "", dcn);
       buf_printf(b, "    case %d: return ", i);
-      emit_boxed_text_h(c, c->scopes[dmi].ret, repr_method_ret_is_handle(&c->scopes[dmi]), call, b);
+      emit_obj_deconstruct_call(c, dmi, dcls, "v", b);
       buf_puts(b, ";\n");
       continue;
     }
@@ -18831,13 +18902,15 @@ int emit_super_inline(Compiler *c, int id, Buf *b, int indent, int as_expr) {
   else { emit_indent(b, indent); buf_puts(b, "{\n"); }
   int din = indent + 1;
 
-  emit_inlined_locals(c, m, tag, b, din, -2);
-
   NodeKind k = nt_kind(c->nt, id);
   int is_forwarding = k == NK_ForwardingSuperNode;
   int args = nt_ref(c->nt, id, "arguments");
   int argc = 0;
   const int *argv = args >= 0 ? nt_arr(c->nt, args, "arguments", &argc) : NULL;
+  /* arguments that match write the caller's registers, which the frame follows */
+  int args_match = 0;
+  for (int i = 0; i < argc && !args_match; i++) args_match = !is_forwarding && subtree_performs_match(c, argv[i]);
+  emit_inlined_locals_x(c, m, tag, b, din, fwd_yield_proc ? -2 : block, args_match);
   /* Explicit arguments bind as an inlined call's do: binding them slot by
      slot put `super(*r)`'s whole Array into the first parameter, and a rest,
      post or keyword parameter took a positional. */
@@ -18861,6 +18934,7 @@ int emit_super_inline(Compiler *c, int id, Buf *b, int indent, int as_expr) {
     if (nt_argv_kwh(c->nt, argv, argc) >= 0) pargc = argc - 1;
     ArgLayout L;
     arg_layout(c, m, argv, pargc, pargc < argc ? argv[pargc] : -1, 1, &L);
+    if (args_match) g_bind_frame_blk = fwd_yield_proc ? -2 : block;
     emit_inline_bind_params(c, m, args, argv, argc, &L, tag, saved_nren, din, b);
     arg_layout_free(&L);
   }
@@ -21388,10 +21462,10 @@ static int class_takes_object_spaceship(Compiler *c, int k) {
 static void emit_class_op_arms(Compiler *c, Buf *b, int k, const char *const *uops,
                                const char *bcase, const char *bself, int str_reopen, int prim) {
   for (int u = 0; uops[u]; u++) {
-    if (str_reopen && !sp_streq(uops[u], "<<")) continue;
+    if (str_reopen && !sp_streq(uops[u], "<<") && !sp_streq(uops[u], "==")) continue;
     if (prim && !sp_streq(uops[u], "==")) continue;
     int defcls = -1;
-    int mi = user_op_arm_scope(c, k, uops[u], bcase != NULL, str_reopen, &defcls);
+    int mi = user_op_arm_scope(c, k, uops[u], bcase != NULL, str_reopen && sp_streq(uops[u], "<<"), &defcls);
     if (mi < 0) continue;
     Scope *m = &c->scopes[mi];
     const char *dcn = c->classes[defcls].c_name;
@@ -21483,9 +21557,9 @@ static void emit_user_op_dispatch(Compiler *c, Buf *b, const char *fname, const 
     else if (!c->classes[k].instantiated) continue;
     int any = 0;
     for (int u = 0; uops[u] && !any; u++) {
-      if (str_reopen && !sp_streq(uops[u], "<<")) continue;
+      if (str_reopen && !sp_streq(uops[u], "<<") && !sp_streq(uops[u], "==")) continue;
       if (prim && !sp_streq(uops[u], "==")) continue;
-      if (user_op_arm_scope(c, k, uops[u], bcase != NULL, str_reopen, NULL) >= 0) any = 1;
+      if (user_op_arm_scope(c, k, uops[u], bcase != NULL, str_reopen && sp_streq(uops[u], "<<"), NULL) >= 0) any = 1;
     }
     if (!any && derive_eq && !bcase && user_op_derive_eq_scope(c, k, NULL, NULL, NULL) >= 0) any = 1;
     /* a comparison the class has none of its own of reaches Object's */
@@ -22373,6 +22447,7 @@ static void emit_regex_section(Compiler *c, Buf *b) {
   }
   if (prog_has_cls_user_display(c, "to_s")) buf_puts(b, "  sp_class_user_to_s_fn = sp_class_user_to_s;\n");
   if (prog_has_cls_user_display(c, "inspect")) buf_puts(b, "  sp_class_user_inspect_fn = sp_class_user_inspect;\n");
+  if (prog_has_cls_user_display(c, "to_str")) buf_puts(b, "  sp_class_user_to_str_fn = sp_class_user_to_str;\n");
   if (cplan_builtin_inspect_hook(c, CORE_ARRAY) >= 0) buf_puts(b, "  sp_array_user_inspect_fn = sp_array_user_inspect;\n");
   if (cplan_builtin_inspect_hook(c, CORE_STRING) >= 0) buf_puts(b, "  sp_str_user_inspect_fn = sp_str_user_inspect;\n");
   if (cplan_builtin_inspect_hook(c, CORE_HASH) >= 0) buf_puts(b, "  sp_hash_user_inspect_fn = sp_hash_user_inspect;\n");
@@ -22666,6 +22741,48 @@ static char *build_symbol_map_json(Compiler *c) {
    element/key/value accessors; the boxed `poly` family and anything
    unrecognized degrade to `untyped`. */
 static int rbs_class_path_ok(const char *rn);
+/* Does the program build an Integer Range whose end is a Float (`1..2.5`,
+   `1..Float::INFINITY`, a `Range.new(1, x)` whose x may be one)? Such a
+   Range keeps the Integer representation, so its type is the Integer
+   Range's, and an end read where the literal is out of sight (through a
+   parameter, an ivar) is typed Integer while CRuby answers the Float
+   (Spinel raises NotImplementedError there). Asked once. */
+static int g_rbs_range_fend = -1;
+static int rbs_range_float_end(Compiler *c) {
+  if (g_rbs_range_fend >= 0) return g_rbs_range_fend;
+  const NodeTable *nt = c->nt;
+  g_rbs_range_fend = 0;
+  NT_FOREACH_KIND(nt, NK_RangeNode, id) {
+    int hi = nt_ref(nt, id, "right");
+    if (comp_ntype(c, id) == TY_RANGE && hi >= 0 && comp_ntype(c, hi) == TY_FLOAT) return g_rbs_range_fend = 1;
+  }
+  NT_FOREACH_KIND(nt, NK_CallNode, id) {
+    const char *nm = nt_str(nt, id, "name");
+    int an; const int *av = nt_call_args(nt, id, &an);
+    if (comp_ntype(c, id) == TY_RANGE && nm && sp_streq(nm, "new") && an >= 2 &&
+        (comp_ntype(c, av[1]) == TY_FLOAT || comp_ntype(c, av[1]) == TY_POLY))
+      return g_rbs_range_fend = 1;
+  }
+  return 0;
+}
+/* Does method s answer a value it read from such a Range's end: an end,
+   last, max or minmax of an Integer Range typed Integer, not the Float a
+   literal in sight gives it? Its return is then untyped. */
+static int rbs_reads_range_end(Compiler *c, const Scope *s) {
+  const NodeTable *nt = c->nt;
+  if (!rbs_range_float_end(c)) return 0;
+  NT_FOREACH_KIND(nt, NK_CallNode, id) {
+    const char *nm = nt_str(nt, id, "name");
+    int r = nt_ref(nt, id, "receiver"), an;
+    nt_call_args(nt, id, &an);
+    if (!nm || r < 0 || an != 0 || comp_ntype(c, r) != TY_RANGE || comp_ntype(c, id) == TY_FLOAT) continue;
+    if ((sp_streq(nm, "end") || sp_streq(nm, "last") || sp_streq(nm, "max") || sp_streq(nm, "minmax")) &&
+        comp_scope_of(c, id) == s)
+      return 1;
+  }
+  return 0;
+}
+
 static void ty_to_rbs_into(Compiler *c, TyKind t, Buf *b) {
   if (ty_is_object(t)) {
     int cid = ty_object_class(t);
@@ -22699,7 +22816,7 @@ static void ty_to_rbs_into(Compiler *c, TyKind t, Buf *b) {
     case TY_BOOL:                  buf_puts(b, "bool"); break;
     case TY_NIL:                   buf_puts(b, "nil"); break;
     case TY_VOID:                  buf_puts(b, "void"); break;
-    case TY_RANGE:                 buf_puts(b, "Range[Integer]"); break;
+    case TY_RANGE:                 buf_puts(b, rbs_range_float_end(c) ? "Range[Integer | Float]" : "Range[Integer]"); break;
     case TY_FLOAT_RANGE:           buf_puts(b, "Range[Float]"); break;
     case TY_STR_RANGE:             buf_puts(b, "Range[String]"); break;
     case TY_TIME_RANGE:            buf_puts(b, "Range[Time]"); break;
@@ -22743,39 +22860,25 @@ static int ret_slot_widened(const Scope *s) {
    whether any slot widened to untyped. */
 static int types_json_nullable(Compiler *c, int id, TyKind t, const LocalVar *slot, int *nullable);
 static int types_json_return_nullable(Compiler *c, const Scope *s, int *nullable);
-static int rbs_method_type_into(Compiler *c, Buf *b, Scope *s) {
+/* Append the type of s's parameter i (its return, everything after `->`,
+   when i < 0), without the parameter's `?`, `*` or name. Answers whether
+   the slot widened to untyped. */
+static int rbs_slot_into(Compiler *c, Buf *b, Scope *s, int i) {
   int degraded = 0, nullable = 0;
-  buf_puts(b, "(");
-  int j = 0;
-  for (int i = 0; i < s->nparams; i++) {
+  if (i >= 0) {
     LocalVar *p = scope_local(s, s->pnames[i]);
     TyKind pt = (p && p->type != TY_UNKNOWN) ? p->type : TY_POLY;
     if (ty_degraded(pt)) degraded = 1;
-    if (j > 0) buf_puts(b, ", ");
     /* RBS types a rest by its element and a keyword rest by its value */
-    if (i == s->rest_idx) {
-      buf_puts(b, "*");
-      pt = ty_is_array(pt) ? ty_array_elem(pt) : TY_POLY;
-    }
-    else if (i == s->kwrest_idx) {
-      buf_puts(b, "**");
-      pt = ty_is_hash(pt) ? ty_hash_val(pt) : TY_POLY;
-    }
-    else {
-      if (s->pdefault && s->pdefault[i] >= 0) buf_puts(b, "?");
-      if (callee_param_is_declared_kwarg(c, s, s->pnames[i])) buf_printf(b, "%s: ", s->pnames[i]);
-    }
+    if (i == s->rest_idx) pt = ty_is_array(pt) ? ty_array_elem(pt) : TY_POLY;
+    else if (i == s->kwrest_idx) pt = ty_is_hash(pt) ? ty_hash_val(pt) : TY_POLY;
     ty_to_rbs_into(c, pt, b);
     /* a slot that may hold nil, as --emit-types' "nullable" says (a rest's
        is the Array's, not its element's) */
     if (p && i != s->rest_idx && i != s->kwrest_idx &&
         types_json_nullable(c, -1, pt, p, &nullable) && nullable) buf_puts(b, "?");
-    j++;
+    return degraded;
   }
-  buf_puts(b, ")");
-  /* the block's types are per call site, not one slot */
-  if (s->yields || s->blk_param) buf_puts(b, " ?{ (*untyped) -> untyped }");
-  buf_puts(b, " -> ");
   /* a yielding method called without a block answers another value
      (ret_noblock: the Enumerator of `return to_enum unless block_given?`,
      or of a builtin iterator given the method's own block), which the
@@ -22786,13 +22889,14 @@ static int rbs_method_type_into(Compiler *c, Buf *b, Scope *s) {
   if (scope_is_initialize(s)) {
     buf_puts(b, "void");
   }
-  else if (two && ty_is_unknown_or_void(s->ret)) {
+  else if ((two && ty_is_unknown_or_void(s->ret)) || rbs_reads_range_end(c, s)) {
     buf_puts(b, "untyped");
   }
   else if (ty_is_unknown_or_void(s->ret)) {
     buf_puts(b, "void");
   }
   else {
+    size_t at = b->len;
     if (two) buf_puts(b, "(");
     ty_to_rbs_into(c, s->ret, b);
     /* a value that may be nil (`a.index(x)`), as --emit-types'
@@ -22800,13 +22904,58 @@ static int rbs_method_type_into(Compiler *c, Buf *b, Scope *s) {
     if (types_json_return_nullable(c, s, &nullable) && nullable) buf_puts(b, "?");
     if (ret_slot_widened(s)) degraded = 1;
     if (two) {
+      size_t mid = b->len;
       buf_puts(b, " | ");
       if (nb == TY_ENUMERATOR) buf_puts(b, "Enumerator[untyped, untyped]");
       else ty_to_rbs_into(c, nb, b);
-      buf_puts(b, ")");
+      /* two kinds RBS spells alike (an Enumerator and a boxed value are
+         both `untyped`) are one type: written once */
+      if (b->len - mid - 3 == mid - at - 1 && !memcmp(b->p + at + 1, b->p + mid + 3, mid - at - 1)) {
+        buf_erase(b, mid, b->len - mid);
+        buf_erase(b, at, 1);
+      }
+      else buf_puts(b, ")");
     }
   }
   return degraded;
+}
+/* Append slot i of s, or untyped where a scope of like (the other bodies
+   one def runs as) types it otherwise. */
+static int rbs_slot_join_into(Compiler *c, Buf *b, Scope *s, int i, Scope *const *like, int nlike) {
+  size_t from = b->len;
+  int degraded = rbs_slot_into(c, b, s, i);
+  for (int k = 0; k < nlike; k++) {
+    Buf o; memset(&o, 0, sizeof o);
+    degraded |= rbs_slot_into(c, &o, like[k], i);
+    int same = o.p && sp_streq(o.p, b->p + from);
+    free(o.p);
+    if (!same) { b->len = from; b->p[from] = '\0'; buf_puts(b, "untyped"); return 0; }
+  }
+  return degraded;
+}
+/* The method type of s joined with like's, slot by slot. */
+static int rbs_method_type_join_into(Compiler *c, Buf *b, Scope *s, Scope *const *like, int nlike) {
+  int degraded = 0;
+  buf_puts(b, "(");
+  for (int i = 0; i < s->nparams; i++) {
+    if (i > 0) buf_puts(b, ", ");
+    if (i == s->rest_idx) buf_puts(b, "*");
+    else if (i == s->kwrest_idx) buf_puts(b, "**");
+    else {
+      if (s->pdefault && s->pdefault[i] >= 0) buf_puts(b, "?");
+      if (callee_param_is_declared_kwarg(c, s, s->pnames[i])) buf_printf(b, "%s: ", s->pnames[i]);
+    }
+    degraded |= rbs_slot_join_into(c, b, s, i, like, nlike);
+  }
+  buf_puts(b, ")");
+  /* the block's types are per call site, not one slot */
+  if (s->yields || s->blk_param) buf_puts(b, " ?{ (*untyped) -> untyped }");
+  buf_puts(b, " -> ");
+  degraded |= rbs_slot_join_into(c, b, s, -1, like, nlike);
+  return degraded;
+}
+static int rbs_method_type_into(Compiler *c, Buf *b, Scope *s) {
+  return rbs_method_type_join_into(c, b, s, NULL, 0);
 }
 /* Is rn a constant path RBS can spell (`A::Item`): each segment a capital
    letter and then letters, digits or underscores? A class the compiler makes
@@ -22857,11 +23006,82 @@ static int rbs_internal_name(Compiler *c, int si) {
     if (strncmp(name, pre[i], strlen(pre[i])) == 0) return comp_scope_is_prelude(c, si);
   return 0;
 }
+/* Is name UTF-8? An RBS file is, but a name keeps the bytes of its source,
+   and a source with a magic comment (`# encoding: Shift_JIS`) need not be:
+   `値段` is 0x92 0x6C 0x92 0x69 there, which neither rbs nor --rbs reads. */
+static int rbs_name_utf8(const char *name) {
+  for (const unsigned char *p = (const unsigned char *)name; *p; ) {
+    int n = *p < 0x80 ? 1 : (*p >= 0xC2 && *p <= 0xDF) ? 2 : (*p >= 0xE0 && *p <= 0xEF) ? 3 : (*p >= 0xF0 && *p <= 0xF4) ? 4 : 0;
+    if (!n) return 0;
+    for (int i = 1; i < n; i++) if ((p[i] & 0xC0) != 0x80) return 0;
+    if ((p[0] == 0xE0 && p[1] < 0xA0) || (p[0] == 0xED && p[1] >= 0xA0) ||
+        (p[0] == 0xF0 && p[1] < 0x90) || (p[0] == 0xF4 && p[1] >= 0x90)) return 0;
+    p += n;
+  }
+  return 1;
+}
 /* A method --emit-rbs leaves out: one the compiler made for itself, by its
    prefix or as name_is_synth_method knows it (`each#pf`, `__inc 0 say`,
-   `__noarg to_s`, `__to_enum_each`, `kind#__cond1`). */
+   `__noarg to_s`, `__to_enum_each`, `kind#__cond1`), and one whose name or a
+   keyword's is not UTF-8, which an RBS file cannot hold. */
 static int rbs_left_out(Compiler *c, int si) {
-  return rbs_internal_name(c, si) || name_is_synth_method(c, c->scopes[si].name);
+  Scope *s = &c->scopes[si];
+  if (rbs_internal_name(c, si) || name_is_synth_method(c, s->name) || !rbs_name_utf8(s->name)) return 1;
+  for (int i = 0; i < s->nparams; i++)
+    if (s->pnames[i] && !rbs_name_utf8(s->pnames[i]) && callee_param_is_declared_kwarg(c, s, s->pnames[i])) return 1;
+  return 0;
+}
+/* Per file of the load graph, 1 when it is the program's own: the entry, and
+   a file a file of the program's loads, unless `require` found it in lib/,
+   builtins/ or a package (nt_file_tier; a `-I` root's file is the
+   project's). A file a package's file loads by require_relative
+   (packages/date/date/core.rb) is the package's. NULL until
+   build_rbs_text marks them. */
+static unsigned char *g_rbs_prog_file;
+static int g_rbs_prog_nfile;
+static void rbs_mark_program_files(Compiler *c) {
+  const NodeTable *nt = c->nt;
+  int nf = nt_nroots(nt);
+  g_rbs_prog_nfile = nf;
+  g_rbs_prog_file = sp_xcalloc((size_t)nf, 1);
+  g_rbs_prog_file[0] = 1;
+  for (int changed = 1; changed; ) {
+    changed = 0;
+    NT_FOREACH_KIND(nt, NK_LoadNode, ld) {
+      long long sf = nt_int(nt, ld, "node_src_file", -1);
+      int from = (int)(sf >= 0 ? sf : nt_int(nt, ld, "node_file", 0));
+      if (from < 0 || from >= nf || !g_rbs_prog_file[from]) continue;
+      int nc = prog_load_ncand(nt, ld);
+      for (int k = -1; k < nc; k++) {
+        int to = k < 0 ? (int)nt_int(nt, ld, "target_file", -1) : prog_load_cand(nt, ld, k);
+        if (to <= 0 || to >= nf || g_rbs_prog_file[to]) continue;
+        int tier = nt_file_tier(nt, to);
+        if (tier != SP_LIB_NONE && tier != SP_LIB_ROOT) continue;
+        g_rbs_prog_file[to] = 1;
+        changed = 1;
+      }
+    }
+  }
+}
+/* Is node `id` of the program's own source: in a file of the program's
+   (rbs_mark_program_files), not the builtins/ prelude a parser splice stamps
+   (node_bi)? Spinel's own Ruby (`Process.detach`, Set, Date) is no class or
+   method of the program, and core RBS already declares the half of it Ruby
+   has. */
+static int rbs_node_of_program(Compiler *c, int id) {
+  if (id < 0 || nt_int(c->nt, id, "node_bi", 0)) return 0;
+  long long sf = nt_int(c->nt, id, "node_src_file", -1);
+  int f = (int)(sf >= 0 ? sf : nt_int(c->nt, id, "node_file", 0));
+  return f >= 0 && f < g_rbs_prog_nfile && g_rbs_prog_file[f];
+}
+/* Does class ci have a method --emit-rbs writes (rbs_class_methods)? */
+static int rbs_class_has_method(Compiler *c, int ci) {
+  for (int si = 1; si < c->nscopes; si++) {
+    Scope *s = &c->scopes[si];
+    if (s->class_id == ci && s->name && *s->name && s->shadow != SHADOW_PREP &&
+        !rbs_left_out(c, si) && rbs_node_of_program(c, s->def_node)) return 1;
+  }
+  return 0;
 }
 /* Does name hold a byte past ASCII (`café`)? The RBS lexer spells an
    identifier in ASCII letters only, so such a method name is written quoted,
@@ -22898,6 +23118,29 @@ static int rbs_line_has_overload(const char *line, const char *ty) {
         (!q[n] || strncmp(q + n, " | ", 3) == 0)) return 1;
   return 0;
 }
+/* The type of s as it runs. A module's instance method runs as the copies
+   the classes it is mixed into hold (a Scope of each, sharing the def node),
+   which a call on an includer reaches: its own body, typed alone, runs only
+   as a module_function, so the module declares what holds for each copy,
+   untyped where they type a slot apart. A module's own copy (a module
+   including another) is typed alone too and is left out. */
+static int rbs_runs_type_into(Compiler *c, Buf *b, Scope *s) {
+  if (s->is_cmethod || s->class_id < 0 || s->def_node < 0 || !comp_class_is_module(c, &c->classes[s->class_id]))
+    return rbs_method_type_into(c, b, s);
+  Scope **runs = sp_xcalloc((size_t)c->nscopes + 1, sizeof *runs);
+  int n = 0;
+  if (s->is_module_function) runs[n++] = s;
+  for (int sj = 1; sj < c->nscopes; sj++) {
+    Scope *t = &c->scopes[sj];
+    if (t == s || t->def_node != s->def_node || t->is_proc_form ||
+        (!t->is_include_copy && !t->is_extend_copy && !t->is_prepend_copy && !t->origin_module_ci) ||
+        (!t->is_cmethod && t->class_id >= 0 && comp_class_is_module(c, &c->classes[t->class_id]))) continue;
+    runs[n++] = t;
+  }
+  int degraded = n ? rbs_method_type_join_into(c, b, runs[0], runs + 1, n - 1) : rbs_method_type_into(c, b, s);
+  free(runs);
+  return degraded;
+}
 /* One `def` line for scope s and every other version of the same method (a
    def the program runs again: the same class, side and name), joined as
    RBS overloads, `(Integer) -> Integer | (Symbol, Symbol) -> String`: a
@@ -22907,14 +23150,14 @@ static int rbs_line_has_overload(const char *line, const char *ty) {
 static void rbs_method_line(Compiler *c, Buf *b, const char *defprefix, Scope *s, char *done, int obj_ci) {
   buf_printf(b, "  %s: ", defprefix);
   size_t from = b->len;
-  int degraded = rbs_method_type_into(c, b, s);
+  int degraded = rbs_runs_type_into(c, b, s);
   int own = s->class_id < 0 ? obj_ci : s->class_id;
   for (int sj = 1; done && sj < c->nscopes; sj++) {
     Scope *t = &c->scopes[sj];
     if (done[sj] || (t->class_id < 0 ? obj_ci : t->class_id) != own || !!t->is_cmethod != !!s->is_cmethod ||
         !t->name || !sp_streq(t->name, s->name) || t->shadow == SHADOW_PREP) continue;
     Buf one; memset(&one, 0, sizeof one);
-    int d = rbs_method_type_into(c, &one, t);
+    int d = rbs_runs_type_into(c, &one, t);
     done[sj] = 1;
     /* a version of the same shape as one this line already has adds
        nothing; another method's line of that shape is no reason to drop it */
@@ -22931,7 +23174,8 @@ static void rbs_class_methods(Compiler *c, Buf *b, int ci, int cmeth, char *done
   for (int si = 1; si < c->nscopes; si++) {
     Scope *s = &c->scopes[si];
     if (s->class_id != ci || !!s->is_cmethod != !!cmeth || done[si]) continue;
-    if (!s->name || !*s->name || s->shadow == SHADOW_PREP || rbs_left_out(c, si)) continue;
+    if (!s->name || !*s->name || s->shadow == SHADOW_PREP || rbs_left_out(c, si) ||
+        !rbs_node_of_program(c, s->def_node)) continue;
     done[si] = 1;
     Buf pre; memset(&pre, 0, sizeof pre);
     rbs_def_prefix(&pre, cmeth, s->name);
@@ -22944,7 +23188,7 @@ static void rbs_class_methods(Compiler *c, Buf *b, int ci, int cmeth, char *done
 static void rbs_top_methods(Compiler *c, Buf *b, char *done, int obj_ci) {
   for (int si = 1; si < c->nscopes; si++) {
     Scope *s = &c->scopes[si];
-    if (s->class_id < 0 && s->name && *s->name && !rbs_left_out(c, si) && !done[si]) {
+    if (s->class_id < 0 && s->name && *s->name && !rbs_left_out(c, si) && rbs_node_of_program(c, s->def_node) && !done[si]) {
       done[si] = 1;
       Buf pre; memset(&pre, 0, sizeof pre);
       rbs_def_prefix(&pre, 0, s->name);
@@ -22958,10 +23202,14 @@ static void rbs_top_methods(Compiler *c, Buf *b, char *done, int obj_ci) {
    top-level methods wrapped in `class Object`, then a `class` block per user
    class with its ivars and instance/singleton methods. A program that
    reopens Object (or Kernel, whose defs Object holds) gets one `class
-   Object` block, with its top-level methods in it. */
+   Object` block, with its top-level methods in it. The first line names
+   the file as this dump, which spin reads to leave it out of a project's
+   seeds (tools/spin.rb SPINEL_RBS_BANNER). */
 static char *build_rbs_text(Compiler *c) {
   Buf b; memset(&b, 0, sizeof b);
+  buf_puts(&b, "# Generated by spinel --emit-rbs\n\n");
   char *done = sp_xcalloc((size_t)c->nscopes + 1, 1);
+  rbs_mark_program_files(c);
   int obj_ci = -1;
   for (int ci = 0; ci < c->nclasses && obj_ci < 0; ci++)
     if (c->classes[ci].name && sp_streq(c->classes[ci].name, "Object") && singleton_visible_ci(c, ci) == ci) obj_ci = ci;
@@ -22969,7 +23217,7 @@ static char *build_rbs_text(Compiler *c) {
     int has_top = 0;
     for (int si = 1; si < c->nscopes; si++) {
       Scope *s = &c->scopes[si];
-      if (s->class_id < 0 && s->name && *s->name && !rbs_left_out(c, si)) { has_top = 1; break; }
+      if (s->class_id < 0 && s->name && *s->name && !rbs_left_out(c, si) && rbs_node_of_program(c, s->def_node)) { has_top = 1; break; }
     }
     if (has_top) {
       buf_puts(&b, "class Object\n");
@@ -22980,9 +23228,6 @@ static char *build_rbs_text(Compiler *c) {
   for (int ci = 0; ci < c->nclasses; ci++) {
     ClassInfo *cls = &c->classes[ci];
     if (!cls->name || !*cls->name) continue;
-    /* Skip the Spinel-injected Method class so the .rbs reflects only the
-       user's program (matches the legacy filter). */
-    if (sp_streq(cls->name, "Method")) continue;
     /* the class's Ruby path (class_ruby_name): the internal name spells
        its nesting with underscores, and a leaf two modules share
        (`A::Item`, `B::Item`) is keyed apart, which read back as A::::Item */
@@ -22998,6 +23243,11 @@ static char *build_rbs_text(Compiler *c) {
         ci == c->sg_parked - 1 || ci == comp_core_class(c, CORE_CLASS_REOPEN)) continue;
     const char *rn = class_ruby_name(c, ci);
     if (!rbs_class_path_ok(rn)) continue;
+    /* a class Spinel's own Ruby defines is the program's where the program
+       opens it, or reopens it with a method of its own; its ivars are
+       Spinel's */
+    int own = rbs_node_of_program(c, cls->def_node);
+    if (!own && !rbs_class_has_method(c, ci)) continue;
     int is_mod = comp_class_is_module(c, cls);
     const char *tps = rbs_core_type_params(rn);
     buf_printf(&b, "%s %s%s", is_mod ? "module" : "class", rn, tps ? tps : "");
@@ -23035,7 +23285,7 @@ static char *build_rbs_text(Compiler *c) {
     /* an instance's ivar is `@x`, the class object's own (one the class
        body sets) `self.@x`, and a name the program uses on both sides is
        both */
-    for (int k = 0; k < cls->nivars; k++) {
+    for (int k = 0; own && k < cls->nivars; k++) {
       const char *iv = cls->ivars[k];
       if (!iv || !*iv || rbs_name_non_ascii(iv)) continue;
       for (int side = IVS_INST; side <= IVS_CLASS; side++) {
@@ -23075,6 +23325,8 @@ static char *build_rbs_text(Compiler *c) {
     buf_puts(&b, "end\n\n");
   }
   free(done);
+  free(g_rbs_prog_file);
+  g_rbs_prog_file = NULL;
   return b.p ? b.p : sp_xstrdup("");
 }
 
@@ -28391,6 +28643,7 @@ static void emit_class_name_rt(Compiler *c, Buf *b) {
        main's body, installed through the runtime's hook) */
     if (prog_has_cls_user_display(c, "to_s")) buf_puts(b, "static sp_RbVal sp_class_user_to_s(sp_Class c, int *found);\n");
     if (prog_has_cls_user_display(c, "inspect")) buf_puts(b, "static sp_RbVal sp_class_user_inspect(sp_Class c, int *found);\n");
+    if (prog_has_cls_user_display(c, "to_str")) buf_puts(b, "static sp_RbVal sp_class_user_to_str(sp_Class c, int *found);\n");
     if (cls_user_name_hook(c)) buf_puts(b, "static sp_RbVal sp_class_user_name(sp_Class c, int *found);\n");
     if (prog_has_cls_user_display(c, "to_s"))
       buf_puts(b, "static const char *sp_class_to_s_disp(sp_Class c){return sp_class_val_user(sp_box_class(c),sp_class_user_to_s_fn);}\n\n");
@@ -28591,10 +28844,10 @@ static void emit_cls_user_display_hooks(Compiler *c, Buf *b) {
                               ? "static const char *sp_hash_user_inspect(sp_RbVal v){return sp_strbuf_read(%s(v));}\n"
                               : "static const char *sp_hash_user_inspect(sp_RbVal v){return %s(v);}\n",
                            mc_method(c, &c->scopes[hmi]));
-  static const char *const nms[] = { "to_s", "inspect", "name" };
-  for (int q = 0; q < 3; q++) {
-    if (q < 2 ? !prog_has_cls_user_display(c, nms[q]) : !cls_user_name_hook(c)) continue;
-    buf_printf(b, "static sp_RbVal sp_class_user_%s%s(sp_Class c, int *found){*found=1;switch(", nms[q], q < 2 ? "" : "_run");
+  static const char *const nms[] = { "to_s", "inspect", "to_str", "name" };
+  for (int q = 0; q < 4; q++) {
+    if (q < 3 ? !prog_has_cls_user_display(c, nms[q]) : !cls_user_name_hook(c)) continue;
+    buf_printf(b, "static sp_RbVal sp_class_user_%s%s(sp_Class c, int *found){*found=1;switch(", nms[q], q < 3 ? "" : "_run");
     emit_class_value_key(c, -1, "c", b); buf_puts(b, "){");
     for (int k = 0; k < c->nclasses; k++) {
       int mi = cls_user_display_mi(c, -1, k, nms[q]);
@@ -29412,7 +29665,8 @@ int prim_reopened_eq(Compiler *c, TyKind rt, int id) {
     if (!kn || !is_builtin_reopen(kn)) continue;
     int prim = sp_streq(kn, "Integer") || sp_streq(kn, "Float") || sp_streq(kn, "Symbol") || sp_streq(kn, "NilClass") ||
                sp_streq(kn, "TrueClass") || sp_streq(kn, "FalseClass");
-    int hit = rt == TY_POLY ? prim : want ? sp_streq(kn, want) : (rt == TY_BOOL && (sp_streq(kn, "TrueClass") || sp_streq(kn, "FalseClass")));
+    int strc = is_string_class_name(kn);
+    int hit = rt == TY_POLY ? (prim || strc) : rt == TY_STRING ? strc : want ? sp_streq(kn, want) : (rt == TY_BOOL && (sp_streq(kn, "TrueClass") || sp_streq(kn, "FalseClass")));
     if (hit && user_op_arm_scope(c, k, "==", 1, 0, NULL) >= 0 && (id < 0 || call_target(c, id, k, "!=", 0, NULL) < 0)) { found = 1; break; }
   }
   mtab_leave(c);
@@ -29423,7 +29677,7 @@ static int class_has_user_binop(Compiler *c, int k) {
      its operators reach boxed values through the table too */
   const char *kn = c->classes[k].name;
   if (kn && is_builtin_reopen(kn) && is_string_class_name(kn))
-    return user_op_arm_scope(c, k, "<<", 1, 1, NULL) >= 0;
+    return user_op_arm_scope(c, k, "<<", 1, 1, NULL) >= 0 || user_op_arm_scope(c, k, "==", 1, 0, NULL) >= 0;
   /* (a primitive's reopened == is reached by sp_poly_eq_value under its SP_PRIM_CID) */
   if (kn && is_builtin_reopen(kn) &&
       (sp_streq(kn, "Integer") || sp_streq(kn, "Float") || sp_streq(kn, "Symbol") || sp_streq(kn, "NilClass") ||
@@ -30180,11 +30434,11 @@ char *codegen_program(const NodeTable *nt) {
   /* gsub / sub / scan record their last match only for a program that reads
      it (g_reads_match_regs) */
   if (g_reads_match_regs) buf_puts(body, "    sp_re_track_last = 1;\n");
-  /* The ARGV copy loop only matters if the program reads ARGV / ARGF / $*. */
+  /* ARGV / ARGF / $*: the copy loop, and ARGV built from it here, so a read beside an allocating operand allocates nothing (`ARGV << s`) */
   if (g_uses_argv)
     /* (one String representation: the runtime keeps ARGV's and $0's Strings,
        so a slot that takes one copies it, sp_str_retained) */
-    buf_puts(body, "    { int argc = _sp_main_argc; char **argv = _sp_main_argv; sp_argv.len = argc - 1; sp_argv.data = (const char**)malloc(sizeof(const char*) * (size_t)(argc > 1 ? argc - 1 : 1)); for (int _ai = 0; _ai < argc - 1; _ai++) sp_argv.data[_ai] = sp_str_retained(sp_str_dup_external(argv[_ai + 1])); }\n");
+    buf_printf(body, "    { int argc = _sp_main_argc; char **argv = _sp_main_argv; sp_argv.len = argc - 1; sp_argv.data = (const char**)malloc(sizeof(const char*) * (size_t)(argc > 1 ? argc - 1 : 1)); for (int _ai = 0; _ai < argc - 1; _ai++) sp_argv.data[_ai] = sp_str_retained(sp_str_dup_external(argv[_ai + 1])); }\n    %s();\n", c->argv_type == TY_POLY_ARRAY ? "sp_get_ARGV_poly" : "sp_get_ARGV");
   if (g_uses_program_name)
     /* argv[0] lives in the process's argument block, not the string heap, so it
      carries no marker byte -- and `$0` is an ordinary Ruby String the caller

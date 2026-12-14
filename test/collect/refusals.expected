@@ -282,6 +282,10 @@ spinel: 1 refusal, nothing written
 == test/reject/attr_loop_undone_ivar.rb [promote] rc=1
 spinel: test/reject/attr_loop_undone_ivar.rb:10: attr_accessor with a non-literal name is not supported; use literal Symbols or Strings (see docs/limitations.md)
 spinel: 1 refusal, nothing written
+== test/reject/attr_reader_in_extended_module_method_subclass_super.rb [default] rc=1
+spinel: test/reject/attr_reader_in_extended_module_method_subclass_super.rb:8: Module#attr_reader in a method body is not supported where a subclass's method of the name calls super: the method it defines would be found before that body runs (see docs/limitations.md)
+== test/reject/attr_reader_in_extended_module_method_subclass_super.rb [promote] rc=1
+spinel: test/reject/attr_reader_in_extended_module_method_subclass_super.rb:8: Module#attr_reader in a method body is not supported where a subclass's method of the name calls super: the method it defines would be found before that body runs (see docs/limitations.md)
 == test/reject/attr_splat_in_singleton_class.rb [default] rc=1
 spinel: test/reject/attr_splat_in_singleton_class.rb:5: attr_accessor with a splat of anything but a constant Array literal of Symbols or Strings (written once, ahead of the call, and never changed) is not supported; name the attributes (see docs/limitations.md)
 spinel: 1 refusal, nothing written
@@ -2097,9 +2101,9 @@ spinel: test/reject/feature_hook_class_eval_self_include.rb:6: a mixin hook that
 == test/reject/feature_hook_class_eval_self_include.rb [promote] rc=1
 spinel: test/reject/feature_hook_class_eval_self_include.rb:6: a mixin hook that mixes its module into a class it defines again, which may not end (CRuby raises SystemStackError when it does not end)
 == test/reject/feature_hook_included_self_include.rb [default] rc=1
-spinel: test/reject/feature_hook_included_self_include.rb:5: a mixin hook that mixes its module into a class it defines again, which may not end (CRuby raises SystemStackError when it does not end)
+spinel: test/reject/feature_hook_included_self_include.rb:5: recursive mixin hook
 == test/reject/feature_hook_included_self_include.rb [promote] rc=1
-spinel: test/reject/feature_hook_included_self_include.rb:5: a mixin hook that mixes its module into a class it defines again, which may not end (CRuby raises SystemStackError when it does not end)
+spinel: test/reject/feature_hook_included_self_include.rb:5: recursive mixin hook
 == test/reject/ffi_lib_runtime_candidate.rb [default] rc=1
 spinel: test/reject/ffi_lib_runtime_candidate.rb:8: `ffi_lib` expects a compile-time string (a literal, adjacent literals, String#+, __dir__, or File.expand_path of those), or an Array of them
 == test/reject/ffi_lib_runtime_candidate.rb [promote] rc=1
@@ -2432,10 +2436,6 @@ spinel: 1 refusal, nothing written
 == test/reject/macro_private_before.rb [promote] rc=1
 spinel: test/reject/macro_private_before.rb:5: unsupported call: node N (CallNode `module_eval`) recv=-/ty-1 argc=1 arg0ty6
 spinel: 1 refusal, nothing written
-== test/reject/macro_residual_call_keeps_macro.rb [default] rc=1
-spinel: test/reject/macro_residual_call_keeps_macro.rb:12: Module#define_method in a method body is supported only for a method the class does not answer yet, where the load record does not order it against the calls: it is defined from the start, not when that method runs (see docs/limitations.md)
-== test/reject/macro_residual_call_keeps_macro.rb [promote] rc=1
-spinel: test/reject/macro_residual_call_keeps_macro.rb:12: Module#define_method in a method body is supported only for a method the class does not answer yet, where the load record does not order it against the calls: it is defined from the start, not when that method runs (see docs/limitations.md)
 == test/reject/macro_runtime_name_send.rb [default] rc=1
 spinel: test/reject/macro_runtime_name_send.rb:9: unsupported send with a runtime method name (AOT needs a compile-time-known name): node N (CallNode `public_send`) recv=SelfNode/ty48 argc=1 arg0ty6
 == test/reject/macro_runtime_name_send.rb [promote] rc=1
@@ -2776,6 +2776,34 @@ spinel: 1 refusal, nothing written
 == test/reject/recursive_default_reads_block.rb [promote] rc=1
 spinel: test/reject/recursive_default_reads_block.rb:5: unsupported default of `m`'s parameter `y` that calls `m` again with that argument omitted (one reading the caller's block or `super` cannot be moved into a method of its own): node N (ParenthesesNode)
 spinel: 1 refusal, nothing written
+== test/reject/recursive_mixin_extended_hook.rb [default] rc=1
+spinel: test/reject/recursive_mixin_extended_hook.rb:4: recursive mixin hook
+== test/reject/recursive_mixin_extended_hook.rb [promote] rc=1
+spinel: test/reject/recursive_mixin_extended_hook.rb:4: recursive mixin hook
+== test/reject/recursive_mixin_hook_class_eval.rb [default] rc=1
+spinel: test/reject/recursive_mixin_hook_class_eval.rb:4: recursive mixin hook
+== test/reject/recursive_mixin_hook_class_eval.rb [promote] rc=1
+spinel: test/reject/recursive_mixin_hook_class_eval.rb:4: recursive mixin hook
+== test/reject/recursive_mixin_hook_mutual.rb [default] rc=1
+spinel: test/reject/recursive_mixin_hook_mutual.rb:9: recursive mixin hook
+== test/reject/recursive_mixin_hook_mutual.rb [promote] rc=1
+spinel: test/reject/recursive_mixin_hook_mutual.rb:9: recursive mixin hook
+== test/reject/recursive_mixin_hook_nested_module.rb [default] rc=1
+spinel: test/reject/recursive_mixin_hook_nested_module.rb:4: recursive mixin hook
+== test/reject/recursive_mixin_hook_nested_module.rb [promote] rc=1
+spinel: test/reject/recursive_mixin_hook_nested_module.rb:4: recursive mixin hook
+== test/reject/recursive_mixin_hook_send.rb [default] rc=1
+spinel: test/reject/recursive_mixin_hook_send.rb:4: recursive mixin hook
+== test/reject/recursive_mixin_hook_send.rb [promote] rc=1
+spinel: test/reject/recursive_mixin_hook_send.rb:4: recursive mixin hook
+== test/reject/recursive_mixin_included_hook.rb [default] rc=1
+spinel: test/reject/recursive_mixin_included_hook.rb:4: recursive mixin hook
+== test/reject/recursive_mixin_included_hook.rb [promote] rc=1
+spinel: test/reject/recursive_mixin_included_hook.rb:4: recursive mixin hook
+== test/reject/recursive_mixin_prepended_hook.rb [default] rc=1
+spinel: test/reject/recursive_mixin_prepended_hook.rb:4: recursive mixin hook
+== test/reject/recursive_mixin_prepended_hook.rb [promote] rc=1
+spinel: test/reject/recursive_mixin_prepended_hook.rb:4: recursive mixin hook
 == test/reject/redo_unlabeled_iterator.rb [default] rc=1
 spinel: test/reject/redo_unlabeled_iterator.rb:9: redo in this block (its iterator cannot re-run the body)
 spinel: 1 refusal, nothing written

@@ -2035,6 +2035,7 @@ infer-test-2: $(SPINEL) $(SP_RT_LIB)
 	$(SPINEL) test/infer/emit_rbs_reads_back.rb --emit-rbs -o "$$tmp/erb.rbs" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-rbs on emit_rbs_reads_back)"; ok=0; }; \
 	! grep -q '::::' "$$tmp/erb.rbs" && grep -qx 'class A::Item' "$$tmp/erb.rbs" && grep -qx 'class B::Item' "$$tmp/erb.rbs" && ! grep -q 'def __enum' "$$tmp/erb.rbs" && [ "$$(grep -c 'def add:' "$$tmp/erb.rbs")" = 1 ] && grep -q 'self.@origin:' "$$tmp/erb.rbs" || { echo "infer-test: FAIL (--emit-rbs wrote A::::Item or left A::Item out, a helper method, a def per version, or a class object's ivar as an instance's)"; ok=0; }; \
 	grep -q '^module A$$' "$$tmp/erb.rbs" && ! grep -q '^class A$$' "$$tmp/erb.rbs" || { echo "infer-test: FAIL (--emit-rbs declared a module as a class)"; ok=0; }; \
+	$(SPINEL) test/infer/emit_rbs_return_union_once.rb --emit-rbs -o "$$tmp/ero.rbs" >/dev/null 2>&1 && grep -q '^  def run: () ?{ (\*untyped) -> untyped } -> untyped$$' "$$tmp/ero.rbs" || { echo "infer-test: FAIL (--emit-rbs wrote a return of two kinds RBS spells alike as (untyped | untyped))"; cat "$$tmp/ero.rbs"; ok=0; }; \
 	mkdir -p "$$tmp/erbsig" && cp "$$tmp/erb.rbs" "$$tmp/erbsig/" && $(SPINEL) test/infer/emit_rbs_reads_back.rb --rbs "$$tmp/erbsig" -c -o "$$tmp/erb.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (--rbs refused emit_rbs_reads_back's own --emit-rbs)"; ok=0; }; \
 	$(SPINEL) test/infer/emit_rbs_overload_shared_shape.rb --emit-rbs -o "$$tmp/eos.rbs" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-rbs on emit_rbs_overload_shared_shape)"; ok=0; }; \
 	grep -qF 'def f: (Integer) -> String | (Integer) -> Integer' "$$tmp/eos.rbs" || { echo "infer-test: FAIL (--emit-rbs dropped a version of a method whose shape another method has)"; cat "$$tmp/eos.rbs"; ok=0; }; \
@@ -2048,6 +2049,9 @@ infer-test-2: $(SPINEL) $(SP_RT_LIB)
 	$(SPINEL) test/infer/emit_rbs_mixins.rb --emit-rbs -o "$$tmp/emx.rbs" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-rbs on emit_rbs_mixins)"; ok=0; }; \
 	grep -q '^  include Comparable$$' "$$tmp/emx.rbs" && grep -q '^  include Shop::Named$$' "$$tmp/emx.rbs" && grep -q '^  prepend Loud$$' "$$tmp/emx.rbs" && grep -q '^  extend Maker$$' "$$tmp/emx.rbs" && grep -q '^  include Enumerable\[untyped\]$$' "$$tmp/emx.rbs" || { echo "infer-test: FAIL (--emit-rbs left out a module a class includes, prepends or extends)"; cat "$$tmp/emx.rbs"; ok=0; }; \
 	mkdir -p "$$tmp/emxsig" && cp "$$tmp/emx.rbs" "$$tmp/emxsig/" && $(SPINEL) test/infer/emit_rbs_mixins.rb --rbs "$$tmp/emxsig" -c -o "$$tmp/emx.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (--rbs refused emit_rbs_mixins's own --emit-rbs)"; ok=0; }; \
+	$(SPINEL) test/infer/emit_rbs_module_copies.rb --emit-rbs -o "$$tmp/emc.rbs" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-rbs on emit_rbs_module_copies)"; ok=0; }; \
+	grep -q '^  def run: (bool) -> Integer?$$' "$$tmp/emc.rbs" && grep -q '^  def name_of: (Integer) -> untyped$$' "$$tmp/emc.rbs" || { echo "infer-test: FAIL (--emit-rbs declared a module's method with its own body's type, not what its includers' copies run)"; cat "$$tmp/emc.rbs"; ok=0; }; \
+	mkdir -p "$$tmp/emcsig" && cp "$$tmp/emc.rbs" "$$tmp/emcsig/" && $(SPINEL) test/infer/emit_rbs_module_copies.rb --rbs "$$tmp/emcsig" -o "$$tmp/emc" >/dev/null 2>&1 && "$$tmp/emc" | cmp -s - test/infer/emit_rbs_module_copies.rb.expected || { echo "infer-test: FAIL (--rbs read back emit_rbs_module_copies's own --emit-rbs to another answer)"; ok=0; }; \
 	$(SPINEL) test/infer/emit_rbs_attrs.rb --emit-rbs -o "$$tmp/eat.rbs" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-rbs on emit_rbs_attrs)"; ok=0; }; \
 	grep -q '^  attr_accessor x: Integer$$' "$$tmp/eat.rbs" && grep -q '^  attr_reader y: Float$$' "$$tmp/eat.rbs" && grep -q '^  attr_writer tag: String$$' "$$tmp/eat.rbs" && ! grep -q 'attr_reader size' "$$tmp/eat.rbs" || { echo "infer-test: FAIL (--emit-rbs left out an attr, or wrote one the class also defs)"; cat "$$tmp/eat.rbs"; ok=0; }; \
 	mkdir -p "$$tmp/eatsig" && cp "$$tmp/eat.rbs" "$$tmp/eatsig/" && $(SPINEL) test/infer/emit_rbs_attrs.rb --rbs "$$tmp/eatsig" -c -o "$$tmp/eat.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (--rbs refused emit_rbs_attrs's own --emit-rbs)"; ok=0; }; \
@@ -2056,6 +2060,9 @@ infer-test-2: $(SPINEL) $(SP_RT_LIB)
 	grep -q '^  def initialize: (Integer) -> void$$' "$$tmp/erb.rbs" || { echo "infer-test: FAIL (--emit-rbs gave initialize the type of its last expression, not void)"; ok=0; }; \
 	$(SPINEL) test/infer/emit_rbs_program_helper_names.rb --emit-rbs -o "$$tmp/eph.rbs" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-rbs on emit_rbs_program_helper_names)"; ok=0; }; \
 	[ "$$(grep -Ec '^  def __(int|flt|cmp|mon|enum)_' "$$tmp/eph.rbs")" = 6 ] && ! grep -q '__[0-9]' "$$tmp/eph.rbs" || { echo "infer-test: FAIL (--emit-rbs left out a method of the program named like a helper, or declared a helper)"; cat "$$tmp/eph.rbs"; ok=0; }; \
+	mkdir -p "$$tmp/enusig" && $(SPINEL) test/infer/emit_rbs_non_utf8_names.rb --emit-rbs -o "$$tmp/enusig/enu.rbs" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-rbs on emit_rbs_non_utf8_names)"; ok=0; }; \
+	[ "$$(grep -c '^  def ' "$$tmp/enusig/enu.rbs")" = 1 ] && grep -q '^  def count: () -> Integer$$' "$$tmp/enusig/enu.rbs" || { echo "infer-test: FAIL (--emit-rbs wrote a method name that is not UTF-8, or left out one that is)"; cat "$$tmp/enusig/enu.rbs"; ok=0; }; \
+	$(SPINEL) test/infer/emit_rbs_non_utf8_names.rb --rbs "$$tmp/enusig" -o "$$tmp/enu" >/dev/null 2>&1 && "$$tmp/enu" > "$$tmp/enu.out" 2>&1 && cmp -s "$$tmp/enu.out" test/infer/emit_rbs_non_utf8_names.rb.expected || { echo "infer-test: FAIL (--rbs with emit_rbs_non_utf8_names's own --emit-rbs did not run as the program)"; ok=0; }; \
 	$(SPINEL) test/infer/poly_call_refused_arm_answers_nothing.rb --emit-rbs -o "$$tmp/pra.rbs" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-rbs on poly_call_refused_arm_answers_nothing)"; ok=0; }; \
 	grep -q '^  @value: Integer$$' "$$tmp/pra.rbs" || { echo "infer-test: FAIL (a poly call took the return of a method that cannot take its arguments: @value is not Integer)"; ok=0; }; \
 	$(SPINEL) test/infer/emit_rbs_param_kinds.rb --emit-rbs -o "$$tmp/epk.rbs" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-rbs on emit_rbs_param_kinds)"; ok=0; }; \
@@ -2073,16 +2080,25 @@ infer-test-2: $(SPINEL) $(SP_RT_LIB)
 	$(SPINEL) test/infer/emit_rbs_uncalled_methods.rb --emit-rbs -o "$$tmp/eum.rbs" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-rbs on emit_rbs_uncalled_methods)"; ok=0; }; \
 	grep -q '^  def unused_reset: ' "$$tmp/eum.rbs" && grep -q '^  def unused_scale: ' "$$tmp/eum.rbs" && grep -q '^  def unused_helper: ' "$$tmp/eum.rbs" && grep -q '^  def self.unused_build: ' "$$tmp/eum.rbs" || { echo "infer-test: FAIL (--emit-rbs left out a method nothing calls)"; cat "$$tmp/eum.rbs"; ok=0; }; \
 	$(SPINEL) test/infer/emit_rbs_uncalled_methods.rb --emit-types -o "$$tmp/eum.json" >/dev/null 2>&1 && [ "$$(grep -c '"kind":"DefNode"' "$$tmp/eum.json")" = 6 ] || { echo "infer-test: FAIL (--emit-types left out the def of a method nothing calls)"; ok=0; }; \
+	$(SPINEL) test/infer/emit_rbs_range_float_end.rb --emit-rbs -o "$$tmp/erf.rbs" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-rbs on emit_rbs_range_float_end)"; ok=0; }; \
+	grep -q 'def span: (Range\[Integer | Float\]) -> untyped$$' "$$tmp/erf.rbs" && grep -q 'def width: (Range\[Integer | Float\]) -> Integer$$' "$$tmp/erf.rbs" && grep -q '^  @r: Range\[Integer | Float\]$$' "$$tmp/erf.rbs" || { echo "infer-test: FAIL (--emit-rbs wrote a Range with a Float end as Range[Integer], or a value read from its end as Integer)"; cat "$$tmp/erf.rbs"; ok=0; }; \
+	mkdir -p "$$tmp/erfsig" && cp "$$tmp/erf.rbs" "$$tmp/erfsig/" && $(SPINEL) test/infer/emit_rbs_range_float_end.rb --rbs "$$tmp/erfsig" -o "$$tmp/erf" >/dev/null 2>&1 && "$$tmp/erf" | cmp -s - test/infer/emit_rbs_range_float_end.rb.expected || { echo "infer-test: FAIL (--rbs read back emit_rbs_range_float_end's own --emit-rbs to another answer)"; ok=0; }; \
 	for t in emit_rbs_non_ascii_names emit_rbs_blockless_forward emit_rbs_param_kinds emit_rbs_program_helper_names emit_rbs_quoted_names emit_rbs_prepend_copy_name emit_rbs_object_once emit_rbs_generic_reopen emit_rbs_argf emit_rbs_nullable emit_rbs_uncalled_methods rbs_nested_vs_underscore; do \
 	  rm -rf "$$tmp/rtsig" && mkdir -p "$$tmp/rtsig" && $(SPINEL) test/infer/$$t.rb --emit-rbs -o "$$tmp/rtsig/$$t.rbs" >/dev/null 2>&1 && \
 	  $(SPINEL) test/infer/$$t.rb --rbs "$$tmp/rtsig" -o "$$tmp/rt" >/dev/null 2>&1 && "$$tmp/rt" > "$$tmp/rt.out" 2>&1 && cmp -s "$$tmp/rt.out" test/infer/$$t.rb.expected || { echo "infer-test: FAIL (--rbs with $$t's own --emit-rbs did not run as the program)"; ok=0; }; \
 	done; \
 	$(SPINEL) test/infer/emit_types_fields.rb --warn-widen --emit-rbs -o "$$tmp/ww.rbs" 2>&1 >/dev/null | grep -q ': warning: parameter `o` of `dist2`' || { echo "infer-test: FAIL (--warn-widen warns under --emit-rbs too)"; ok=0; }; \
+	rm -rf "$$tmp/psosig" && mkdir -p "$$tmp/psosig" && $(SPINEL) test/infer/emit_rbs_program_source_only.rb --emit-rbs -o "$$tmp/psosig/pso.rbs" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-rbs on emit_rbs_program_source_only)"; ok=0; }; \
+	! grep -Eq '^(module|class) (Process|Thread|Set::)' "$$tmp/psosig/pso.rbs" && [ "$$(awk '/^class Set/,/^end/' "$$tmp/psosig/pso.rbs" | grep -c '^  def ')" = 1 ] && grep -q '^  @x: Integer$$' "$$tmp/psosig/pso.rbs" && grep -q '^  def twice:' "$$tmp/psosig/pso.rbs" || { echo "infer-test: FAIL (--emit-rbs declared a class or method of Spinel's own Ruby as the program's, or left out the program's own)"; cat "$$tmp/psosig/pso.rbs"; ok=0; }; \
+	$(SPINEL) test/infer/emit_rbs_program_source_only.rb --rbs "$$tmp/psosig" -o "$$tmp/pso" >/dev/null 2>&1 && "$$tmp/pso" 2>&1 | cmp -s - test/infer/emit_rbs_program_source_only.rb.expected || { echo "infer-test: FAIL (--rbs with emit_rbs_program_source_only's own --emit-rbs did not run as the program)"; ok=0; }; \
 	grep -q '^spinel: test/infer/emit_types_fields.rb:13:28: note: passed `pts\[0\]` is untyped' "$$tmp/ww.err" && grep -q '^spinel: test/infer/emit_types_fields.rb:12:7: note: from `\[Point.new(1, 2), Point.new(3, 4)\]` is Array\[untyped\] -- born here' "$$tmp/ww.err" || { echo "infer-test: FAIL (--warn-widen: why: an inherited poly is followed to the expression it was born at)"; cat "$$tmp/ww.err"; ok=0; }; \
 	grep -q '^spinel: test/infer/emit_types_fields.rb:15:7: note: passed `"s"` is String, where the slot was Integer (two kinds meet: untyped)' "$$tmp/ww.err" && grep -q '^spinel: test/infer/emit_types_fields.rb:14:7: note: and `1` is Integer' "$$tmp/ww.err" || { echo "infer-test: FAIL (--warn-widen: why: two kinds meeting name both call sites)"; cat "$$tmp/ww.err"; ok=0; }; \
 	grep -q '"param":"a",.*"why":\[{"file":"test/infer/emit_types_fields.rb","line":15,"col":6,"end_line":15,"end_col":9,"role":"passed","rbs":"String","note":", where the slot was Integer (two kinds meet: untyped)"},{"file":"test/infer/emit_types_fields.rb","line":14,"col":6,"end_line":14,"end_col":7,"role":"and","rbs":"Integer"}\]' "$$tmp/et.json" || { echo "infer-test: FAIL (--emit-types: the widening diagnostic carries its why)"; ok=0; }; \
 	$(SPINEL) test/while_mul_keeps_local_kind.rb --warn-widen -c -o "$$tmp/wml.c" 2> "$$tmp/wml.err" >/dev/null || { echo "infer-test: FAIL (compile while_mul_keeps_local_kind)"; cat "$$tmp/wml.err"; ok=0; }; \
 	if grep -q ': warning: ' "$$tmp/wml.err"; then echo "infer-test: FAIL (--warn-widen: a local a while multiplies keeps the kind its writes give it)"; cat "$$tmp/wml.err"; ok=0; fi; \
+	rm -rf "$$tmp/uhsig" && mkdir -p "$$tmp/uhsig" && $(SPINEL) test/infer/rbs_untyped_hash_reads_back.rb --emit-rbs -o "$$tmp/uhsig/uh.rbs" >/dev/null 2>&1 && \
+	  $(SPINEL) test/infer/rbs_untyped_hash_reads_back.rb --rbs "$$tmp/uhsig" -o "$$tmp/uh" >/dev/null 2>&1 && "$$tmp/uh" > "$$tmp/uh.out" 2>&1 && cmp -s "$$tmp/uh.out" test/infer/rbs_untyped_hash_reads_back.rb.expected && \
+	  $(SPINEL) test/infer/rbs_untyped_hash_reads_back.rb --rbs "$$tmp/uhsig" --emit-rbs -o "$$tmp/uh2.rbs" >/dev/null 2>&1 && cmp -s "$$tmp/uhsig/uh.rbs" "$$tmp/uh2.rbs" || { echo "infer-test: FAIL (--rbs read rbs_untyped_hash_reads_back's own Hash[untyped, untyped] as no Hash: refused, or the next --emit-rbs wrote another signature)"; ok=0; }; \
 	for t in warn_widen_inject_answered_natively warn_widen_minmax_answered_natively warn_widen_clamp_unemitted_copy warn_widen_initialize_nil_last warn_widen_mutex_synchronize_value warn_widen_include_in_reopening; do \
 	  $(SPINEL) test/$$t.rb --warn-widen -c -o "$$tmp/wwn.c" 2> "$$tmp/wwn.err" >/dev/null || { echo "infer-test: FAIL (compile $$t)"; cat "$$tmp/wwn.err"; ok=0; }; \
 	  if grep -q ': warning: ' "$$tmp/wwn.err"; then echo "infer-test: FAIL (--warn-widen named a slot the C does not hold: a builtin's body no function or splice has, a void initialize's return, or a hidden method the program did not write; $$t)"; cat "$$tmp/wwn.err"; ok=0; fi; \
@@ -3265,6 +3281,14 @@ FACE_LANDINGS_LIMIT ?= 2.2
 # line was timed until it did, and a time ratio moved with the machine's
 # cores and load (#12183).
 INHERITED_CLASS_CALLS_LIMIT ?= 4.4
+# N `x = begin; k; rescue => e; 0; end` in one scope, every arm binding the
+# same name (test/scale/rescue_shared_name.sh), at N=200 and N=800, by the
+# class structure phase's work: type_rescue_bindings asked at every arm
+# whether an ordinary write reaches the name, over every binding of it and
+# each against every arm, and walked every begin to find a bare arm's own
+# (cubic: 800 arms took seconds, 1600 twenty): 61.43x at 4x the arms, and
+# 4.00x with the answer asked once per name and the begins read once.
+RESCUE_SHARED_NAME_LIMIT ?= 4.4
 # N nested classes, each of a leaf name of its own (test/scale/class_qualification.sh),
 # and ten calls per class, at N=400 and N=800: the work of the nested program
 # less the work of the same program with the classes at the top level, which
@@ -3738,6 +3762,9 @@ scale-test: $(SPINEL_WORK) $(filter packages/ffi/sp_ffi.o,$(BUNDLED_NATIVE_OBJS)
 	gen inherited_class_calls 200 ih2.rb; gen inherited_class_calls 800 ih8.rb; \
 	iha=$$(sws an_class_structure -c -o "$$tmp/ih2.c" "$$tmp/ih2.rb") || { rm -rf "$$tmp"; exit 1; }; \
 	ihb=$$(sws an_class_structure -c -o "$$tmp/ih8.c" "$$tmp/ih8.rb") || { rm -rf "$$tmp"; exit 1; }; \
+	gen rescue_shared_name 200 rsn2.rb; gen rescue_shared_name 800 rsn8.rb; \
+	rsna=$$(sws an_class_structure -c -o "$$tmp/rsn2.c" "$$tmp/rsn2.rb") || { rm -rf "$$tmp"; exit 1; }; \
+	rsnb=$$(sws an_class_structure -c -o "$$tmp/rsn8.c" "$$tmp/rsn8.rb") || { rm -rf "$$tmp"; exit 1; }; \
 	gen missing_method_sites 400 mm4.rb; gen missing_method_sites 800 mm8.rb; \
 	mma=$$(sws desugar_missing_method_calls -c -o "$$tmp/mm4.c" "$$tmp/mm4.rb") || { rm -rf "$$tmp"; exit 1; }; \
 	mmb=$$(sws desugar_missing_method_calls -c -o "$$tmp/mm8.c" "$$tmp/mm8.rb") || { rm -rf "$$tmp"; exit 1; }; \
@@ -3943,6 +3970,9 @@ scale-test: $(SPINEL_WORK) $(filter packages/ffi/sp_ffi.o,$(BUNDLED_NATIVE_OBJS)
 	awk -v a="$$iha" -v b="$$ihb" -v lim="$(INHERITED_CLASS_CALLS_LIMIT)" 'BEGIN { if (a <= 0) a = 1; r = b / a; \
 	  printf "scale-test: inherited class method lookup work at 4x the classes is %.2fx (limit %.2f)\n", r, lim; exit (r > lim) }' || \
 	  { echo "scale-test: FAIL (each class-body call scanned every scope per ancestor for its name: see comp_scope_batch_begin)"; exit 1; }; \
+	awk -v a="$$rsna" -v b="$$rsnb" -v lim="$(RESCUE_SHARED_NAME_LIMIT)" 'BEGIN { if (a <= 0) a = 1; r = b / a; \
+	  printf "scale-test: rescue binding work at 4x the arms of one name is %.2fx (limit %.2f)\n", r, lim; exit (r > lim) }' || \
+	  { echo "scale-test: FAIL (each rescue arm asked again what its name's arms share, or walked every begin for its own: see type_rescue_bindings)"; exit 1; }; \
 	awk -v a="$$mma" -v b="$$mmb" -v lim="$(MISSING_METHOD_SITES_LIMIT)" 'BEGIN { if (a <= 0) a = 1; r = b / a; \
 	  printf "scale-test: missing-method split work at 2x the call sites is %.2fx (limit %.2f)\n", r, lim; exit (r > lim) }' || \
 	  { echo "scale-test: FAIL (desugar_missing_method_calls's counted work grew faster than its call sites, as where an undef ask rebuilt the map per site outside the plan frame: see cplan_undef_at and cplan_undef_before)"; exit 1; }; \

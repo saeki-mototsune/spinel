@@ -643,6 +643,7 @@ void sp_cext_hash_set(sp_RbVal hash, sp_RbVal key, sp_RbVal value) {
 const char *(*sp_class_name_fn)(sp_Class);
 const char *(*sp_class_display_fn)(sp_Class);
 sp_RbVal (*sp_class_user_to_s_fn)(sp_Class, int *);
+sp_RbVal (*sp_class_user_to_str_fn)(sp_Class, int *);
 sp_RbVal (*sp_class_user_inspect_fn)(sp_Class, int *);
 const char *(*sp_array_user_inspect_fn)(sp_RbVal);
 const char *(*sp_str_user_inspect_fn)(sp_RbVal);
@@ -3837,8 +3838,18 @@ const char *sp_poly_arg_str_chk_slow(sp_RbVal v) {
     sp_raise_cls("TypeError", "no implicit conversion of Float into String");
   if (v.tag == SP_TAG_SYM)
     sp_raise_cls("TypeError", "no implicit conversion of Symbol into String");
-  /* The remaining builtin objects have no #to_str. */
-  if (v.tag == SP_TAG_OBJ && v.cls_id < 0)
+  /* A class with a singleton to_str converts through it; the rest of the builtin objects have none. */
+  if (v.tag == SP_TAG_CLASS && v.cls_id != SP_CLASS_BY_NAME && sp_class_user_to_str_fn) {
+    int found;
+    SP_GC_ROOT_RBVAL(v);
+    sp_RbVal r = sp_class_user_to_str_fn((sp_Class){v.v.i, NULL}, &found);
+    if (found) {
+      const char *bytes = sp_strface_b_box(r);
+      if (bytes) return bytes;
+      (void)sp_obj_to_str_answer(r, sp_poly_class_name(v));
+    }
+  }
+  if ((v.tag == SP_TAG_OBJ && v.cls_id < 0) || v.tag == SP_TAG_CLASS)
     sp_raise_cls("TypeError", sp_sprintf("no implicit conversion of %s into String",
                                          sp_poly_class_name(v)));
   return sp_poly_arg_str_slow(v);
@@ -6447,6 +6458,22 @@ static sp_RbVal sp_aseq_size_of(sp_ArithSeq *q) {
   return len;
 }
 
+/* the walk of a sequence whose step is no number: the begin plus the step,
+   which raises CRuby's TypeError (`String can't be coerced into Integer`) */
+static sp_EnumRunStep sp_aseq_pull_bad_step(sp_EnumDirect *d, sp_RbVal feed, sp_RbVal *out) {
+  sp_ArithSeq *q = (sp_ArithSeq *)d;
+  (void)feed; (void)out;
+  sp_RbVal s = q->step;
+  /* (nil, true and false are named by their inspect, as CRuby's coercion names them) */
+  const char *sn = s.tag == SP_TAG_NIL || s.tag == SP_TAG_BOOL ? sp_poly_inspect(s) : sp_poly_class_name(s);
+  /* Numeric#step first asks the step's sign */
+  if (!(q->form & SP_ASEQ_RANGE))
+    sp_raise_cls("ArgumentError", sp_sprintf("comparison of %s with 0 failed", sp_poly_class_name(s)));
+  sp_RbVal b = q->beg.tag == SP_TAG_NIL ? sp_box_int(0) : q->beg;
+  sp_raise_cls("TypeError", sp_sprintf("%s can't be coerced into %s", sn, b.tag == SP_TAG_FLT ? "Float" : "Integer"));
+  return SP_ENUM_RUN_DONE;
+}
+
 sp_Enumerator *sp_aseq_new(sp_RbVal recv, sp_RbVal a0, sp_RbVal a1, int form) {
   SP_GC_ROOT_RBVAL(recv); SP_GC_ROOT_RBVAL(a0); SP_GC_ROOT_RBVAL(a1);
   sp_ArithSeq *q = (sp_ArithSeq *)sp_gc_alloc(sizeof *q, NULL, sp_aseq_scan);
@@ -6462,6 +6489,25 @@ sp_Enumerator *sp_aseq_new(sp_RbVal recv, sp_RbVal a0, sp_RbVal a1, int form) {
   else {
     q->beg = recv; q->end = a0; q->excl = FALSE;
     q->step = a1.tag == SP_TAG_NIL ? sp_box_int(1) : a1;
+  }
+  /* a step that is no number (a String, a Symbol, a Range's nil): CRuby's call answers a
+     plain Enumerator, `#<Enumerator: 1..10:step("x")>` whose size is nil,
+     and its walk raises the TypeError adding the step to the begin does */
+  if ((sp_aseq_real_p(q->beg) || ((form & SP_ASEQ_RANGE) && q->beg.tag == SP_TAG_NIL)) &&
+      (sp_aseq_real_p(q->end) || q->end.tag == SP_TAG_NIL) && !sp_aseq_real_p(q->step)) {
+    q->direct.pull = sp_aseq_pull_bad_step;
+    sp_Enumerator *e = sp_Enumerator_new_direct(&q->direct, sp_box_nil());
+    SP_GC_ROOT(e);
+    e->has_src = TRUE;
+    e->source = recv;
+    const char *args = SPL(""); SP_GC_ROOT_STR(args);
+    sp_RbVal pos[2] = { a0, a1 };
+    int npos = form & SP_ASEQ_NPOS;
+    for (int i = 0; i < npos; i++)
+      args = sp_sprintf("%s%s%s", args, i ? ", " : "", sp_poly_inspect(pos[i]));
+    const char *m = (form & SP_ASEQ_PCT) ? "%" : "step";
+    e->meth = npos ? sp_sprintf("%s(%s)", m, args) : m;
+    return e;
   }
   /* the walk is over numbers: the callers hand it nothing else (a number or
      an Integer or Float Range, stepped by numbers) */
@@ -8644,6 +8690,8 @@ sp_RbVal sp_kernel_Integer_val(sp_RbVal v, sp_int base, int raise) {
      strict arm below a Bignum would be cut to 64 bits before the slot's own
      check could refuse it */
   if (!base && (v.tag == SP_TAG_INT || v.tag == SP_TAG_BIGINT)) return v;
+  /* a String parses to a Bignum past sp_int, as CRuby's does */
+  if (!base && sp_rbval_is_string(v)) return sp_obj_conv_str_Integer(sp_rbval_string_bytes(v) ? sp_rbval_string_bytes(v) : sp_str_empty, 0, raise);
   if (raise && !base) return v.tag == SP_TAG_FLT ? sp_box_f_to_int(v.v.f) : sp_box_int(sp_poly_Integer(v));
   /* with a base only a String converts (a plain one or a shared handle) */
   if (base) {
@@ -8653,7 +8701,6 @@ sp_RbVal sp_kernel_Integer_val(sp_RbVal v, sp_int base, int raise) {
   }
   if (v.tag == SP_TAG_INT || v.tag == SP_TAG_BIGINT) return v;
   if (v.tag == SP_TAG_FLT) return isnan(v.v.f) || isinf(v.v.f) ? sp_box_nil() : sp_box_f_to_int(v.v.f);
-  if (sp_rbval_is_string(v)) return sp_obj_conv_str_Integer(sp_rbval_string_bytes(v) ? sp_rbval_string_bytes(v) : sp_str_empty, 0, 0);
   /* a Rational truncates, as the strict form does */
   if (sp_poly_is_rat_kind(v)) {
     SP_GC_ROOT_RBVAL(v);
@@ -12322,6 +12369,8 @@ sp_RbVal sp_poly_to_i_meth_v(sp_RbVal v) {
                                v.cls_id == SP_BUILTIN_STR_RANGE)))
     sp_raise_nomethod(sp_nomethod_msg("to_i", v));
   if (v.tag == SP_TAG_BIGINT || v.tag == SP_TAG_INT) return v;
+  /* a String past sp_int is a Bignum, which this slot holds */
+  if (sp_rbval_is_string(v)) return sp_str_to_i_promote(sp_rbval_string_bytes(v), -1, 0);
   if (v.tag == SP_TAG_FLT) { sp_poly_flo_domain_ck(v.v.f); return sp_box_f_to_int(v.v.f); }
   /* a Bignum-numerator Rational's quotient is itself a Bignum, and this slot
      holds one (#4688) */

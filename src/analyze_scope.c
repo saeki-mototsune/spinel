@@ -1335,6 +1335,25 @@ static const char *dm_registerable_name(const NodeTable *nt, int id) {
   return dm_defined_name(nt, id);
 }
 
+/* A visibility word as a statement of a class_eval block, which it is in a
+   class body: bare (`private`, the methods after it), around a def
+   (`private def m`) or naming methods by literal (`private :m`). It
+   declares, as the defs do. */
+static int ce_visibility_stmt(Compiler *c, int st) {
+  const NodeTable *nt = c->nt;
+  if (nt_kind(nt, st) != NK_CallNode || nt_ref(nt, st, "receiver") >= 0 || nt_ref(nt, st, "block") >= 0) return 0;
+  const char *nm = nt_str(nt, st, "name");
+  if (!nm || visibility_of_name(nm) <= BVIS_MODULE_FUNCTION) return 0;
+  int an = 0; const int *av = nt_call_args(nt, st, &an);
+  for (int i = 0; i < an; i++) {
+    NodeKind ak = nt_kind(nt, av[i]);
+    if (ak == NK_DefNode ? an != 1 || nt_ref(nt, av[i], "receiver") >= 0
+                         : ak != NK_SymbolNode && ak != NK_StringNode)
+      return 0;
+  }
+  return 1;
+}
+
 /* `Klass.class_eval { ... }` / `Klass.module_eval { ... }` (and the bare/`self.`
    forms inside a class body) where the target is a known class and the block body
    is purely method definitions (`def` or a registerable `define_method`). Returns
@@ -1386,6 +1405,7 @@ int class_eval_reopen_class(Compiler *c, int id, int enclosing_class) {
     NodeKind sk = nt_kind(nt, stmts[k]);
     if (sk == NK_DefNode) continue;
     if (dm_registerable_name(nt, stmts[k])) continue;
+    if (ce_visibility_stmt(c, stmts[k])) continue;
     /* (a block on the body's own class, in that body, runs its other
        statements as the body's own: codegen emits them where the call
        stands, #10785) */
@@ -16731,8 +16751,10 @@ static int infer_ivar_set_call(Compiler *c, int id, NilWrites *writes) {
         int any = 0;
         for (int k = 0; k < c->nclasses; k++) {
           int hit;
-          if (self_recv) hit = k == scid;
-          else if (ty_is_object(rt)) hit = k == ty_object_class(rt);
+          /* an instance of the class or of a class under it: an inherited
+             method's write reaches the fields a subclass declares */
+          if (self_recv) hit = k == scid || (jside == IVS_INST && ivar_name_sub_reach(c, k, scid));
+          else if (ty_is_object(rt)) hit = k == ty_object_class(rt) || ivar_name_sub_reach(c, k, ty_object_class(rt));
           else if (rt == TY_EXCEPTION) hit = !exc_class_defines(c, id, "instance_variable_set") && class_is_exc_subclass(c, k);
           else if (rt == TY_POLY) hit = poly_ivar_set_class(c, k) && poly_ivar_set_reaches(c, id, k);
           else hit = 0;
