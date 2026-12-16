@@ -2332,8 +2332,12 @@ sp_bool sp_io_is_a(sp_File *f, const char *cls) {SP_GC_ROOT(f);
   if (strcmp(cls, "Kernel") == 0) return 1;   /* Object includes Kernel */
   /* IO includes Enumerable (File and the sockets through it); a NULL
      handle is nil, and a stat answer a File::Stat, neither of them one */
-  if (strcmp(cls, "Enumerable") == 0)
-    return f && !(f->mode && (strcmp(f->mode, "stat") == 0 || strcmp(f->mode, "lstat") == 0));
+  int stat = f && f->mode && (strcmp(f->mode, "stat") == 0 || strcmp(f->mode, "lstat") == 0);
+  if (strcmp(cls, "Enumerable") == 0 || strcmp(cls, "File::Constants") == 0) return f && !stat;   /* (and File::Constants, as Enumerable) */
+  /* a stat's handle is a File::Stat, which is a Comparable and no IO */
+  if (stat)
+    return strcmp(cls, "File::Stat") == 0 || strcmp(cls, "Comparable") == 0 ||
+           strcmp(cls, "Object") == 0 || strcmp(cls, "BasicObject") == 0;
   for (const char *k = sp_io_kind_name(f); k; k = sp_io_super_of(k))
     if (strcmp(k, cls) == 0) return 1;
   return 0;
@@ -2347,6 +2351,8 @@ int sp_io_pick_class(sp_File *f, const char *const *names, const int *idx) {SP_G
   return 0x7fffffff;
 }
 sp_bool sp_io_instance_of(sp_File *f, const char *cls) {SP_GC_ROOT(f);
+  if (cls && f && f->mode && (strcmp(f->mode, "stat") == 0 || strcmp(f->mode, "lstat") == 0))
+    return strcmp(cls, "File::Stat") == 0;
   return cls && strcmp(sp_io_kind_name(f), cls) == 0;
 }
 
@@ -2605,10 +2611,13 @@ SP_NORETURN static void sp_sock_raise_errno_path(const char *syscall, const char
   if (!path) sp_sock_raise_errno(syscall);
   sp_sock_raise_errno_for(syscall, path);
 }
-/* A path longer than a sockaddr_un takes, as CRuby's UNIXSocket refuses it */
+/* A path with a NUL byte in it, which the C path would end at (bound to
+   or connected to the part before it), or longer than a sockaddr_un takes,
+   as CRuby's UNIXSocket refuses them, the NUL first */
 static void sp_sock_unix_path_check(const char *path) {
   extern int sp_net_unix_path_max(void);
   size_t n = path ? strlen(path) : 0;
+  if (path && n < sp_str_byte_len(path)) sp_raise_cls("ArgumentError", "path name contains null byte");
   int max = sp_net_unix_path_max();
   if (n > (size_t)max)
     sp_raise_cls("ArgumentError", sp_sprintf("too long unix socket path (%zubytes given but %dbytes max)", n, max));

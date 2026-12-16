@@ -354,6 +354,7 @@ int is_encoding_mutator(const char *n); /* encode! force_encoding */
    refusal), encode!'s two encodings and its option hash */
 int encoding_mutator_max_argc(const char *n);
 int is_range_end_reader(const char *n); /* end last */
+int is_range_end_value(const char *n); /* end last max, without a count */
 int is_raise_alias(const char *n); /* fail raise */
 int is_unary_plus(const char *n); /* +@ */
 int is_loop_name(const char *n); /* loop */
@@ -386,7 +387,6 @@ int is_identifier_method_name(const char *n); /* a method name written as an ide
 int is_binary_operator(const char *n); /* == != eql? equal? === =~ <=> < <= > >= + - * / % ** << >> & | ^ */
 int is_object_receiver_handoff(const char *n); /* to_enum enum_for instance_eval instance_exec method public_method */
 int is_div_or_mod(const char *n); /* % / */
-int is_div_or_modulo(const char *n); /* div modulo: the named floored quotient and remainder */
 int is_div_name(const char *n); /* div: the named floored quotient */
 int is_divmod_name(const char *n); /* divmod: the [quotient, modulo] pair */
 int is_modulo_name(const char *n); /* modulo: the named method, not the % operator */
@@ -586,6 +586,7 @@ int is_include_name(const char *n);
 int is_prepend_name(const char *n);
 int is_load_name(const char *n);
 int is_require_name(const char *n); /* require, require_relative */
+int builtin_private_object_method(const char *n);
 int is_require_relative_name(const char *n);
 int is_extend_name(const char *n);
 int is_stdlib_const_name(const char *n);       /* a standard library's top-level constant */
@@ -612,6 +613,8 @@ int is_comparable_builtin_name(const char *n);
 typedef enum { BDC_BUILTIN, BDC_IDENTITY, BDC_EQUAL } BuiltinDefaultCmp;
 BuiltinDefaultCmp builtin_default_cmp(int family);   /* asks builtin_class_id */
 int builtin_class_id(const char *name);   /* analyze_util.c: a builtin class's id, 0 for none */
+int is_file_constants_name(const char *n);    /* "File::Constants": the module IO includes, a class value known by its name */
+int builtin_class_known(const char *name);   /* ...a row of the table, with an id or without */
 int builtin_class_val_id(const char *name);   /* ...-1 for none: the cls_id of its class value */
 int is_comparable_module_method(const char *name); /* < <= == > >= between? clamp: Comparable's own */
 int builtin_comparable_owns(const char *cls, const char *name); /* Comparable's, on a class including it */
@@ -715,6 +718,8 @@ int is_backtick_name(const char *n);   /* ` (Kernel#`) */
 int is_with_name(const char *n);   /* with (Data#with) */
 int builtin_module_method_known(const char *m);   /* one of Module's own methods a class answers, and no object's */
 int kernel_private_method(const char *name);   /* one of the methods Kernel defines private */
+void kernel_fn_alias_add(const char *name);   /* the program aliases a Kernel function by name on every object */
+int kernel_fn_alias_name(const char *name);   /* ...one of those names */
 const char *kernel_fn_too_few(const char *m, int argc);   /* the count CRuby's ArgumentError says Kernel function m expects, where argc is too few */
 const char *kernel_fn_counted_at(int i);   /* the i-th name kernel_fn_too_few holds, NULL past the last */
 const char *kernel_private_method_at(int i);   /* ...the i-th of them, NULL past the last */

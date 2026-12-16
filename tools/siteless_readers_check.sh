@@ -53,6 +53,7 @@ src/compiler.c:prog_has_cls_user_display
 src/analyze.c:pdn_lookup
 src/analyze.c:synth_enum_to_a
 src/analyze.c:synth_enum_stream
+src/analyze.c:synth_state_dumps
 src/analyze.c:synth_struct_each
 src/analyze.c:synth_to_enum_generators
 src/analyze.c:bsu_own_method
@@ -110,6 +111,7 @@ src/analyze_util.c:class_value_bind_call_target
 src/call_plan.c:cplan_to_ary_entries
 src/call_plan.c:cplan_value_to_ary
 src/codegen.c:emit_kconv_bridge
+src/codegen.c:emit_kconv_row
 src/codegen_call.c:emit_poly_enum_for
 src/analyze.c:an_phase_procs
 src/analyze_desugar.c:send_split_by_owner

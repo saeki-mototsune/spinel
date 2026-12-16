@@ -242,6 +242,10 @@ const NodeKind *elab_const_write_kinds(int *n);   /* the node kinds that write a
 LoadPoint elab_point_from(Compiler *c, int node);
 void elab_hold(Compiler *c, int on);   /* keep the map as the first question made it, until released */
 const int *elab_node_parents(Compiler *c, int *n);
+/* refine.c: stamp every node with the refinements in force where it is written (a program with a `using` or a
+   `refine` only), and the environment of node id (an index into Compiler.rf_envs, 0 for none) */
+void rf_stamp(Compiler *c);
+int rf_env_of(Compiler *c, int id);
 int prog_stmt_call_executable(Compiler *c, int node, int ci);
 int prog_sclass_call_executable(Compiler *c, int node);
 LoadPoint elab_point_done(Compiler *c, int node);
@@ -1294,10 +1298,15 @@ int elab_class_ref_one(Compiler *c, int node);   /* the one class every write a 
    Object's; below -1 not known) and the name (NULL outside the load
    phase's walk) */
 int elab_header_class(const Compiler *c, int node, int *owner, const char **leaf);
+/* The core slot of the builtin that owns the entity of the header at node,
+   written under a builtin the program has not opened (`class
+   String::Helper`); -1 for any other header */
+int elab_header_core_owner(const Compiler *c, int node);
 /* The name a class or module header's constant path (or a read) is keyed by,
    asked of the compiler: nt_key_name, where the readers move from the name
    the header was stamped with to the class it opened (#10793). */
 const char *key_name(const Compiler *c, int n);
+const char *const_path_builtin_name(const Compiler *c, int n);   /* analyze_util.c: the builtin a constant path names whole, or NULL */
 /* Does the program define `===` on Class or Module, which every `K === v`
    with K a class calls (analyze_desugar.c)? */
 int class_case_eq_defined(Compiler *c, int pred);
@@ -1503,6 +1512,9 @@ enum {
   NFW_GUARDED    /* (nil_fact_why only) not nil: a guard narrowed the read */
 };
 int nil_fact_why(const Compiler *c, int node);
+/* May node's value be a nil the program itself leaves: one of NFW_NIL ..
+   NFW_UNSET, not a nil the fact cannot bound? */
+int nil_fact_written(const Compiler *c, int node);
 /* Can an element of Array node `node`'s value be nil: one whose elements
    are pointers that the program stores nil into or leaves a gap in
    (NFW_ELEM_NIL's Arrays)? */
@@ -1530,6 +1542,17 @@ int lower_rows_check(const NodeTable *nt);   /* SPINEL_LOWER_ROWS_CHECK: the par
    (0 or 1) defs of that name: read ahead of the desugars, by absence. */
 int an_prog_never_gives(const char *nm, int defs);
 int an_prog_names_method(const char *nm);
+/* ...by a word that gives, takes away, renames or hides a method (an alias, an undef,
+   define_method, a visibility word), or names methods by a computed name at all */
+int an_prog_meta_names_method(const char *nm);
+/* May a Symbol or a String of the program run a method named `nm`? Read ahead of the desugars: unless the program
+   names methods by a computed name (Compiler.names_by_value) or runs code the load record has not seen
+   (elab_runs_unseen), only a Symbol that a by-name word takes as its argument or receiver (a send, a Method maker,
+   an enum_for, an inject, a to_proc, an alias_method or a delegator), an alias's or a block-pass's runs one; a String
+   at such a site is a computed name. A Symbol held as data (a Hash key, `p :name`), an attribute declaration's, a
+   visibility call's or a define_method's names a method it does not run. A Symbol or a String a pass made, which
+   the program's text does not spell, may run its method. NULL: yes. */
+int an_name_run_spelled(Compiler *c, const char *nm);
 /* Kernel itself as call id's constant receiver (analyze_util.c) */
 int an_kernel_backtick_recv(Compiler *c, int id, int recv, int fresh, int in_default);
 int *an_blank_slates_lacking(Compiler *c, const char *name, int *n);
@@ -1575,6 +1598,7 @@ int an_send_name_is_computed(Compiler *c, int arg);
 /* Is scope si an iterator synth_struct_each generated, not a def? */
 int scope_is_struct_synth(Compiler *c, int si);
 int an_str_mutator_name(const char *nm);
+int an_str_changing_name(const char *nm);
 typedef struct { int unknown, n; TyKind ty[4]; } DynParams;
 void dyn_blk_params(Compiler *c, int mi, int k, DynParams *out);
 /* The code under node may append to local vn in place, or hand it to a
@@ -1742,12 +1766,24 @@ int hash_enum_redispatch(Compiler *c, int id);
 int prog_may_own_name(const NodeTable *nt, const char *nm, int an);   /* may the program give an object its own nm? */
 int an_reopen_owner(Compiler *c, int id, int cn);   /* a builtin class reopen's method of the call's name, or -1 */
 int an_reopen_owner_named(Compiler *c, int id, int cn, const char *name);
+/* Settled Range facts for signature output. An Integer Range can
+   retain a Float endpoint that is invisible through its carrier. */
+int an_rbs_range_may_end_float(Compiler *c);
+int an_rbs_range_result_uncertain(Compiler *c, const Scope *s);
 int range_lit_float_end(Compiler *c, int recv);   /* (1..5.5): the Float end node, else -1 */
+int an_frange_minmax_poly(Compiler *c, int recv);   /* its #minmax may pair an Integer bound with a Float */
+int an_frange_may_int(Compiler *c, int recv);   /* the Float Range recv holds may have an Integer bound (-Float::INFINITY..5) no literal shows */
+int an_range_may_fend(Compiler *c, int recv);   /* the Integer Range recv holds may keep a Float end (1..2.5, 1..Float::INFINITY) */
 int range_lit_endless(Compiler *c, int recv);     /* (1..): an endless literal with a begin */
 int range_lit_endless_each(Compiler *c, int recv); /* ... or an Integer begin up to Float::INFINITY, for Range#each */
 int range_lit_int_end(Compiler *c, int recv);      /* a literal with an Integer end: a walk of it stops inside the word */
+int range_lit_steps_floats(Compiler *c, int recv); /* ...with a Float end, which a step walks in Floats */
 int range_lit_ends_pending(Compiler *c, int recv); /* a literal with an end untyped yet or an object: maybe no Integer Range (2: endless) */
 int range_lit_int_span(Compiler *c, int recv);     /* ...with an Integer begin: -1 if not, else whether exclusive */
+/* A literal or a local whose sole value is a literal with reusable
+   endpoints. The receiver itself may still have effects. */
+int range_lit_node(Compiler *c, int recv);
+int range_lit_beginless(Compiler *c, int recv);
 int reduce_tail_from_acc(Compiler *c, int tail, const char *accp, TyKind seed);
 
 /* A `break v` that leaves the loop whose body (or predicate) is `root`. */
@@ -1887,11 +1923,15 @@ int an_program_makes_bsearch_enum(Compiler *c);   /* Array#bsearch without a blo
 int an_program_makes_collector_enum(Compiler *c);   /* a blockless, argless map, select, index, ... anywhere */
 int an_each_collector_arm(Compiler *c, int id);   /* an `each { }` a collector's Enumerator takes as a proc */
 int an_block_in_collector_arm(Compiler *c, int id); /* its block also runs as a proc beside the inline walk */
+int an_block_value_dropped(Compiler *c, int id); /* Ruby throws away every answer of call id's literal block */
 int an_blockless_chunk_raises(Compiler *c, int id);   /* a blockless chunk_while / slice_when: ArgumentError */
 int an_blockless_bang_enum_name(const char *nm);   /* map!, select!, ... whose blockless Enumerator holds its receiver */
 int an_bang_enum_consumed(Compiler *c, int id);   /* ... the receiver of `.with_index { }`, `.each { }` or `.size` */
 int an_program_makes_io(Compiler *c);   /* a boxed value may be an IO (a syntactic test) */
 int an_program_makes_complex(Compiler *c, const NodeTable *nt);   /* the program builds a Complex */
+int an_range_lit_may_open(Compiler *c, int rn);   /* a Range literal with a side that may be absent, nil or an infinite Float */
+int an_program_makes_open_range(Compiler *c);   /* the program may build an endless or beginless Integer Range */
+int an_poly_size_may_be_inf(Compiler *c, int recv);   /* a boxed receiver's size or count may be Infinity */
 int an_zero_arg_builtin_shadowed(Compiler *c, const char *name, int argc);
 int an_user_recv_defines_method(Compiler *c, const char *name);
 /* `<boxed>.binding.receiver` keeps the ordinary dispatch where a class of the
@@ -1950,6 +1990,13 @@ const char *block_param_multi_leaf(Compiler *c, int block, int idx, int leaf_idx
 const char *method_sym_arg(Compiler *c, int node);   /* :sym arg name, or NULL */
 int is_method_obj_call(Compiler *c, int node);        /* is node a method(:sym) call? */
 int method_obj_target_mi(Compiler *c, int node);      /* target method scope idx, or -1 */
+/* A `method(:sym)` on self (bare or `self.`) in an instance method, or on a local's or an
+   ivar's read holding an object of the program's: the subclasses of the receiver's class on
+   whose instances sym binds another method than the capture's own target
+   (method_obj_target_mi; the proc form of a yielding one), as CRuby's lookup starts from
+   the receiver's class at run time. Their class ids and methods in *cls and *mi (the caller frees both),
+   their count the answer; 0 with NULLs for none or any other capture. */
+int method_obj_self_family(Compiler *c, int node, int **cls, int **mi);
 int method_obj_alias_owner(Compiler *c, int node, int *sg); /* the class an alias it names was made in, or -1 */
 /* The class whose chain a `method(:sym)` node's lookup searched: its
    receiver's (a constant's, self's, an object's class), which a Method of a
@@ -2093,12 +2140,8 @@ int std_stream_value_classes(Compiler *c, char *set);   /* classes the streams' 
 int std_stream_foreign_writer(Compiler *c);   /* an object warn cannot write to */
 int std_stream_bare_call_own(Compiler *c, int id, const char *nm);   /* bare nm reaches the program's own */
 int std_stream_io_frozen(Compiler *c);   /* the program calls freeze on an IO */
-/* The operation (StrhOp, builtin_names.h) call node `call` is on a String
-   Array, whose elements are handles, given the receiver's type rt:
-   STRH_NONE unless rt is TY_STR_ARRAY, the call's index is an Integer
-   (delete's needle a String), no argument is a splat, a keyword Hash or a
-   block argument, and no method of the program's own stands in for
-   Array's. */
+/* Builtin operation returning a stored String from a typed Array or
+   Hash (StrhOp, builtin_names.h). A reopening has its own result. */
 int strh_call_op(Compiler *c, int call, TyKind rt);
 int strh_var_read(const NodeTable *nt, int n);   /* a variable's read, whatever its kind of variable */
 int oa_args_plain(const NodeTable *nt, int id);

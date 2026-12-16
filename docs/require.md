@@ -30,7 +30,7 @@ is still an Array of Strings the program can read and change, but it starts
 empty and runtime changes to it do not search the filesystem. Under
 `--strict-require` (and `spin build`), a `require` that names something Spinel
 cannot provide is reported when you compile instead of raising `LoadError` at
-runtime.
+runtime. A file that is loaded only by requires that may not run (each one under an `if`, in a method or in a block) is not run for sure, so a `require` in it that names nothing Spinel can provide is a warning and raises `LoadError` where the file runs, as in CRuby. A file that any require runs for sure, at the top level of a file the program always loads, still refuses at compile time. A require in a method body stays conditional even where the method is called at the top level.
 
 ## Strict require
 
@@ -167,7 +167,7 @@ hosts file and the system resolver; see `packages/resolv/resolv.rb`), `net/smtp`
 is `openssl` -- the one that is conditional: it is glue over the system libssl, so it exists only where those
 headers did at build time, and `require "openssl"` is otherwise the
 unsatisfiable require it is for any library Spinel does not carry. Where the
-build found a keg-only OpenSSL (Homebrew's `openssl@3`), the compiler records
+build found a keg-only OpenSSL (Homebrew's `openssl@3` or `openssl@4`), the compiler records
 that library directory and links a program's `-lssl -lcrypto` against it, so
 no `LIBRARY_PATH` is needed after `make`. Each lives as an ordinary
 spinelgem under `packages/<name>/` beside the compiler (`packages/set/set.rb` with

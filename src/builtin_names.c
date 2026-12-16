@@ -235,7 +235,7 @@ static void bn_trait_init(void) {
     "define_method", "define_singleton_method", "alias_method", "remove_method", "undef_method", "attr",
     "attr_accessor", "attr_reader", "attr_writer");
   BN_ADD(BN_CODEGEN_INTRINSIC_NAME,
-    "__exc_class", "__rself_bound", "__enum_chain", "__enum_chain_of", "__aseq_step", "__enum_pairs",
+    "__exc_class", "__rself_bound", "__ie_bind", "__enum_chain", "__enum_chain_of", "__aseq_step", "__enum_pairs",
     "__enum_count_int", "__enum_named");
   BN_ADD(BN_CLASS_ONLY_METHOD, "new", "allocate", "attached_object", "subclasses", "superclass");
   BN_ADD(BN_FRESH_ARRAY_BUILTIN_NAME,
@@ -2002,10 +2002,6 @@ int is_div_or_mod(const char *n) {
   return sp_streq(n, "/") || sp_streq(n, "%");
 }
 
-int is_div_or_modulo(const char *n) {
-  return sp_streq(n, "div") || sp_streq(n, "modulo");
-}
-
 int is_div_name(const char *n) {
   return sp_streq(n, "div");
 }
@@ -2039,6 +2035,14 @@ int is_implicitly_private_name(const char *n) {
 }
 
 int is_initialize_copy_name(const char *n) { return sp_streq(n, "initialize_copy"); }
+/* the methods Ruby makes private wherever they are defined, which every
+   object has: public_method finds them and refuses them */
+int builtin_private_object_method(const char *n) {
+  static const char *const names[] = { "initialize", "initialize_copy", "initialize_dup", "initialize_clone",
+                                       "respond_to_missing?", NULL };
+  for (int i = 0; names[i]; i++) if (sp_streq(n, names[i])) return 1;
+  return 0;
+}
 int is_initialize_family(const char *n) {
   return is_initialize_copy_name(n) || is_initialize_name(n);
 }
@@ -2071,6 +2075,10 @@ int is_string_position_mutator(const char *n) {
 
 int is_range_end_reader(const char *n) {
   return sp_streq(n, "end") || sp_streq(n, "last");
+}
+
+int is_range_end_value(const char *n) {
+  return is_range_end_reader(n) || sp_streq(n, "max");
 }
 
 int is_match_family(const char *n) {
@@ -2268,6 +2276,8 @@ int builtin_mixin_module_id(const char *n) {
   int id = n ? builtin_class_id(n) : 0;
   return id == -114 || id == -115 || id == -119 || id == -130 ? id : 0;
 }
+/* See builtin_names.h. */
+int is_file_constants_name(const char *n) { return sp_streq(n, "File::Constants"); }
 int is_include_name(const char *n) { return sp_streq(n, "include"); }
 int is_prepend_name(const char *n) { return sp_streq(n, "prepend"); }
 int is_load_name(const char *n) { return sp_streq(n, "load"); }
@@ -3250,12 +3260,40 @@ int builtin_answers_ahead_of(const char *cls, const char *m, const char *root) {
   return below && bmt_ancestors_have(t, m, 0, must, 0, root, NULL) != 0;
 }
 /* See builtin_names.h. */
+/* (not every table walked per ask: send_kernel_fn_of asks it of the same names on every inference) */
+typedef struct { char *m, *root; unsigned must; signed char ans; } BsaMemo;
+static BsaMemo *g_bsa; static int g_bsa_cap, g_bsa_n;
+static unsigned bsa_hash(const char *m, const char *root, unsigned must) {
+  return sp_strhash(m) ^ (root ? sp_strhash(root) * 2654435761u : 0u) ^ must * 40503u;
+}
 int builtin_some_class_answers_ahead_of(const char *m, const char *root) {
   if (!bmt_ht_built) bmt_tables_init();
+  if (!m) return 0;
+  unsigned must = bmt_loaded();
+  if (2 * (g_bsa_n + 1) > g_bsa_cap) {
+    int ocap = g_bsa_cap, cap = ocap ? ocap * 2 : 256;
+    BsaMemo *old = g_bsa;
+    g_bsa = sp_xcalloc((size_t)cap, sizeof *g_bsa); g_bsa_cap = cap;
+    for (int i = 0; i < ocap; i++) {
+      if (!old[i].m) continue;
+      unsigned j = bsa_hash(old[i].m, old[i].root, old[i].must) & (unsigned)(cap - 1);
+      while (g_bsa[j].m) j = (j + 1) & (unsigned)(cap - 1);
+      g_bsa[j] = old[i];
+    }
+    free(old);
+  }
+  unsigned j = bsa_hash(m, root, must) & (unsigned)(g_bsa_cap - 1);
+  for (; g_bsa[j].m; j = (j + 1) & (unsigned)(g_bsa_cap - 1))
+    if (g_bsa[j].must == must && sp_streq(g_bsa[j].m, m) &&
+        (root ? g_bsa[j].root && sp_streq(g_bsa[j].root, root) : !g_bsa[j].root))
+      return g_bsa[j].ans;
+  int ans = 0;
   size_t n = sizeof BUILTIN_METHOD_TABLES / sizeof *BUILTIN_METHOD_TABLES;
-  for (size_t i = 0; i < n; i++)
-    if (!BUILTIN_METHOD_TABLES[i].module && builtin_answers_ahead_of(BUILTIN_METHOD_TABLES[i].name, m, root)) return 1;
-  return 0;
+  for (size_t i = 0; i < n && !ans; i++)
+    if (!BUILTIN_METHOD_TABLES[i].module && builtin_answers_ahead_of(BUILTIN_METHOD_TABLES[i].name, m, root)) ans = 1;
+  g_bsa[j] = (BsaMemo){ sp_xstrdup(m), root ? sp_xstrdup(root) : NULL, must, (signed char)ans };
+  g_bsa_n++;
+  return ans;
 }
 /* See builtin_names.h. */
 int builtin_answering_classes_under(const char *m, const char *root, const char *base) {
@@ -4754,6 +4792,12 @@ static const LowerRow lower_rows[] = {
     "__enumw_each_cons", "builtins/enumerator" },
   { LR_ENUM_WALK, "each_entry", LR_RECV_SOME, NULL, NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_BREAKS, 0, 0, 0,
     "__enumw_each_entry", "builtins/enumerator" },
+  { LR_ENUM_WALK, "find_all", LR_RECV_SOME, NULL, NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_BREAKS, 0, 0, 0,
+    "__enumw_select", "builtins/enumerator" },
+  { LR_ENUM_WALK, "sum", LR_RECV_SOME, NULL, NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_BREAKS, 0, 0, 0,
+    "__enumw_sum0", "builtins/enumerator" },
+  { LR_ENUM_WALK, "sum", LR_RECV_SOME, NULL, NULL, NULL, 1, 1, LR_BLOCK_LITERAL | LR_BREAKS, 0, 0, 0,
+    "__enumw_sum1", "builtins/enumerator" },
   /* `arr.map.with_index { }` is map's: only an Enumerator that walks its
      source (each, cycle, a generator) is a plain walk with a counter */
   { LR_ENUM_WALK, "with_index", LR_RECV_SOME, NULL, NULL, lr_walk_sources, 0, 1, LR_BLOCK_LITERAL | LR_BREAKS,
@@ -5256,6 +5300,20 @@ const char *kernel_fn_counted_at(int i) {
 }
 int kernel_private_method(const char *name) {
   return bn_has(name, BN_KERNEL_PRIVATE);
+}
+/* The names the program's aliases of Kernel functions give every object
+   (`alias say puts` at the top level): private methods too, for the
+   NoMethodError an explicit receiver gets */
+static char *kernel_fn_aliases[32];
+int kernel_fn_alias_name(const char *name);
+static int nkernel_fn_aliases;
+void kernel_fn_alias_add(const char *name) {
+  if (!name || kernel_fn_alias_name(name) || nkernel_fn_aliases >= 32) return;
+  kernel_fn_aliases[nkernel_fn_aliases++] = strdup(name);
+}
+int kernel_fn_alias_name(const char *name) {
+  for (int i = 0; name && i < nkernel_fn_aliases; i++) if (sp_streq(kernel_fn_aliases[i], name)) return 1;
+  return 0;
 }
 /* ...the i-th of them, NULL past the last */
 const char *kernel_private_method_at(int i) {
