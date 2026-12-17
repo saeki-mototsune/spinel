@@ -2034,7 +2034,17 @@ int an_unpack_lit_may_pad(const NodeTable *nt, int arg) {
    1 = int-returning when indexed/called (int bit, int array get, bound
    method/proc call, or a poly assumed to be such a callable); 2 = neutral
    filler (nil/unknown); 0 = a clearly non-int kind. */
-static int table_elem_int_returning(TyKind vt) {
+static int table_elem_int_returning(Compiler *c, int node) {
+  TyKind vt = comp_ntype(c, node);
+  /* (a `method(:m)` of a method the program has answers what m answers: an Integer, or anything; one not typed yet
+     is taken as the table's, an Integer, until it is) */
+  if (vt == TY_METHOD && is_method_obj_call(c, node)) {
+    int mi = method_obj_target_mi(c, node);
+    if (mi >= 0) {
+      TyKind rt = c->scopes[mi].ret;
+      return rt == TY_INT || rt == TY_UNKNOWN ? 1 : rt == TY_NIL ? 2 : 0;
+    }
+  }
   if (vt == TY_INT || vt == TY_INT_ARRAY || vt == TY_METHOD || vt == TY_PROC ||
       vt == TY_POLY)
     return 1;
@@ -2062,7 +2072,7 @@ static int ivar_array_elems_int_returning_impl(Compiler *c, int cid, const char 
       if (!s || s->class_id != cid) continue;
       int an; const int *av = nt_call_args(nt, id, &an);
       if (an < 2) continue;
-      int k = table_elem_int_returning(comp_ntype(c, av[1]));
+      int k = table_elem_int_returning(c, av[1]);
       if (k == 0) return 0;
       if (k == 1) saw = 1;
       continue;
@@ -2086,7 +2096,7 @@ static int ivar_array_elems_int_returning_impl(Compiler *c, int cid, const char 
       int en = 0;
       const int *els = nt_arr(nt, arr, "elements", &en);
       for (int e = 0; e < en; e++) {
-        int k = table_elem_int_returning(comp_ntype(c, els[e]));
+        int k = table_elem_int_returning(c, els[e]);
         if (k == 0) return 0;
         if (k == 1) saw = 1;
       }
@@ -2907,8 +2917,7 @@ static int infer_endpoint_is_infinite(Compiler *c, int ep) {
   const NodeTable *nt = c->nt;
   if (ep < 0) return 0;
   if (infer_end_is_float_inf(c, ep)) return 1;
-  if (nt_kind(nt, ep) == NK_CallNode && nt_str(nt, ep, "name") &&
-      sp_streq(nt_str(nt, ep, "name"), "-@"))
+  if (nt_kind(nt, ep) == NK_CallNode && nt_name_is(nt, ep, SYM_UMINUS))
     return infer_end_is_float_inf(c, nt_ref(nt, ep, "receiver"));
   return 0;
 }
@@ -3528,8 +3537,7 @@ int an_program_names_name_error(Compiler *c) {
     /* a rescue that binds what it caught, and `$!`, hold one the runtime
        raised (a call of a missing method) with neither class named */
     int binds = (k == NK_RescueNode && nt_ref(c->nt, id, "reference") >= 0 && an_rescue_may_hold_name_error(c, id)) ||
-                (k == NK_GlobalVariableReadNode && nt_str(c->nt, id, "name") &&
-                 sp_streq(nt_str(c->nt, id, "name"), "$!"));
+                (k == NK_GlobalVariableReadNode && nt_name_is(c->nt, id, SYM_GVAR_BANG));
     if (!binds && !nt_is_const_ref_kind(k)) continue;
     int si = c->reach_passes && id < c->node_cap ? c->nscope[id] : 0;
     const Scope *sc = si > 0 && si < c->nscopes ? &c->scopes[si] : NULL;
@@ -4459,8 +4467,7 @@ static int sg_accessor_type(Compiler *c, int id, int ci, const char *name, TyKin
    class value of its own (sp_sclass_id); an object's is not modeled */
 int sclass_value_call(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
-  if (id < 0 || nt_kind(nt, id) != NK_CallNode || !nt_str(nt, id, "name") ||
-      !sp_streq(nt_str(nt, id, "name"), "singleton_class") || nt_ref(nt, id, "arguments") >= 0 ||
+  if (id < 0 || nt_kind(nt, id) != NK_CallNode || !nt_name_is(nt, id, SYM_SINGLETON_CLASS) || nt_ref(nt, id, "arguments") >= 0 ||
       nt_ref(nt, id, "block") >= 0) return 0;
   int recv = nt_ref(nt, id, "receiver");
   return recv >= 0 && infer_type(c, recv) == TY_CLASS;
@@ -8784,7 +8791,7 @@ static int infer_class_module_call(Compiler *c, int id, const NodeTable *nt, con
   /* <enc>.encoding.name -> the encoding name string */
   if (recv >= 0 && argc == 0 && sp_streq(name, "name") && rt == TY_POLY &&
       nt_kind(nt, recv) == NK_CallNode &&
-      nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "encoding") &&
+      nt_name_is(nt, recv, SYM_ENCODING) &&
       !an_user_defines_method(c, name))
     { *out = TY_STRING; return 1; }
 
@@ -10085,8 +10092,7 @@ static int infer_enum_chain_call(Compiler *c, int id, const NodeTable *nt, const
      so accept that receiver type here too and keep the array result. */
   if (recv >= 0 && (rt == TY_UNKNOWN || rt == TY_ENUMERATOR) && (ty_iter_shape(name) == TY_ITER_MAP) &&
       nt_kind(nt, recv) == NK_CallNode &&
-      nt_str(nt, recv, "name") && (sp_streq(nt_str(nt, recv, "name"), "each_slice") ||
-                                   sp_streq(nt_str(nt, recv, "name"), "each_cons")) &&
+      nt_name_is2(nt, recv, SYM_EACH_SLICE, SYM_EACH_CONS) &&
       nt_ref(nt, recv, "block") < 0) {
     int blk_es = nt_ref(nt, id, "block");
     if (blk_es >= 0) {
@@ -10103,11 +10109,11 @@ static int infer_enum_chain_call(Compiler *c, int id, const NodeTable *nt, const
   if (recv >= 0 && (rt == TY_UNKNOWN || rt == TY_ENUMERATOR) &&
       (ty_iter_shape(name) == TY_ITER_MAP) &&
       nt_kind(nt, recv) == NK_CallNode &&
-      nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "with_index") &&
+      nt_name_is(nt, recv, SYM_WITH_INDEX) &&
       nt_ref(nt, recv, "block") < 0) {
     int wi_recv = nt_ref(nt, recv, "receiver");
     if (wi_recv >= 0 && nt_kind(nt, wi_recv) == NK_CallNode &&
-        nt_str(nt, wi_recv, "name") && sp_streq(nt_str(nt, wi_recv, "name"), "each_cons") &&
+        nt_name_is(nt, wi_recv, SYM_EACH_CONS) &&
         nt_ref(nt, wi_recv, "block") < 0) {
       int blk_wi = nt_ref(nt, id, "block");
       if (blk_wi >= 0) {
@@ -10613,14 +10619,14 @@ static int infer_nil_chain_call(Compiler *c, int id, const NodeTable *nt, const 
       infer_type(c, recv) != TY_POLY_ARRAY &&
       nt_str(nt, recv, "name") &&
       (sp_streq(nt_str(nt, recv, "name"), "chunk_while") ||
-       sp_streq(nt_str(nt, recv, "name"), "slice_when") ||
-       sp_streq(nt_str(nt, recv, "name"), "chunk") ||
-       sp_streq(nt_str(nt, recv, "name"), "slice_before") ||
-       sp_streq(nt_str(nt, recv, "name"), "slice_after")) &&
+       nt_name_is(nt, recv, SYM_SLICE_WHEN) ||
+       nt_name_is(nt, recv, SYM_CHUNK) ||
+       nt_name_is(nt, recv, SYM_SLICE_BEFORE) ||
+       nt_name_is(nt, recv, SYM_SLICE_AFTER)) &&
       nt_ref(nt, recv, "block") >= 0 &&
       (nt_ref(nt, recv, "arguments") < 0 ||
-       (!sp_streq(nt_str(nt, recv, "name"), "slice_before") &&
-        !sp_streq(nt_str(nt, recv, "name"), "slice_after")))) {
+       (!nt_name_is(nt, recv, SYM_SLICE_BEFORE) &&
+        !nt_name_is(nt, recv, SYM_SLICE_AFTER)))) {
     int pr = nt_ref(nt, recv, "receiver");
     if (pr >= 0) {
       TyKind prt = infer_type(c, pr);
@@ -10635,7 +10641,7 @@ static int infer_nil_chain_call(Compiler *c, int id, const NodeTable *nt, const 
       /* hash.chunk { |k, v| key }.to_a materializes the same way (the chunk
          first-class emitter iterates the hash directly); gated to the named
          two-param block shape the emitter serves. */
-      if (ty_is_hash(prt) && sp_streq(nt_str(nt, recv, "name"), "chunk") &&
+      if (ty_is_hash(prt) && nt_name_is(nt, recv, SYM_CHUNK) &&
           block_param_name(c, nt_ref(nt, recv, "block"), 0) &&
           block_param_name(c, nt_ref(nt, recv, "block"), 1))
         { *out = TY_POLY_ARRAY; return 1; }
@@ -10698,11 +10704,12 @@ static int infer_block_kernel_call(Compiler *c, int id, const NodeTable *nt, con
       int body = nt_ref(nt, blk, "body");
       if (body >= 0) {
         TyKind bt = scan_break_type(c, body, 0);
-        if (bt != TY_UNKNOWN) { *out = bt; return 1; }
+        /* (beside a break's value, the result of a StopIteration, below) */
+        if (bt != TY_UNKNOWN) { *out = an_subtree_calls_enum_next(c, body) ? TY_POLY : bt; return 1; }
       }
       /* A loop ended by StopIteration answers that exception's #result -- the
          exhausted enumerator. Only a body that pulls from one can end that
-         way; every other break-less loop keeps its nil (#3588). */
+         way; every other break-less loop keeps its nil. */
       if (body >= 0 && an_subtree_calls_enum_next(c, body)) { *out = TY_POLY; return 1; }
       { *out = TY_NIL; return 1; }
     }
@@ -11600,7 +11607,7 @@ static TyKind infer_call_prelude(Compiler *c, int id) {
       id >= 0 && id < c->node_cap)
     c->ucall_inf[id].via = UC_NONE;
 
-  if (!an_builtin_only && is_ivar_reflection_name(nt_str(c->nt, id, "name"))) {
+  if (!an_builtin_only && nt_name_has(c->nt, id, BN_IVAR_REFLECTION_NAME)) {
     CallPlan p = cplan_send_arm(c, id);
     if (p.mi >= 0 && p.dispatch == CP_DIRECT)
       return an_user_call(c, id, p.mi, p.via, p.owner_ci);
@@ -12195,7 +12202,7 @@ static TyKind infer_call_inner(Compiler *c, int id) {
     const char *dn = nt_str(nt, id, "name");
     int dr = nt_ref(nt, id, "receiver");
     if (dn && is_define_method_name(dn) && dr >= 0 && nt_kind(nt, dr) == NK_CallNode &&
-        is_singleton_class_name(nt_str(nt, dr, "name")) && nt_ref(nt, dr, "arguments") < 0 &&
+        nt_name_is(nt, dr, SYM_SINGLETON_CLASS) && nt_ref(nt, dr, "arguments") < 0 &&
         nt_ref(nt, id, "block") >= 0 && nt_kind(nt, nt_ref(nt, id, "block")) == NK_BlockNode) {
       int da; const int *dv = nt_call_args(nt, id, &da);
       if (da == 1 && !nt_is_str_or_sym_kind(nt_kind(nt, dv[0]))) return TY_SYMBOL;
@@ -12547,7 +12554,7 @@ static TyKind infer_call_inner(Compiler *c, int id) {
   if (recv >= 0 && !nt_safe_nav(nt, id) && nt_type(nt, recv) &&
       (nt_kind(nt, recv) == NK_GlobalVariableReadNode ||
        nt_kind(nt, recv) == NK_BackReferenceReadNode) &&
-      nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "$~") &&
+      nt_name_is(nt, recv, SYM_GVAR_TILDE) &&
       (sp_streq(name, "pre_match") || sp_streq(name, "post_match") || sp_streq(name, "to_s")) &&
       (bonly || cplan_builtin_call(c, id) ||
        comp_core_class(c, CORE_MATCHDATA) < 0 ||
@@ -13181,7 +13188,7 @@ static TyKind infer_call_inner(Compiler *c, int id) {
   /* <str>.encoding.name -> the encoding name string */
   if (sp_streq(name, "name") && argc == 0 && recv >= 0 &&
       nt_kind(nt, recv) == NK_CallNode &&
-      nt_str(nt, recv, "name") && sp_streq(nt_str(nt, recv, "name"), "encoding") &&
+      nt_name_is(nt, recv, SYM_ENCODING) &&
       !an_user_defines_method(c, name))
     return TY_STRING;
 
@@ -13193,9 +13200,9 @@ static TyKind infer_call_inner(Compiler *c, int id) {
         nt_name_is(nt, pr, SYM_TO_A))
       pr = nt_ref(nt, pr, "receiver");
     if (pr >= 0 && nt_kind(nt, pr) == NK_CallNode && nt_str(nt, pr, "name") &&
-        (sp_streq(nt_str(nt, pr, "name"), "product") || sp_streq(nt_str(nt, pr, "name"), "slice_before") ||
-         sp_streq(nt_str(nt, pr, "name"), "slice_after") || sp_streq(nt_str(nt, pr, "name"), "slice_when") ||
-         sp_streq(nt_str(nt, pr, "name"), "chunk")))
+        (sp_streq(nt_str(nt, pr, "name"), "product") || nt_name_is(nt, pr, SYM_SLICE_BEFORE) ||
+         nt_name_is(nt, pr, SYM_SLICE_AFTER) || nt_name_is(nt, pr, SYM_SLICE_WHEN) ||
+         nt_name_is(nt, pr, SYM_CHUNK)))
       return TY_STRING;
   }
 

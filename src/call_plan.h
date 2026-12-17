@@ -1964,6 +1964,13 @@ static inline int pa_class_value_trial(const PolyArm *a) {
          ? a->key - PA_KEY_CLASS_VALUE : -1;
 }
 
+/* Class keys for a boxed numeric dispatch. -1 leaves that representation
+   on its ordinary builtin path. A NULL name asks for the generic switch. */
+typedef struct {
+  int integer, floating, bigint, rational, complex_key;
+} CplanNumericKeys;
+CplanNumericKeys cplan_numeric_keys(Compiler *c, const char *name);
+
 /* how the dispatch holds its receiver and keys its switch */
 enum {
   PPF_ROOT     = 1,   /* the receiver temp is rooted: an arm can allocate */
@@ -2860,6 +2867,10 @@ int cplan_kernel_owned(Compiler *c, int id, int iec, int emc);
    (ie_class_of), as emission's g_ie_class_id is, so a block an instance_eval runs on another class asks that class's
    chain, not the lexical one; the class being emitted is not known to it (emc -1). */
 int cplan_kernel_owned_in_tree(Compiler *c, int id);
+/* Does the self the code names explicitly undefine receiverless call id on its
+   chain so it raises NoMethodError / hits method_missing instead of reaching
+   Kernel? Shared by cplan_kernel_fn and the output/kernel emitters. */
+int cplan_kernel_undef_at(Compiler *c, int id, int iec, int emc);
 /* Does Kernel's conversion `name` (Integer, Float, ...) answer a call whose receiver has type rt: an object of the
    program whose chain defines no method of the name, or a nil, boxed or untyped receiver where no class of the
    program and no top-level def defines it (for a send, which reaches private methods: no top-level def does)?
@@ -2934,16 +2945,18 @@ int cplan_self_class(Compiler *c, int id);
 /* The Ruby owner of a captured method, shared by the descriptor,
    Method#owner and a class-value arm. A builtin is named in *bname. */
 int cplan_method_owner(Compiler *c, int mn, int mi, int unbound, int *sg, const char **bname);
-/* A literal instance_method capture on a boxed class value outside
-   the bounded class-value walk. Pass the receiver type in the current
+/* A literal instance_method capture on a dynamic Class or on a boxed
+   value outside the bounded class-value walk. Pass the receiver type in the current
    view. A statically resolved capture takes precedence. */
 const char *cplan_boxed_instance_name(Compiler *c, int id, const char *name, TyKind rt, int argc);
 /* Shared by capture and immediate bind_call. The latter also handles
    attribute helpers and has its own policy for version entries. */
 int cplan_instance_target(Compiler *c, int id, int cls, const char *sym, MethodLookup *ml);
-typedef enum { CP_IM_SKIP, CP_IM_ABSENT, CP_IM_ENTRY, CP_IM_COPIED, CP_IM_METHOD } CplanInstanceKind;
+typedef enum { CP_IM_SKIP, CP_IM_ABSENT, CP_IM_UNTOLD, CP_IM_ENTRY, CP_IM_COPIED, CP_IM_METHOD } CplanInstanceKind;
 typedef struct { CplanInstanceKind kind; int mi, own; } CplanInstanceArm;
 CplanInstanceArm cplan_boxed_instance_arm(Compiler *c, int id, int cls, const char *sym);
+/* Functions a dynamic class capture can hold. The caller frees *out. */
+int cplan_instance_targets(Compiler *c, int id, TyKind rt, int **out);
 /* Does this scope have a function once reachability has settled? */
 int scope_is_emitted(Compiler *c, int s);
 /* The functions a boxed UnboundMethod can hold, each with a capture
