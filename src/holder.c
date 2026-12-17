@@ -2,44 +2,29 @@
 
 #include <string.h>
 #include "holder.h"
+#include "builtin_names.h"
 #include "codegen_internal.h"
 #include "analyze_internal.h"
 
 static int is_const_path_write_kind(NodeKind k) {
-  return k == NK_ConstantPathWriteNode || k == NK_ConstantPathOrWriteNode ||
-         k == NK_ConstantPathAndWriteNode || k == NK_ConstantPathOperatorWriteNode;
+  uint32_t t = nt_kind_traits(k);
+  return (t & NTK_CPATH) != 0 && (t & NTK_ASSIGN_W) != 0;
 }
 
 HolderKind holder_kind_of(NodeKind k) {
-  switch (k) {
-  case NK_LocalVariableReadNode: case NK_LocalVariableWriteNode: case NK_LocalVariableOrWriteNode:
-  case NK_LocalVariableAndWriteNode: case NK_LocalVariableOperatorWriteNode: case NK_LocalVariableTargetNode:
-    return HK_LOCAL;
-  case NK_InstanceVariableReadNode: case NK_InstanceVariableWriteNode: case NK_InstanceVariableOrWriteNode:
-  case NK_InstanceVariableAndWriteNode: case NK_InstanceVariableOperatorWriteNode:
-  case NK_InstanceVariableTargetNode:
-    return HK_IVAR;
-  case NK_GlobalVariableReadNode: case NK_GlobalVariableWriteNode: case NK_GlobalVariableOrWriteNode:
-  case NK_GlobalVariableAndWriteNode: case NK_GlobalVariableOperatorWriteNode: case NK_GlobalVariableTargetNode:
-    return HK_GVAR;
-  case NK_ClassVariableReadNode: case NK_ClassVariableWriteNode: case NK_ClassVariableOrWriteNode:
-  case NK_ClassVariableAndWriteNode: case NK_ClassVariableOperatorWriteNode: case NK_ClassVariableTargetNode:
-    return HK_CVAR;
-  case NK_ConstantReadNode: case NK_ConstantPathNode: case NK_ConstantWriteNode: case NK_ConstantOrWriteNode:
-  case NK_ConstantAndWriteNode: case NK_ConstantOperatorWriteNode: case NK_ConstantTargetNode:
-  case NK_ConstantPathTargetNode: case NK_ConstantPathWriteNode: case NK_ConstantPathOrWriteNode:
-  case NK_ConstantPathAndWriteNode: case NK_ConstantPathOperatorWriteNode:
-    return HK_CONST;
-  default:
-    return HK_NONE;
-  }
+  uint32_t t = nt_kind_traits(k);
+  if (t & NTK_LOCAL)      return HK_LOCAL;
+  if (t & NTK_IVAR)       return HK_IVAR;
+  if (t & NTK_GVAR)       return HK_GVAR;
+  if (t & NTK_CVAR)       return HK_CVAR;
+  if (t & NTK_CONST_SLOT) return HK_CONST;
+  return HK_NONE;
 }
 
 int holder_static_node(NodeKind k) {
-  HolderKind hk = holder_kind_of(k);
-  return (hk == HK_GVAR || hk == HK_CVAR || hk == HK_CONST) && k != NK_GlobalVariableTargetNode &&
-         k != NK_ClassVariableTargetNode && k != NK_ConstantTargetNode && k != NK_ConstantPathTargetNode &&
-         !is_const_path_write_kind(k);
+  uint32_t t = nt_kind_traits(k);
+  return (t & (NTK_GVAR | NTK_CVAR | NTK_CONST_SLOT)) != 0 && !(t & NTK_TARGET) &&
+         !((t & NTK_CPATH) && (t & NTK_ASSIGN_W));
 }
 
 int holder_scope_class(const Compiler *c, int node, int body) {
@@ -133,6 +118,8 @@ int holder_gvar(const Compiler *c, const char *name, HolderRef *out) {
   out->node = -1;
   out->name = name;
   out->lv = lv;
+  out->runtime_owned = (unsigned char)(gvar_name_runtime_owned(name) ||
+                                       (lv && gvar_name_runtime_owned(lv->name)));
   out->r = repr_of_holder(c, out);
   return lv != NULL;
 }
@@ -297,6 +284,7 @@ static int holder_of_node_impl(const Compiler *c, int node, int body, int bare, 
   }
   case HK_GVAR: {
     const char *rn = nm[0] == '$' ? comp_resolve_gvar(mc, nm + 1) : NULL;
+    out->runtime_owned = (unsigned char)(gvar_runtime_owned(nm) || gvar_name_runtime_owned(rn));
     out->lv = rn ? comp_gvar(mc, rn) : NULL;
     if (!out->lv) return 0;
     break;
@@ -342,8 +330,18 @@ static int holder_of_node_impl(const Compiler *c, int node, int body, int bare, 
 Repr repr_of_holder(const Compiler *c, const HolderRef *h) {
   Repr r;
   switch (h->kind) {
-  case HK_LOCAL: case HK_GVAR: case HK_CONST:
+  case HK_LOCAL: case HK_CONST:
     if (h->lv) return repr_of_slot(c, h->lv);
+    break;
+  case HK_GVAR:
+    if (h->lv) {
+      r = repr_of_slot(c, h->lv);
+      if (gvar_is_oint((Compiler *)c, h->lv)) {
+        r.kind = RK_OPT;
+        r.may_nil = 1;
+      }
+      return r;
+    }
     break;
   case HK_IVAR:
     if (h->idx >= 0) return repr_of_ivar(c, h->cid, h->idx);

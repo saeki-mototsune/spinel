@@ -35,6 +35,7 @@
 #       network, or the GC's own counters (see NC_WORDS).
 #   get KEY            print a stored result and exit 0, or exit 1
 #   put KEY            store stdin as KEY's result (temp file, then rename)
+#   put-pass KEY       store the corpus PASS line without a pipe or cat
 #   prune [DAYS]       drop entries not used for DAYS days (default 14)
 #
 # Only passes are ever stored; the callers never `put` anything else.
@@ -207,9 +208,17 @@ fp)
   fi
   {
     echo "format $RC_FORMAT" || exit 1
+    # Batch consecutive files in order. Keep option-like names isolated.
+    set --
     for f in $files; do
+      if [ -f "$f" ] && [ "${f#-}" = "$f" ]; then
+        set -- "$@" "$f"
+        continue
+      fi
+      if [ "$#" -gt 0 ]; then rc_sha "$@" || exit 1; set --; fi
       if [ -f "$f" ]; then rc_sha "$f" || exit 1; else echo "absent $f" || exit 1; fi
     done
+    if [ "$#" -gt 0 ]; then rc_sha "$@" || exit 1; fi
     cat "$fp_dir/headers" || exit 1
     cc=${RC_CC:-cc}
     $cc --version 2>&1 || exit 1
@@ -246,13 +255,13 @@ lookup)
     *) exit 1;;
   esac
   ;;
-put)
-  mkdir -p "$RC_DIR"
+put|put-pass)
+  [ -d "$RC_DIR" ] || mkdir -p "$RC_DIR"
   tmp="$RC_DIR/.tmp.$$.$2"
-  cat > "$tmp" && mv -f "$tmp" "$RC_DIR/$2"
+  if [ "$1" = put-pass ]; then printf 'PASS\n'; else cat; fi > "$tmp" && mv -f "$tmp" "$RC_DIR/$2"
   ;;
 claim)
-  mkdir -p "$RC_DIR"
+  [ -d "$RC_DIR" ] || mkdir -p "$RC_DIR"
   mkdir "$RC_DIR/.busy.$2" 2>/dev/null
   ;;
 release)
@@ -271,6 +280,6 @@ prune)
   exit 0
   ;;
 *)
-  echo "usage: $0 fp|key|lookup|nocache|get|put|prune ..." >&2; exit 2
+  echo "usage: $0 fp|key|lookup|nocache|get|put|put-pass|prune ..." >&2; exit 2
   ;;
 esac

@@ -97,6 +97,11 @@ ArmBinding hash_block_binding(Compiler *c, int block, TyKind hash_ty, int solo_m
   ArmBinding b = {0};
   if (p0 && p0_ty != TY_UNKNOWN) arm_slot(&b, sc, 0, p0, p0_ty);
   if (p1 && vt != TY_UNKNOWN) arm_slot(&b, sc, 1, p1, vt);
+  /* (a boxed value parameter the body writes, `|k, v| v = 1 if c`, stays
+     boxed: the write lands in its slot, which takes the value boxed) */
+  if (p1 && b.slot[1] && b.saved[1] == TY_POLY && vt != TY_POLY &&
+      subtree_writes_var(c, block, p1, VW_LOCAL))
+    b.type[1] = TY_POLY;
   return b;
 }
 
@@ -383,16 +388,13 @@ static const ArmFact *arm_binding_fact(Compiler *c, int block, const ArmBinding 
   return NULL;
 }
 
-/* Bound parameters require a children-first refresh so a call can
-   read its argument types. Single-parameter dispatch arms type the
-   statements in order, then the optional symbol-proc pair. */
+/* Children-first refresh so compound expressions and rescue operands
+   (`infer_type` does not descend into NK_RescueNode's exceptions) see the
+   arm's bound parameter types. */
 static void measure_arm(Compiler *c, ArmFact *f, const ArmBinding *binding,
                         const int *body, int n, int extra) {
-  for (int j = 0; j < n; j++) {
-    if (binding) infer_subtree(c, body[j]);
-    else infer_type(c, body[j]);
-  }
-  if (extra >= 0) infer_type(c, extra);
+  for (int j = 0; j < n; j++) infer_subtree(c, body[j]);
+  if (extra >= 0) infer_subtree(c, extra);
   for (int i = 0; i < f->n; i++) f->types[i] = comp_ntype_settled(c, f->nodes[i]);
   if (binding) f->accumulator = n ? fold_accumulator_after_body(c, f->kind, body[n - 1]) : f->kind;
 }
@@ -676,7 +678,7 @@ static int record_iteration(Compiler *c, int id, int block) {
     record_binding(c, block, int_elem_binding(c, block, 2));
     return 0;
   }
-  if (sp_streq(nm, "chunk") && repr_of(c, r).elem == TY_INT) {
+  if (sp_streq(nm, "chunk") && repr_of(c, r).elem == TY_INT && !an_adjacent_predicate_mode(c, id)) {
     /* `.inspect` / first-class chunk opens this binding; `.to_a` via
        emit_chunk_family_runs uses the settled slots, so return 0. */
     record_binding(c, block, int_elem_binding(c, block, 1));

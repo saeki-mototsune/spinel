@@ -397,6 +397,7 @@ static const BuiltinOp bop_rows[] = {
     BOP_K(TY_STR_INT_HASH) | BOP_K(TY_STR_STR_HASH) | BOP_K(TY_INT_INT_HASH) | BOP_K(TY_INT_STR_HASH) |
     BOP_K(TY_SYM_POLY_HASH) | BOP_K(TY_STR_POLY_HASH) | BOP_K(TY_POLY_POLY_HASH), 0, BOPF_INTERNAL },
   { BOP_KERNEL, "__blk_conv",  1, 1, BF_NONE, TY_POLY, BOPE_CONV_USER_OK, "sp_poly_blk_conv", 0, 0, BOPF_INTERNAL },
+  { BOP_KERNEL, "__mm_recv_desc", 1, 1, BF_NONE, TY_STRING, BOPE_TEMPLATE, "sp_nomethod_recv_desc($b0)", 0, 0, BOPF_INTERNAL },
   /* the reason a call of a method_missing for a call that found no method sets and BasicObject#method_missing's error
      reads (sp_exc_mm_why: desugar_method_missing_why, mms_rewrite), the 4 bit its pending mark: a call sets the reason
      with the mark, and a hook takes it at its start (__mm_why_enter) or, unmarked, the reason of a call that found
@@ -581,7 +582,7 @@ static const BuiltinOp bop_rows[] = {
   { TY_ADDRINFO, "unix_path",    0, 0, BF_ANY, TY_STRING, BOPE_TEMPLATE, "($r)->ip" },
   { TY_ADDRINFO, "afamily_name", 0, 0, BF_ANY, TY_STRING, BOPE_TEMPLATE, "($r)->afname" },
   { TY_ADDRINFO, "afamily",      0, 0, BF_ANY, TY_INT,    BOPE_TEMPLATE, "($r)->afamily" },
-  { TY_ADDRINFO, "pfamily",      0, 0, BF_ANY, TY_INT,    BOPE_TEMPLATE, "($r)->afamily" },
+  { TY_ADDRINFO, "pfamily",      0, 0, BF_ANY, TY_INT,    BOPE_TEMPLATE, "($r)->pfamily" },
   { TY_ADDRINFO, "ip_port",      0, 0, BF_ANY, TY_INT,    BOPE_TEMPLATE, "($r)->port" },
   { TY_ADDRINFO, "socktype",     0, 0, BF_ANY, TY_INT,    BOPE_TEMPLATE, "($r)->socktype" },
   { TY_ADDRINFO, "protocol",     0, 0, BF_ANY, TY_INT,    BOPE_TEMPLATE, "($r)->protocol" },
@@ -589,6 +590,30 @@ static const BuiltinOp bop_rows[] = {
   { TY_ADDRINFO, "ipv6?",        0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "({ sp_Addrinfo *_t$t = ($r); (_t$t->afname && strcmp(_t$t->afname, \"AF_INET6\") == 0); })" },
   { TY_ADDRINFO, "unix?",        0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "({ sp_Addrinfo *_t$t = ($r); (_t$t->afname && strcmp(_t$t->afname, \"AF_UNIX\") == 0); })" },
   { TY_ADDRINFO, "ip?",          0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "({ sp_Addrinfo *_t$t = ($r); (_t$t->afname && (strcmp(_t$t->afname, \"AF_INET\") == 0 || strcmp(_t$t->afname, \"AF_INET6\") == 0)); })" },
+  /* family_addrinfo(host, port) / (path) / (addrinfo): an Addrinfo of the
+     receiver's family and type; a wrong count raises in the run time, as the
+     right one depends on the receiver's family (sp_addrinfo_family) */
+  { TY_ADDRINFO, "family_addrinfo", 0, 0, BF_ANY, TY_ADDRINFO, BOPE_TEMPLATE, "sp_addrinfo_family(($r), sp_box_nil(), sp_box_nil(), 0)" },
+  { TY_ADDRINFO, "family_addrinfo", 1, 1, BF_ANY, TY_ADDRINFO, BOPE_TEMPLATE, "sp_addrinfo_family(($r), $b0, sp_box_nil(), 1)" },
+  { TY_ADDRINFO, "family_addrinfo", 2, 2, BF_ANY, TY_ADDRINFO, BOPE_TEMPLATE, "sp_addrinfo_family(($r), $b0, $b1, 2)" },
+  { TY_ADDRINFO, "family_addrinfo", 3, 3, BF_ANY, TY_ADDRINFO, BOPE_TEMPLATE, "($j2sp_addrinfo_family(($r), $b0, $b1, 3))" },
+  /* the address classes CRuby's Addrinfo answers (sp_addrinfo_is, lib/sp_io.c) */
+  { TY_ADDRINFO, "ipv4_loopback?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 0)" },
+  { TY_ADDRINFO, "ipv4_multicast?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 1)" },
+  { TY_ADDRINFO, "ipv4_private?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 2)" },
+  { TY_ADDRINFO, "ipv6_loopback?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 3)" },
+  { TY_ADDRINFO, "ipv6_multicast?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 4)" },
+  { TY_ADDRINFO, "ipv6_linklocal?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 5)" },
+  { TY_ADDRINFO, "ipv6_sitelocal?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 6)" },
+  { TY_ADDRINFO, "ipv6_unique_local?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 7)" },
+  { TY_ADDRINFO, "ipv6_unspecified?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 8)" },
+  { TY_ADDRINFO, "ipv6_v4compat?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 9)" },
+  { TY_ADDRINFO, "ipv6_v4mapped?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 10)" },
+  { TY_ADDRINFO, "ipv6_mc_nodelocal?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 11)" },
+  { TY_ADDRINFO, "ipv6_mc_linklocal?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 12)" },
+  { TY_ADDRINFO, "ipv6_mc_sitelocal?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 13)" },
+  { TY_ADDRINFO, "ipv6_mc_orglocal?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 14)" },
+  { TY_ADDRINFO, "ipv6_mc_global?", 0, 0, BF_ANY, TY_BOOL,   BOPE_TEMPLATE, "sp_addrinfo_is(($r), 15)" },
   { TY_ADDRINFO, "to_sockaddr",  0, 0, BF_ANY, TY_STRING, BOPE_TEMPLATE, "sp_addrinfo_to_sockaddr($r)" },
   { TY_ADDRINFO, "inspect",      0, 0, BF_ANY, TY_STRING, BOPE_TEMPLATE, "sp_addrinfo_inspect($r)" },
   { TY_ADDRINFO, "to_s",         0, 0, BF_ANY, TY_STRING, BOPE_TEMPLATE, "sp_addrinfo_to_sockaddr($r)" },
@@ -1399,6 +1424,29 @@ static const BuiltinOp bop_rows[] = {
   { TY_STR_RANGE, "each_entry",   0,   0, BF_REQUIRED, TY_STR_RANGE,   BOPE_NONE },  /* with a block: the receiver, as CRuby */
   { TY_STR_RANGE, "each_entry",   0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "({ sp_Enumerator *_t$t = sp_enum_size_nil(sp_Enumerator_new_from(sp_box_srange($r))); _t$t->meth = SPL(\"each_entry\"); _t$t; })" },
   { TY_STR_RANGE, "each_with_index", 0, 0, BF_NONE,    TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_srange_ewi(sp_box_srange($r))" },
+  /* blockless, an Enumerator over the members that inspects as the Range */
+  { TY_STR_RANGE, "map", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"map\")" },
+  { TY_STR_RANGE, "collect", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"collect\")" },
+  { TY_STR_RANGE, "flat_map", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"flat_map\")" },
+  { TY_STR_RANGE, "collect_concat", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"collect_concat\")" },
+  { TY_STR_RANGE, "select", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"select\")" },
+  { TY_STR_RANGE, "filter", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"filter\")" },
+  { TY_STR_RANGE, "filter_map", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"filter_map\")" },
+  { TY_STR_RANGE, "find_all", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"find_all\")" },
+  { TY_STR_RANGE, "reject", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"reject\")" },
+  { TY_STR_RANGE, "find", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"find\")" },
+  { TY_STR_RANGE, "detect", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"detect\")" },
+  { TY_STR_RANGE, "group_by", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"group_by\")" },
+  { TY_STR_RANGE, "partition", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"partition\")" },
+  { TY_STR_RANGE, "min_by", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"min_by\")" },
+  { TY_STR_RANGE, "max_by", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"max_by\")" },
+  { TY_STR_RANGE, "minmax_by", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"minmax_by\")" },
+  { TY_STR_RANGE, "sort_by", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"sort_by\")" },
+  { TY_STR_RANGE, "take_while", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"take_while\")" },
+  { TY_STR_RANGE, "drop_while", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"drop_while\")" },
+  { TY_STR_RANGE, "reverse_each", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"reverse_each\")" },
+  { TY_STR_RANGE, "cycle", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"cycle\")" },
+  { TY_STR_RANGE, "find_index", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_srange_enum_named(sp_box_srange($r), \"find_index\")" },
   { TY_STR_RANGE, "each_slice",   1,   1, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "({ sp_RbVal _t$y = sp_box_srange($r); SP_GC_ROOT_RBVAL(_t$y); sp_int _t$u = $i0; sp_srange_regroup(_t$y, _t$u, 0); })" },
   { TY_STR_RANGE, "each_cons",    1,   1, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "({ sp_RbVal _t$y = sp_box_srange($r); SP_GC_ROOT_RBVAL(_t$y); sp_int _t$u = $i0; sp_srange_regroup(_t$y, _t$u, 1); })" },
   /* the position, nil on a miss: an Integer that may be nil, as an Array's find_index answers */
@@ -1495,6 +1543,34 @@ static const BuiltinOp bop_rows[] = {
   { TY_FLOAT_RANGE, "itself",           0, 127, BF_ANY,      TY_FLOAT_RANGE, BOPE_NONE },
   { TY_FLOAT_RANGE, "dup",              0, 127, BF_ANY,      TY_FLOAT_RANGE, BOPE_NONE },
   { TY_FLOAT_RANGE, "clone",            0, 127, BF_ANY,      TY_FLOAT_RANGE, BOPE_NONE, NULL, 0, 0, BOPF_KEYWORDS },
+  /* blockless, an Enumerator over the Range, which raises when it is walked */
+  { TY_FLOAT_RANGE, "each", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"each\")" },
+  { TY_FLOAT_RANGE, "map", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"map\")" },
+  { TY_FLOAT_RANGE, "collect", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"collect\")" },
+  { TY_FLOAT_RANGE, "flat_map", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"flat_map\")" },
+  { TY_FLOAT_RANGE, "collect_concat", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"collect_concat\")" },
+  { TY_FLOAT_RANGE, "select", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"select\")" },
+  { TY_FLOAT_RANGE, "filter", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"filter\")" },
+  { TY_FLOAT_RANGE, "filter_map", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"filter_map\")" },
+  { TY_FLOAT_RANGE, "find_all", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"find_all\")" },
+  { TY_FLOAT_RANGE, "reject", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"reject\")" },
+  { TY_FLOAT_RANGE, "find", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"find\")" },
+  { TY_FLOAT_RANGE, "detect", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"detect\")" },
+  { TY_FLOAT_RANGE, "find_index", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"find_index\")" },
+  { TY_FLOAT_RANGE, "group_by", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"group_by\")" },
+  { TY_FLOAT_RANGE, "partition", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"partition\")" },
+  { TY_FLOAT_RANGE, "min_by", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"min_by\")" },
+  { TY_FLOAT_RANGE, "max_by", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"max_by\")" },
+  { TY_FLOAT_RANGE, "minmax_by", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"minmax_by\")" },
+  { TY_FLOAT_RANGE, "sort_by", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"sort_by\")" },
+  { TY_FLOAT_RANGE, "take_while", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"take_while\")" },
+  { TY_FLOAT_RANGE, "drop_while", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"drop_while\")" },
+  { TY_FLOAT_RANGE, "each_with_index", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"each_with_index\")" },
+  { TY_FLOAT_RANGE, "each_entry", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"each_entry\")" },
+  { TY_FLOAT_RANGE, "reverse_each", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"reverse_each\")" },
+  { TY_FLOAT_RANGE, "cycle", 0, 0, BF_NONE, TY_ENUMERATOR, BOPE_TEMPLATE, "sp_frange_enum_named(sp_box_frange($r), \"cycle\")" },
+  { TY_FLOAT_RANGE, "chunk_while", 0, 0, BF_NONE, TY_POLY, BOPE_TEMPLATE, "({ (void)($r); sp_raise_cls(\"ArgumentError\", \"tried to create Proc object without a block\"); sp_box_nil(); })" },
+  { TY_FLOAT_RANGE, "slice_when", 0, 0, BF_NONE, TY_POLY, BOPE_TEMPLATE, "({ (void)($r); sp_raise_cls(\"ArgumentError\", \"tried to create Proc object without a block\"); sp_box_nil(); })" },
   { TY_FLOAT_RANGE, "each",             0, 127, BF_ANY,      TY_POLY,        BOPE_TEMPLATE, "({ sp_frange_iter_raise($r, 0); sp_box_nil(); })" },
   { TY_FLOAT_RANGE, "map",              0, 127, BF_ANY,      TY_POLY,        BOPE_TEMPLATE, "({ sp_frange_iter_raise($r, 0); sp_box_nil(); })" },
   { TY_FLOAT_RANGE, "collect",          0, 127, BF_ANY,      TY_POLY,        BOPE_TEMPLATE, "({ sp_frange_iter_raise($r, 0); sp_box_nil(); })" },
@@ -1561,6 +1637,8 @@ static const BuiltinOp bop_rows[] = {
   { TY_ENUMERATOR, "find",            0, 127, BF_REQUIRED, TY_POLY,        BOPE_NONE },  /* lazily via #next, nil on no match (#3236) */
   { TY_ENUMERATOR, "detect",          0, 127, BF_REQUIRED, TY_POLY,        BOPE_NONE },  /* lazily via #next, nil on no match (#3236) */
   { TY_ENUMERATOR, "take_while",      0, 127, BF_REQUIRED, TY_POLY_ARRAY,  BOPE_NONE },  /* the same lazy driver (#3590) */
+  { TY_ENUMERATOR, "to_enum",         0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum($r)", 0 },  /* a new Enumerator over the receiver's each */
+  { TY_ENUMERATOR, "enum_for",        0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum($r)", 0 },
   { TY_ENUMERATOR, "include?",        1,   1, BF_NONE,     TY_BOOL,        BOPE_NONE },
   { TY_ENUMERATOR, "member?",         1,   1, BF_NONE,     TY_BOOL,        BOPE_NONE },
   { TY_ENUMERATOR, "find_index",      1,   1, BF_ANY,      TY_INT,         BOPE_NONE },
@@ -2031,7 +2109,7 @@ static const BuiltinOp bop_rows[] = {
   { TY_IO, "printf",         0, 127, BF_ANY, TY_POLY,     BOPE_NONE },
   { TY_IO, "ungetc",         1,   1, BF_ANY, TY_POLY,     BOPE_TEMPLATE, "sp_File_ungetc($r, $b0)", TY_UNKNOWN },
   { TY_IO, "ungetc",         0, 127, BF_ANY, TY_POLY,     BOPE_NONE },
-  { TY_IO, "pid",            0,   0, BF_ANY, TY_POLY,     BOPE_TEMPLATE, "({ sp_File *_t$t = $r; SP_IO_OPEN(_t$t); sp_box_nil(); })", TY_UNKNOWN },
+  { TY_IO, "pid",            0,   0, BF_ANY, TY_POLY,     BOPE_TEMPLATE, "({ sp_File *_t$t = $r; SP_IO_OPEN(_t$t); sp_io_popen_pid(_t$t); })", TY_UNKNOWN },
   { TY_IO, "pid",            0, 127, BF_ANY, TY_POLY,     BOPE_NONE },
   { TY_IO, "mtime",          0,   0, BF_ANY, TY_TIME,     BOPE_TEMPLATE, "sp_stat_handle_time($r, 0)", TY_UNKNOWN },
   { TY_IO, "mtime",          0, 127, BF_ANY, TY_TIME,     BOPE_NONE },
@@ -3106,9 +3184,8 @@ static const BuiltinOp bop_rows[] = {
   { BOP_ANY_ARRAY, "fetch_values",          0, 127, BF_REQUIRED, TY_POLY_ARRAY, BOPE_NONE },  /* fallback values mix in (#2368) */
   { BOP_ANY_ARRAY, "zip",                   0, 127, BF_NONE,     TY_POLY_ARRAY, BOPE_NONE, NULL, 0, 0, BOPF_ARGS_BUILTIN },
   { BOP_ANY_ARRAY, "zip",                   0, 127, BF_REQUIRED, TY_NIL,        BOPE_NONE, NULL, 0, 0, BOPF_ARGS_BUILTIN },  /* the block form returns nil */
-  { BOP_ANY_ARRAY, "product",               1, 127, BF_REQUIRED, BOPR_SELF,     BOPE_NONE, NULL, 0, 0, BOPF_SELF | BOPF_ARGS_BUILTIN },  /* the block form returns self */
-  { BOP_ANY_ARRAY, "product",               1, 127, BF_ANY,      TY_POLY_ARRAY, BOPE_NONE, NULL, 0, 0, BOPF_ARGS_BUILTIN },
-  { BOP_ANY_ARRAY, "product",               0,   0, BF_NONE,     TY_POLY_ARRAY, BOPE_ARRAY_PRODUCT, NULL, 0, 0, BOPF_ARGS_BUILTIN },
+  { BOP_ANY_ARRAY, "product",               0, 127, BF_REQUIRED, BOPR_SELF,     BOPE_ARRAY_PRODUCT, NULL, 0, 0, BOPF_SELF | BOPF_ARGS_BUILTIN },  /* the block form returns self */
+  { BOP_ANY_ARRAY, "product",               0, 127, BF_NONE,     TY_POLY_ARRAY, BOPE_ARRAY_PRODUCT, NULL, 0, 0, BOPF_ARGS_BUILTIN },
   { BOP_ANY_ARRAY, "combination",           0, 127, BF_REQUIRED, BOPR_SELF,     BOPE_NONE, NULL, 0, 0, BOPF_SELF },  /* block forms return self */
   { BOP_ANY_ARRAY, "permutation",           0, 127, BF_REQUIRED, BOPR_SELF,     BOPE_NONE, NULL, 0, 0, BOPF_SELF },
   { BOP_ANY_ARRAY, "repeated_combination",  0, 127, BF_REQUIRED, BOPR_SELF,     BOPE_NONE, NULL, 0, 0, BOPF_SELF },
@@ -3199,7 +3276,6 @@ static const BuiltinOp bop_rows[] = {
   { BOP_ANY_ARRAY, "repeated_permutation",  1,   1, BF_NONE,     BOPR_ARRAY_TUPLES, BOPE_ARRAY_COMBINATION },
   { BOP_ANY_ARRAY, "permutation",           0,   1, BF_NONE,     BOPR_ARRAY_TUPLES, BOPE_ARRAY_COMBINATION },
   { BOP_ANY_ARRAY, "permutation",           2, 127, BF_NONE,     TY_ENUMERATOR, BOPE_NONE },  /* too many: an Enumerator that raises when walked */
-  { BOP_ANY_ARRAY, "product",               1,   1, BF_NONE,     TY_POLY_ARRAY, BOPE_ARRAY_PRODUCT, NULL, 0, 0, BOPF_ARGS_BUILTIN },
   { BOP_ANY_ARRAY, "fetch_values",          0,   0, BF_NONE,     BOPR_SELF,     BOPE_ARRAY_FETCH_VALUES0, NULL, 0, 0, BOPF_KEEP_ELEMS },
   { BOP_ANY_ARRAY, "fetch_values",          0,   0, BF_REQUIRED, TY_POLY_ARRAY, BOPE_ARRAY_FETCH_VALUES0 },
   { BOP_ANY_ARRAY, "all?",                  0,   0, BF_NONE,     TY_BOOL,       BOPE_ARRAY_PRED0 },
@@ -3254,7 +3330,7 @@ static const BuiltinOp bop_rows[] = {
   { BOP_ANY_ARRAY, "unshift",               0, 127, BF_ANY,      TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_SELF },
   { BOP_ANY_ARRAY, "prepend",               0,   0, BF_ANY,      BOPR_SELF,     BOPE_TEMPLATE, "({ sp_$AArray *_t$t = $r; if (_t$t && _t$t->frozen) sp_raise_frozen_array_at(_t$t, $Y); _t$t; })", 0, 0, BOPF_SELF },  /* no values: self, or FrozenError (K-035, mirrors insert's identical argc-0 row) */
   { BOP_ANY_ARRAY, "prepend",               1, 127, BF_ANY,      TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_SELF },
-  { BOP_ANY_ARRAY, "fill",                  0,   3, BF_ANY,      TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_SELF },  /* fill(v, ...) or fill(...) { } */
+  { BOP_ANY_ARRAY, "fill",                  0,   3, BF_ANY,      BOPR_SELF,     BOPE_ARRAY_FILL, NULL, 0, 0, BOPF_SELF },  /* fill(v, ...) or fill(...) { } */
   { BOP_ANY_ARRAY, "map!",                  0,   0, BF_REQUIRED, TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_SELF },
   { BOP_ANY_ARRAY, "collect!",              0,   0, BF_REQUIRED, TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_SELF },
   { BOP_ANY_ARRAY, "map!",                  0,   0, BF_NONE,     TY_ENUMERATOR, BOPE_NONE, NULL, 0, 0, BOPF_NOT_CHAIN_RECV },  /* blockless: an Enumerator */
@@ -3267,7 +3343,6 @@ static const BuiltinOp bop_rows[] = {
   { BOP_ANY_ARRAY, "reverse_each",          0,   0, BF_REQUIRED, TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_SELF },
   { BOP_ANY_ARRAY, "each_with_index",       0,   0, BF_REQUIRED, TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_SELF },
   { BOP_ANY_ARRAY, "each_entry",            0,   0, BF_REQUIRED, TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_SELF },
-  { BOP_ANY_ARRAY, "product",               0,   0, BF_REQUIRED, TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_SELF | BOPF_ARGS_BUILTIN },
   { BOP_ANY_ARRAY, "each_with_object",      1,   1, BF_REQUIRED, TY_UNKNOWN,    BOPE_NONE },  /* the memo */
   { BOP_ANY_ARRAY, "keep_if",               0,   0, BF_NONE,     TY_ENUMERATOR, BOPE_NONE, NULL, 0, 0, BOPF_NOT_CHAIN_RECV },  /* blockless: an Enumerator */
   { BOP_ANY_ARRAY, "delete_if",             0,   0, BF_NONE,     TY_ENUMERATOR, BOPE_NONE, NULL, 0, 0, BOPF_NOT_CHAIN_RECV },
@@ -3281,8 +3356,8 @@ static const BuiltinOp bop_rows[] = {
   { BOP_ANY_ARRAY, "filter!",               0,   0, BF_NONE,     TY_ENUMERATOR, BOPE_NONE, NULL, 0, 0, BOPF_NOT_CHAIN_RECV },
   { BOP_ANY_ARRAY, "reject!",               0,   0, BF_NONE,     TY_ENUMERATOR, BOPE_NONE, NULL, 0, 0, BOPF_NOT_CHAIN_RECV },
   { BOP_ANY_ARRAY, "bsearch",               0,   0, BF_NONE,     TY_UNKNOWN,    BOPE_NONE },
-  { BOP_ANY_ARRAY, "bsearch_index",         0,   0, BF_NONE,     TY_UNKNOWN,    BOPE_NONE },
-  { BOP_ANY_ARRAY, "chunk",                 0,   0, BF_NONE,     TY_UNKNOWN,    BOPE_NONE },
+  { BOP_ANY_ARRAY, "bsearch_index",         0,   0, BF_NONE,     TY_ENUMERATOR, BOPE_NONE, NULL, 0, 0, BOPF_NOT_CHAIN_RECV },
+  { BOP_ANY_ARRAY, "chunk",                 0,   0, BF_NONE,     TY_ENUMERATOR, BOPE_NONE, NULL, 0, 0, BOPF_NOT_CHAIN_RECV },
   { BOP_ANY_ARRAY, "find",                  0,   1, BF_NONE,     TY_ENUMERATOR, BOPE_NONE, NULL, 0, 0, BOPF_NOT_CHAIN_RECV },
   { BOP_ANY_ARRAY, "detect",                0,   0, BF_NONE,     TY_ENUMERATOR, BOPE_NONE, NULL, 0, 0, BOPF_NOT_CHAIN_RECV },
   { BOP_ANY_ARRAY, "detect",                1,   1, BF_NONE,     TY_UNKNOWN,    BOPE_NONE },
@@ -4703,8 +4778,7 @@ static const IterRow iter_rows[] = {
   { BOP_ANY_ARRAY, "permutation",     0, 1, 1, { YS_SUB }, IA_RECV, IRF_GAP_FWD | IRF_SHAPE_BOXED },
   { BOP_ANY_ARRAY, "repeated_combination", 1, 1, 1, { YS_SUB }, IA_RECV, IRF_GAP_FWD | IRF_SHAPE_BOXED },
   { BOP_ANY_ARRAY, "repeated_permutation", 1, 1, 1, { YS_SUB }, IA_RECV, IRF_GAP_FWD | IRF_SHAPE_BOXED },
-  { BOP_ANY_ARRAY, "product",         1, BOP_ARGC_ANY, 1, { YS_TUPLE }, IA_RECV, IRF_GAP_FWD | IRF_SHAPE_BOXED },
-  { BOP_ANY_ARRAY, "product",         0, 0, 1, { YS_TUPLE }, IA_RECV, IRF_GAP_SHAPE | IRF_GAP_FWD },
+  { BOP_ANY_ARRAY, "product",         0, BOP_ARGC_ANY, 1, { YS_TUPLE }, IA_RECV, IRF_GAP_FWD | IRF_SHAPE_BOXED },
   { BOP_ANY_ARRAY, "zip",             1, 1, 1, { YS_TUPLE }, IA_OTHER, IRF_SHAPE_BOXED },
   { BOP_ANY_ARRAY, "zip",             0, 0, 1, { YS_TUPLE }, IA_OTHER, IRF_GAP_SHAPE },
   { BOP_ANY_ARRAY, "zip",             2, BOP_ARGC_ANY, 1, { YS_TUPLE }, IA_OTHER, IRF_GAP_SHAPE },
@@ -5046,6 +5120,7 @@ BopNilKind bop_nil_kind(TyKind rt, const char *name,
                         int argc, int has_block, BopArgKind arg_of, const void *ud) {
   if (!name) return BOPN_UNKNOWN;
   if (rt != BOP_KERNEL && (is_self_copy(name) || is_tap_name(name))) return BOPN_RECV;
+  if (rt == TY_SYMBOL && (sp_streq(name, "to_sym") || sp_streq(name, "intern"))) return BOPN_RECV;
   if (rt == BOP_KERNEL)
     return sp_streq(name, "gets") ? BOPN_MAY_NIL : BOPN_UNKNOWN;
   if (rt == TY_POLY) {

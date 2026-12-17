@@ -32,10 +32,11 @@ typedef enum {
 } HolderKind;
 
 typedef struct {
-  unsigned char kind;      /* HolderKind */
-  unsigned char cls_slot;  /* HK_IVAR: the class-level C global
-                              (civ_<Class>_<name>), not the object's field */
-  int node;                /* the read, write or target node naming it */
+  unsigned char kind;          /* HolderKind */
+  unsigned char cls_slot;      /* HK_IVAR: the class-level C global
+                                  (civ_<Class>_<name>), not the object's field */
+  unsigned char runtime_owned; /* HK_GVAR: runtime-owned global ($_, $~, $0, $-w, $stdout, ...) */
+  int node;                    /* the read, write or target node naming it */
   const char *name;        /* its Ruby name, as the node spells it */
   int cid, idx;            /* HK_IVAR / HK_CVAR: the class and its slot
                               index, -1 when the class has no entry */
@@ -141,9 +142,10 @@ int holder_cvar(const Compiler *c, int cid, const char *name, HolderRef *out);
 int holder_const(const Compiler *c, int node, const char *key, HolderRef *out);
 int holder_const_slot(const Compiler *c, int node, const char *key, HolderRef *out);
 
-/* The representation of h's slot: repr_of_slot for a local, a global or a
-   constant, repr_of_ivar / repr_of_cvar for an ivar or a class variable
-   (an empty Repr, TY_UNKNOWN, when its class has no entry). */
+/* The representation of h's slot: repr_of_slot for a local or a constant,
+   repr_of_slot with gvar_is_oint -> RK_OPT for a global, repr_of_ivar /
+   repr_of_cvar for an ivar or a class variable (an empty Repr, TY_UNKNOWN,
+   when its class has no entry). */
 Repr repr_of_holder(const Compiler *c, const HolderRef *h);
 
 /* (holder_slot_buf, h's C slot as an lvalue appended to a Buf, and

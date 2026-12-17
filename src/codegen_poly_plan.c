@@ -313,14 +313,6 @@ void pa_report(void) {
           g_pa_trial_dropped);
 }
 
-/* Does the default a zero-argument call passes for parameter ai make a new
-   object: an empty rest's Array, an empty **kwrest's Hash, or a default
-   expression that allocates? */
-static int zero_arg_default_allocates(Compiler *c, Scope *ds, int ai) {
-  if (ai == ds->rest_idx || ai == ds->kwrest_idx) return 1;
-  return ds->pdefault && ds->pdefault[ai] >= 0 && subtree_may_allocate(c, ds->pdefault[ai]);
-}
-
 /* Does a default after the first run something (`def z(a = @n, b = (@n
    += 1))`)? Made in the argument list, its effect could land ahead of an
    earlier default's read; bound in order (ctor_arm_arg), a reads 1 first. */
@@ -339,11 +331,11 @@ static int later_default_runs(Compiler *c, Scope *ds) {
    enters, which it does before it roots the parameters (emit_rest_held). */
 static void emit_zero_arg_defaults(Compiler *c, Scope *ds, int has_self, Buf *cb, Buf *pre) {
   int later = 0, cells = 0;
-  for (int ai = 0; ai < ds->nparams; ai++) later += zero_arg_default_allocates(c, ds, ai);
+  for (int ai = 0; ai < ds->nparams; ai++) later += poly_arm_default_allocates(c, ds, ai);
   for (int i = 0; i < ds->nlocals && !cells; i++) cells = ds->locals[i].is_cell;
   if (cells) later++;
   for (int ai = 0; ai < ds->nparams; ai++) {
-    int allocates = zero_arg_default_allocates(c, ds, ai);
+    int allocates = poly_arm_default_allocates(c, ds, ai);
     later -= allocates;
     const char *pnm = ds->pnames ? ds->pnames[ai] : NULL;
     LocalVar *pv = pnm ? scope_local(ds, pnm) : NULL;
@@ -356,7 +348,7 @@ static void emit_zero_arg_defaults(Compiler *c, Scope *ds, int has_self, Buf *cb
     Buf d; memset(&d, 0, sizeof d);
     emit_arg_or_default(c, ds, ai, -1, &d);
     int t = ++g_tmp;
-    emit_storage_ctype(c, pt, pre);
+    emit_poly_arm_binding_type(c, pv, pre);
     buf_printf(pre, " _t%d = %s; ", t, d.p ? d.p : "");
     buf_printf(pre, pt == TY_POLY ? "SP_GC_ROOT_RBVAL(_t%d); " : "SP_GC_ROOT(_t%d); ", t);
     buf_printf(cb, "_t%d", t);
@@ -1660,8 +1652,15 @@ void emit_poly_prearms0(Compiler *c, int id, const char *name, const PolySpecial
       /* sp_poly_size answers an sp_oint: boxed with its nil, bare into an
          oint slot, unwrapped (TypeError for nil) into a plain one */
       const char *so = ret == TY_POLY ? "sp_box_oint(" : plan_slot_oint(c, id, ret) ? "(" : "sp_oint_arg(";
-      buf_printf(b, "if (_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_IO) _t%d = %ssp_poly_size(_t%d)); else ",
-                 tv, tv, tr, so, tv);
+      CplanIOArms io = cplan_io_arms(c, id, name, IO_BOXED_CALL);
+      buf_printf(b, "if (_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_IO", tv, tv);
+      if (io.npick) {
+        buf_puts(b, " && ");
+        emit_io_pick(c, tv, &io, b);
+        buf_puts(b, " == SP_IO_PICK_MISS");
+      }
+      free(io.arm);
+      buf_printf(b, ") _t%d = %ssp_poly_size(_t%d)); else ", tr, so, tv);
     }
   }
   /* a string/symbol-tagged poly value answers empty? directly (#1438) */
@@ -4802,7 +4801,26 @@ void emit_poly_defaults_n(Compiler *c, int id, int recv, const char *name, const
     if (dop == DN_REPLACE && argc == 1 && splat_a < 0 && ret == TY_POLY) {
       if (g_plan_check) pa_observe(PA_BUILTIN, PA_KEY_BUILTIN + PB_ND_REPLACE, -1, TY_UNKNOWN, PC_SAME);
       Buf rb9; memset(&rb9, 0, sizeof rb9);
-      { char tn9[32]; snprintf(tn9, sizeof tn9, "_t%d", atmp[0]);
+      /* (a keyword hash, `h.replace(b: 12)`, has no temp of its own: the Hash built again from the temps its
+         values were evaluated into) */
+      if (kw->kwh >= 0 && kw->kwtmp && (argv[0] == kw->kwh || atmp[0] <= 0)) {
+        int kwm = g_n_argov;
+        for (int e = 0; e < kw->kwn; e++) {
+          int v = nt_ref(nt, kw->kwels[e], "value");
+          if (v >= 0) view_bind_temp(v, kw->kwtmp[e]);
+        }
+        /* (its statements stay in the arm, where the temps are: not hoisted ahead of the dispatch) */
+        Buf pre9; memset(&pre9, 0, sizeof pre9);
+        Buf val9; memset(&val9, 0, sizeof val9);
+        Buf *sv_pre9 = g_pre;
+        g_pre = &pre9;
+        emit_boxed(c, kw->kwh, &val9);
+        g_pre = sv_pre9;
+        buf_printf(&rb9, "({ %s %s; })", pre9.p ? pre9.p : "", val9.p ? val9.p : "sp_box_nil()");
+        free(pre9.p); free(val9.p);
+        view_unbind(kwm);
+      }
+      else { char tn9[32]; snprintf(tn9, sizeof tn9, "_t%d", atmp[0]);
         if (atmp_ty[0] == TY_POLY) buf_puts(&rb9, tn9);
         else emit_poly_temp_boxed(c, T, 0, tn9, &rb9); }
       buf_printf(b, " _t%d = sp_poly_replace_any(_t%d, %s); break;",

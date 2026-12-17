@@ -1332,7 +1332,8 @@ static int yield_operator_site_type(const Compiler *c, int id, TyKind *out) {
   if (nt_kind(nt, id) != NK_CallNode) return 0;
   const char *op = nt_str(nt, id, "name");
   int recv = nt_ref(nt, id, "receiver");
-  if (!op || recv < 0 || nt_kind(nt, recv) != NK_YieldNode) return 0;
+  /* (or a `blk.call` on the method's own block parameter, spliced as a yield is) */
+  if (!op || recv < 0 || (nt_kind(nt, recv) != NK_YieldNode && !blk_param_call(c, recv))) return 0;
   if (nt_ref(nt, id, "block") >= 0) return 0;
   int an = nt_ref(nt, id, "arguments"), ac = 0;
   const int *av = an >= 0 ? nt_arr(nt, an, "arguments", &ac) : NULL;
@@ -2213,7 +2214,7 @@ void bigl_int_text(Compiler *c, int lit, char out[32]) {
 }
 int bigl_shift_text(Compiler *c, int call, char *out, size_t cap) {
   const NodeTable *nt = c->nt;
-  if (call < 0 || nt_kind(nt, call) != NK_CallNode || !sp_streq(nt_str(nt, call, "name"), "<<")) return 0;
+  if (call < 0 || nt_kind(nt, call) != NK_CallNode || !nt_name_is(nt, call, SYM_LSHIFT)) return 0;
   int recv = nt_ref(nt, call, "receiver"), argc = 0;
   const int *argv = call_args(nt, call, &argc);
   if (recv < 0 || argc != 1 || nt_kind(nt, recv) != NK_IntegerNode || nt_kind(nt, argv[0]) != NK_IntegerNode) return 0;
@@ -2552,13 +2553,6 @@ void emit_cvar_set_flag(Compiler *c, int cid, const char *nm, int as_expr, Buf *
    a global carries a gvdef_<g> flag, so every other program's writes stay
    plain stores. */
 int is_c_ident(const char *s);
-static int gvar_runtime_owned(const char *gn) {
-  /* (the run time's globals are defined from the start: $_, $~, $0, $-w,
-     $stdout, $LOAD_PATH, $VERBOSE, $FILENAME and their kin) */
-  return !gn[1] || (!gn[2] && !isalpha((unsigned char)gn[1])) || gn[1] == '-' || is_load_path_global(gn) ||
-         is_loaded_features_global(gn) || is_program_name_global(gn) || comp_gvar_is_interp_flag(gn + 1) ||
-         sp_streq(gn, "$stdin") || sp_streq(gn, "$stdout") || sp_streq(gn, "$stderr") || sp_streq(gn, "$FILENAME");
-}
 /* Is `nm` ("$g") a name of the global whose own name is `canon` (no `$`)? */
 static int gvar_names_canon(Compiler *c, const char *nm, const char *canon) {
   return nm && nm[0] == '$' && nm[1] && sp_streq(comp_resolve_gvar(c, nm + 1), canon);
@@ -2567,8 +2561,7 @@ int gvar_defined_probed(Compiler *c, const char *gn) {
   const NodeTable *nt = c->nt;
   if (!gn || gn[0] != '$' || gvar_runtime_owned(gn)) return 0;
   const char *canon = comp_resolve_gvar(c, gn + 1);
-  { char cn[256]; snprintf(cn, sizeof cn, "$%s", canon);
-    if (gvar_runtime_owned(cn)) return 0; }
+  if (gvar_name_runtime_owned(canon)) return 0;
   int asked = 0;
   NT_FOREACH_KIND(nt, NK_DefinedNode, k) {
     int v = nt_ref(nt, k, "value");
@@ -2603,7 +2596,8 @@ static void gvar_set_flags_rec(Compiler *c, int id, Buf *b) {
   if (k == NK_GlobalVariableWriteNode || k == NK_GlobalVariableOperatorWriteNode ||
       k == NK_GlobalVariableOrWriteNode || k == NK_GlobalVariableTargetNode) {
     HolderRef h;
-    if (gvar_defined_probed(c, nt_str(nt, id, "name")) && holder_of_node_in(c, id, g_class_body_id, &h) && h.lv)
+    if (holder_of_node_in(c, id, g_class_body_id, &h) && h.lv && !h.runtime_owned &&
+        gvar_defined_probed(c, nt_str(nt, id, "name")))
       buf_printf(b, "gvdef_%s = 1; ", h.lv->name);
     return;
   }
@@ -3038,8 +3032,55 @@ const char *civ_set_mark(Compiler *c, int cid, const char *nm, char *buf, size_t
 /* The declaration of class `cid`'s civ_ slot for `nm` (C type `ctype`, or
    kind t's when NULL, starting as `init`), and beside it that flag, when
    the program asks defined? of the name */
+/* See codegen_internal.h. */
+int civ_slot_per_builtin(Compiler *c, int cid) {
+  return cid >= 0 && (cid == comp_core_class(c, CORE_CLASS_REOPEN) || cid == module_reopen_class(c));
+}
+/* What the per-builtin slots' declarations read (emit_civ_slot_decl), ahead
+   of the first: how many slots, the slot of a class value (its id's below
+   zero; sp_class_civ_slot for one the value names), and the class a slot's
+   name reads through outside a method that has its own. */
+void emit_civ_slot_prelude(Buf *b) {
+  buf_printf(b, "#define SP_CIV_NB %d\n#define SP_CIV_NSLOT (SP_CIV_NB + SP_CIV_NAMED_SLOTS)\n"
+                "#define SP_CIV_SLOT(k) (!(k).name && (k).cls_id < 0 && (k).cls_id > -SP_CIV_NB ? -(k).cls_id : sp_class_civ_slot((k), SP_CIV_NB))\n"
+                "static const sp_Class _sp_cls = {0, NULL};\n", 1 - builtin_class_id_lowest());
+}
+/* See codegen_internal.h. */
+int civ_slot_shares_module(Compiler *c, int cid, const char *nm) {
+  int mm = module_reopen_class(c);
+  if (cid < 0 || mm < 0 || cid == mm || cid != comp_core_class(c, CORE_CLASS_REOPEN)) return -1;
+  ClassInfo *ci = &c->classes[cid], *mi = &c->classes[mm];
+  int j = comp_ivar_index(ci, nm), k = comp_ivar_index(mi, nm);
+  if (j < 0 || k < 0 || !comp_ivar_on(mi, k, IVS_CLASS)) return -1;
+  TyKind tj = ci->ivar_types[j] == TY_UNKNOWN ? TY_INT : ci->ivar_types[j];
+  TyKind tk = mi->ivar_types[k] == TY_UNKNOWN ? TY_INT : mi->ivar_types[k];
+  return tj == tk && civ_is_oint(c, cid, j) == civ_is_oint(c, mm, k) ? mm : -1;
+}
 void emit_civ_slot_decl(Compiler *c, int cid, const char *nm, const char *ctype, TyKind t,
                         const char *init, Buf *b) {
+  /* a method of a `class Class` or `class Module` reopening runs on every
+     builtin class and module, each with class-level ivars of its own: a
+     slot per builtin, which the name reads through the class the method
+     runs on (its `_sp_cls`; outside such a method, the reopening's own) */
+  if (civ_slot_per_builtin(c, cid)) {
+    const char *cn = c->classes[cid].name, *iv = iv_c(nm + 1);
+    /* (a class is a module: where Module's reopening holds the name too,
+       in the same form, the two are one variable of the class) */
+    int mm = civ_slot_shares_module(c, cid, nm);
+    if (mm >= 0) buf_printf(b, "#define civ_%s_%s__tab civ_%s_%s__tab\n", cn, iv, c->classes[mm].name, iv);
+    else {
+      buf_puts(b, "static ");
+      if (ctype) buf_puts(b, ctype); else emit_storage_ctype(c, t, b);
+      buf_printf(b, " civ_%s_%s__tab[SP_CIV_NSLOT] = { [0 ... SP_CIV_NSLOT - 1] = %s };\n", cn, iv, init);
+    }
+    buf_printf(b, "#define civ_%s_%s (civ_%s_%s__tab[SP_CIV_SLOT(_sp_cls)])\n", cn, iv, cn, iv);
+    if (civ_defined_probed(c, nm)) {
+      if (mm >= 0) buf_printf(b, "#define civ_%s_%s__set__tab civ_%s_%s__set__tab\n", cn, iv, c->classes[mm].name, iv);
+      else buf_printf(b, "static int civ_%s_%s__set__tab[SP_CIV_NSLOT];\n", cn, iv);
+      buf_printf(b, "#define civ_%s_%s__set (civ_%s_%s__set__tab[SP_CIV_SLOT(_sp_cls)])\n", cn, iv, cn, iv);
+    }
+    return;
+  }
   buf_puts(b, "static ");
   if (ctype) buf_puts(b, ctype); else emit_storage_ctype(c, t, b);
   buf_printf(b, " civ_%s_%s = %s;\n", c->classes[cid].name, iv_c(nm + 1), init);
@@ -5287,8 +5328,12 @@ int boxed_dispatch_no_value(Compiler *c, int id) {
   if (id < 0 || nt_kind(nt, id) != NK_CallNode || repr_as_ty(c, id) != TY_UNKNOWN) return 0;
   const char *nm = nt_str(nt, id, "name");
   int recv = nt_ref(nt, id, "receiver");
-  if (!nm || recv < 0 || nt_safe_nav(nt, id) || nt_ref(nt, id, "block") >= 0 ||
-      repr_of(c, recv).kind != RK_BOXED) return 0;
+  /* (so has a self call dispatched to the subclasses' methods, every one
+     with no value: `def run = area.tap { }` where only subclasses define
+     area) */
+  int self_recv = recv < 0 || nt_kind(nt, recv) == NK_SelfNode;
+  if (!nm || nt_safe_nav(nt, id) || nt_ref(nt, id, "block") >= 0 ||
+      (!self_recv && repr_of(c, recv).kind != RK_BOXED)) return 0;
   int any = 0;
   for (int ci = 0; ci < c->nclasses; ci++) {
     MethodLookup ml = { .def_class = -1 };
@@ -5536,12 +5581,15 @@ int fzl_text_id(const char *t) {
 }
 /* `sp_String_append_bin(sref, t)`, with a frozen literal's length and 7-bit
    bit written in as constants (sp_String_append_lit) */
-void emit_str_append_text(Buf *b, const char *sref, const char *t) {
-  int id = fzl_text_id(t);
+void emit_str_append_text(Compiler *c, int source, Buf *b, const char *sref, const char *t) {
+  /* A converted block result or a substitution need not have the
+     literal's length. Always keep the operand's actual evaluation. */
+  int id = source < 0 || arg_ran_first(source, 0) || arg_ran_first(nt_paren_single(c->nt, source), 0)
+           ? -1 : frozen_literal_id(c, source);
   if (id >= 0) buf_printf(b, "sp_String_append_lit(%s, %s, %zu, %d)", sref, t, g_fzl[id].raw_len, g_fzl[id].ascii7);
   else buf_printf(b, "sp_String_append_bin(%s, %s)", sref, t);
 }
-/* The name fzl_text_id's literal goes by after `_fzl_` */
+/* The name a pooled literal goes by after `_fzl_` */
 const char *fzl_id_name(int id) {
   return id >= 0 && id < g_fzl_n ? g_fzl[id].name : "";
 }
@@ -5905,6 +5953,22 @@ int hash_bigint_key(Compiler *c, int key, TyKind kt) {
    (a Range, a Time, a Complex, a Rational...) are asked of their traits
    row: none is a String, a Symbol or an Integer, and Complex(1, 0).eql?(1)
    is false. */
+/* a builtin value kept by its own handle (an exception, a Proc, a Time, a
+   Thread...): never a key of a String, Symbol or Integer table */
+static int hash_key_foreign_builtin(TyKind t) {
+  switch (t) {
+  case TY_RANGE: case TY_FLOAT_RANGE: case TY_STR_RANGE: case TY_TIME_RANGE: case TY_OBJ_RANGE:
+  case TY_TIME: case TY_COMPLEX: case TY_RATIONAL: case TY_MATCHDATA: case TY_EXCEPTION:
+  case TY_PROC: case TY_CURRY: case TY_FIBER: case TY_THREAD: case TY_QUEUE: case TY_MUTEX:
+  case TY_CONDVAR: case TY_RANDOM: case TY_DIR: case TY_ADDRINFO: case TY_SOCKOPT: case TY_TMS:
+  case TY_PROCESS_STATUS: case TY_OPENSTRUCT: case TY_METHOD: case TY_IO: case TY_ARGF:
+  case TY_ENUMERATOR: case TY_CLASS:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
 int hash_key_misses(Compiler *c, int key, TyKind kt) {
   TyKind actual = repr_as_ty(c, key);
   if (actual == TY_UNKNOWN) actual = store_value_kind(c, key);
@@ -5916,7 +5980,7 @@ int hash_key_misses(Compiler *c, int key, TyKind kt) {
          actual == TY_BIGINT || actual == TY_FLOAT || actual == TY_SYMBOL ||
          actual == TY_STRING || actual == TY_REGEX ||
          ty_is_struct_valued(actual) || ty_is_array(actual) || ty_is_hash(actual) ||
-         ty_is_object(actual);
+         ty_is_object(actual) || hash_key_foreign_builtin(actual);
 }
 
 /* a key the table's own key kind cannot carry to a block's parameter */
@@ -7284,6 +7348,10 @@ int ty_matches_class(Compiler *c, TyKind t, const char *cn, int mod, int exact) 
       !class_is_builtin_class_reopen(c, mod) && !class_is_builtin_module_reopen(c, mod))
     return exact ? 0 : tmc_prog_module_in_builtin(c, self_cls, mod);
   if (cn && !strncmp(cn, "Thread::", 8) && is_thread_class_name(cn + 8)) cn += 8;
+  /* one type, two classes told apart by the object: a Monitor is a Mutex
+     with its reentrant flag on, a SizedQueue a Queue with a bound */
+  if (t == TY_MUTEX && sp_feature_enabled("monitor") && (sp_streq(cn, "Mutex") || sp_streq(cn, "Monitor"))) return -1;
+  if (t == TY_QUEUE && (sp_streq(cn, "SizedQueue") || (exact && sp_streq(cn, "Queue")))) return -1;
   if (sp_streq(cn, self_cls)) return 1;
   if (exact) return 0;
   if (is_object_root(cn)) return 1;
@@ -8281,6 +8349,24 @@ void emit_ivar_text_nilbit(Compiler *c, int cid, int iv, const char *obj, const 
   snprintf(nf, sizeof nf, "_t%d.nil", to);
   ivar_nilbit_assign(c, cid, iv, obj, nf, ba, sizeof ba);
   buf_printf(b, "({ %s _t%d = %s; %s; _t%d.v; })", oint_ctype(t), to, otext, ba, to);
+}
+
+/* Emit a complete assignment only when its value is known to have no
+   young references. A frozen result alone is insufficient. Conversions,
+   sequences and substituted operands still need their normal evaluation. */
+int emit_static_slot_store(Compiler *c, Repr slot, const char *ref, int v, Buf *out) {
+  if (v < 0 || view_value_slot(c, v) >= 0) return 0;
+  if (nt_kind(c->nt, v) == NK_NilNode) {
+    if (slot.kind != RK_BOXED && slot.kind != RK_PTR) return 0;
+    buf_printf(out, "SP_GC_STORE_STATIC(%s, %s)", ref, slot.kind == RK_BOXED ? "sp_box_nil()" : "NULL");
+    return 1;
+  }
+  if (!slot.handle) return 0;
+  Buf value = {0};
+  if (!emit_frozen_literal_handle(c, v, &value)) return 0;
+  buf_printf(out, "SP_GC_STORE_STATIC(%s, %s)", ref, value.p);
+  free(value.p);
+  return 1;
 }
 
 /* The right-hand side of `@x = nil` for an Integer or Float ivar named by
@@ -9296,25 +9382,16 @@ void cg_prune_unread_pure_consts(Compiler *c) {
   for (int i = 0; i < nc; i++) write_node[i] = -1;
   for (int id = 0; id < nn; id++) {
     NodeKind k = nt_kind(nt, id);
-    if (k == NK_ConstantWriteNode || k == NK_ConstantPathWriteNode) {
-      int ci = cp_write_const_index(c, id);
-      if (ci >= 0) { write_count[ci]++; write_node[ci] = id; }
-      else {
-        int kn = k == NK_ConstantPathWriteNode ? nt_ref(nt, id, "target") : id;
-        cp_mark_leaf_non_plain(&lix, kn >= 0 ? nt_str(nt, kn, "name") : NULL, non_plain);
-      }
-    }
-    else if (k == NK_ConstantOrWriteNode || k == NK_ConstantAndWriteNode ||
-             k == NK_ConstantOperatorWriteNode || k == NK_ConstantPathOrWriteNode ||
-             k == NK_ConstantPathAndWriteNode || k == NK_ConstantPathOperatorWriteNode ||
-             k == NK_ConstantTargetNode || k == NK_ConstantPathTargetNode) {
-      int ci = cp_write_const_index(c, id);
-      if (ci >= 0) { write_count[ci]++; non_plain[ci] = 1; }
-      else {
-        int kn = (k == NK_ConstantPathOrWriteNode || k == NK_ConstantPathAndWriteNode ||
-                  k == NK_ConstantPathOperatorWriteNode) ? nt_ref(nt, id, "target") : id;
-        cp_mark_leaf_non_plain(&lix, kn >= 0 ? nt_str(nt, kn, "name") : NULL, non_plain);
-      }
+    uint32_t t = nt_kind_traits(k);
+    if (!(t & NTK_CONST_SLOT) || !(t & NTK_ANY_WRITE)) continue;
+    int ci = cp_write_const_index(c, id);
+    if (ci >= 0) {
+      write_count[ci]++;
+      if (t & NTK_PLAIN_W) write_node[ci] = id;
+      else non_plain[ci] = 1;
+    } else {
+      int kn = ((t & NTK_CPATH) && !(t & NTK_TARGET)) ? nt_ref(nt, id, "target") : id;
+      cp_mark_leaf_non_plain(&lix, kn >= 0 ? nt_str(nt, kn, "name") : NULL, non_plain);
     }
   }
   unsigned char *pruned = sp_xcalloc((size_t)nc, 1);

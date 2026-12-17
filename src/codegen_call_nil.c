@@ -166,7 +166,7 @@ static int ivar_call_just_tested(Compiler *c, int id, const char *ivn) {
   int l = nt_paren_single(nt, nt_ref(nt, p, "left"));
   if (pk == NK_AndNode)
     return nt_kind(nt, l) == NK_InstanceVariableReadNode && sp_streq(nt_str(nt, l, "name"), ivn);
-  if (nt_kind(nt, l) != NK_CallNode || !sp_streq(nt_str(nt, l, "name"), "nil?")) return 0;
+  if (nt_kind(nt, l) != NK_CallNode || !nt_name_is(nt, l, SYM_NIL_P)) return 0;
   int lr = nt_ref(nt, l, "receiver");
   return lr >= 0 && nt_kind(nt, lr) == NK_InstanceVariableReadNode && sp_streq(nt_str(nt, lr, "name"), ivn);
 }
@@ -350,21 +350,10 @@ int emit_ivar_nil_guarded(Compiler *c, int id, Buf *b, int indent,
    argument from a `const char *` slot, where the typed String arms take a
    fresh String of their own. */
 static int nil_target_bindable(NodeKind k, int boxed) {
-  switch (k) {
-  case NK_InterpolatedStringNode: case NK_OrNode: case NK_AndNode: case NK_BeginNode:
-    return boxed;
-  case NK_CallNode: case NK_ParenthesesNode: case NK_IfNode: case NK_UnlessNode:
-  case NK_YieldNode: case NK_SuperNode: case NK_ForwardingSuperNode:
-  case NK_LocalVariableWriteNode: case NK_LocalVariableOperatorWriteNode:
-  case NK_LocalVariableOrWriteNode: case NK_LocalVariableAndWriteNode:
-  case NK_InstanceVariableWriteNode: case NK_InstanceVariableOperatorWriteNode:
-  case NK_InstanceVariableOrWriteNode: case NK_InstanceVariableAndWriteNode:
-  case NK_GlobalVariableWriteNode: case NK_GlobalVariableOperatorWriteNode:
-  case NK_GlobalVariableOrWriteNode: case NK_GlobalVariableAndWriteNode:
-    return 1;
-  default:
-    return 0;
-  }
+  uint32_t t = nt_kind_traits(k);
+  if (k == NK_InterpolatedStringNode || (t & NTK_LOGICAL) || k == NK_BeginNode) return boxed;
+  if ((t & (NTK_CALL | NTK_COND)) || k == NK_ParenthesesNode) return 1;
+  return (t & (NTK_LOCAL | NTK_IVAR | NTK_GVAR)) != 0 && (t & NTK_ASSIGN_W) != 0;
 }
 
 /* Does an argument of the call (its `arguments` node a) reassign the
@@ -453,10 +442,10 @@ static void nil_target_operands(Compiler *c, int id, int boxed, NilOperands *o) 
   NodeKind rk = nt_kind(nt, r);
   int a = nt_ref(nt, id, "arguments"), an = 0;
   const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &an) : NULL;
-  /* a user object, Array, Hash, IO or thread handle (cplan_nil_thread_kind)
-     in a local (or a parameter) an argument or the block reassigns (`l.m((l = nil; x))`): the receiver Ruby read first
-     is held, where the slot would be tested after the write. A String is
-     tested in its slot, where a mutator writes back. */
+  /* a user object, Array, Hash, IO, String or thread handle
+     (cplan_nil_thread_kind) in a local (or a parameter) an argument or the
+     block reassigns (`l.m((l = nil; x))`): the receiver Ruby read first is
+     held, where the slot would be tested and read after the write. */
   int rebound = 0;
   TyKind rty = rk == NK_LocalVariableReadNode ? repr_as_ty(c, r) : TY_UNKNOWN;
   /* (a boxed local too, where a boxed String is a
@@ -465,7 +454,7 @@ static void nil_target_operands(Compiler *c, int id, int boxed, NilOperands *o) 
      would be stale) */
   if (rk == NK_LocalVariableReadNode &&
       (ty_is_object(rty) || ty_is_array(rty) || ty_is_obj_array(rty) || ty_is_hash(rty) ||
-       rty == TY_IO || cplan_nil_thread_kind(rty) || (rty == TY_POLY))) {
+       rty == TY_IO || rty == TY_STRING || cplan_nil_thread_kind(rty) || (rty == TY_POLY))) {
     const char *ln = nt_str(nt, r, "name");
     int blk = nt_ref(nt, id, "block");
     for (int i = 0; ln && i < an && !rebound; i++) rebound = subtree_writes_var(c, av[i], ln, VW_LOCAL);
@@ -919,7 +908,7 @@ static int nil_target_runs_in_call(Compiler *c, int id) {
    none), the views popped innermost first. */
 static void nil_target_release(Compiler *c, int mark, int held) {
   if (held >= 0)
-    for (int tok = (view_mark() >> 16) - 1; tok >= held; tok--) view_pop(c, tok);
+    for (int tok = view_mark().depth - 1; tok >= held; tok--) view_pop(c, tok);
   view_unbind(mark);
 }
 
@@ -1099,7 +1088,7 @@ static int nil_method_result_fits(Scope *s, Repr want) {
   return repr_method_ret_ty(s) == want.as_ty;
 }
 
-/* Has the answer of nil's method for call id (cplan_nil_program_method)
+/* Has the answer of nil's method for call id (cplan_nil_lookup)
    the call's type: its own, or a boxed slot's, or nil where the call's
    slot holds a nil (a pointer, or a nil)? An Object method's arm converts
    its answer itself (emit_call_reopen_arms). */
@@ -1114,10 +1103,10 @@ int cplan_nil_program_served(Compiler *c, int id) {
         (w.kind == RK_SCALAR && !(oint_kind(w.as_ty) && repr_opt_producer(c, id))))
       return 1;
   }
-  int nilcls = 0;
-  int mi = cplan_nil_program_method(c, id, cplan_call_name(c->nt, id), &nilcls);
-  if (mi < 0) return 0;
-  if (!nilcls) return 1;
+  CplanNilLookup nl = cplan_nil_lookup(c, id, cplan_call_name(c->nt, id));
+  if (nl.owner != CNL_NILCLASS && nl.owner != CNL_OBJECT) return 0;
+  int mi = nl.mi;
+  if (nl.owner != CNL_NILCLASS) return 1;
   Repr want = repr_of(c, id);
   if (want.kind == RK_BOXED) return 1;
   /* a call whose other arm raises (the receiver's class has no method of
@@ -1155,9 +1144,13 @@ static int emit_nil_program_call(Compiler *c, int id, Buf *b, int stmt) {
      NoMethodError, as for `nil.m` written out */
   int cvis = SP_VIS_PUBLIC;
   int cmi = cplan_nil_closed_method(c, id, cplan_call_name(nt, id), &cvis);
-  int mi = cmi >= 0 ? cmi : cplan_nil_program_method(c, id, cplan_call_name(nt, id), &nilcls);
+  int mi = cmi;
+  if (mi < 0) {
+    CplanNilLookup nl = cplan_nil_lookup(c, id, cplan_call_name(nt, id));
+    nilcls = nl.owner == CNL_NILCLASS;
+    if (nilcls || nl.owner == CNL_OBJECT) mi = nl.mi;
+  }
   if (mi < 0) return 0;
-  if (cmi >= 0) nilcls = 0;
   int nil_private = cmi >= 0;
   Buf hb; memset(&hb, 0, sizeof hb);
   int mark, held;
@@ -1279,7 +1272,9 @@ static int onum_nil_program_method(Compiler *c, int id, int *rn, const char **nm
   /* (a call read in its own oint form, an Integer or Float that can be
      nil, is left as it is: both arms here are plain values) */
   if (repr_has_opt(c, id)) return -1;
-  int nmi = cplan_nil_program_method(c, id, name, nilcls);
+  CplanNilLookup nl = cplan_nil_lookup(c, id, name);
+  *nilcls = nl.owner == CNL_NILCLASS;
+  int nmi = (*nilcls || nl.owner == CNL_OBJECT) ? nl.mi : -1;
   if (nmi < 0) return -1;
   /* the number's own, Numeric's, or none (Object's through the fallback) */
   int own = call_target(c, id, comp_core_class(c, rt == TY_FLOAT ? CORE_FLOAT : CORE_INTEGER), name, 0, NULL);

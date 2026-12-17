@@ -86,6 +86,10 @@ typedef struct {
   sp_int bsearch_lo, bsearch_hi, bsearch_mid;
   sp_bool bsearch_waiting;
   sp_RbVal bsearch_result;
+  sp_PolyArray *bsearch_src;             /* a bsearch Enumerator's candidates, the Array's elements, which
+                                             #next / #feed and each with a block search; its items are the
+                                             elements a search visits whose every answer is nil, which the
+                                             Enumerable walks see, as CRuby's collectors answer nil */
   sp_RbVal sub_pat;                      /* a gsub or gsub! Enumerator's pattern, whose each runs
                                              the substitution with its block (sp_enum_gsub_each);
                                              the source is then the receiver (sp_gc_alloc
@@ -213,6 +217,7 @@ sp_RbVal sp_aseq_begin(sp_Enumerator *e);
 sp_RbVal sp_aseq_end(sp_Enumerator *e);
 sp_RbVal sp_aseq_step(sp_Enumerator *e);
 sp_bool sp_aseq_exclude_end(sp_Enumerator *e);
+sp_RbVal sp_aseq_receiver(sp_Enumerator *e);
 sp_RbVal sp_aseq_first(sp_Enumerator *e);
 sp_RbVal sp_aseq_last(sp_Enumerator *e);
 sp_PolyArray *sp_aseq_last_n(sp_Enumerator *e, sp_RbVal n);
@@ -257,7 +262,7 @@ static inline sp_EnumStr *sp_enum_str(sp_Enumerator *e) {
   return (sp_EnumStr *)e;
 }
 
-enum { SP_ENUM_STR_CHAR, SP_ENUM_STR_LINE, SP_ENUM_STR_BYTE, SP_ENUM_STR_CODEPOINT };
+enum { SP_ENUM_STR_CHAR, SP_ENUM_STR_LINE, SP_ENUM_STR_BYTE, SP_ENUM_STR_CODEPOINT, SP_ENUM_STR_GRAPHEME };
 enum { SP_ENUM_DER_PAIRS, SP_ENUM_DER_SLICES, SP_ENUM_DER_CONS };
 /* The items of an Enumerator over a String handle, or of one built on such
    an Enumerator, laid out again from the String as it is now

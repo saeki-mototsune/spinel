@@ -142,17 +142,16 @@ void a_collect_alias_used(Compiler *c, int id, ANameSet *out, int depth) {
   { int _ch; for (NtChildIter _ci = nt_children(nt, id); nt_child_next(nt, &_ci, &_ch); ) a_collect_alias_used(c, _ch, out, depth); }
 }
 int a_proc_params_node(Compiler *c, int create) {
-  NodeKind k = nt_kind(c->nt, create);
-  if (k == NK_LambdaNode) return nt_ref(c->nt, create, "parameters");
-  int block = nt_ref(c->nt, create, "block");
-  if (block < 0) return -1;
-  int bp = nt_ref(c->nt, block, "parameters");
-  return bp < 0 ? -1 : nt_ref(c->nt, bp, "parameters");
+  const NodeTable *nt = c->nt;
+  NodeKind k = nt_kind(nt, create);
+  if (k == NK_LambdaNode) return nt_ref(nt, create, "parameters");
+  int block = k == NK_BlockNode ? create : nt_ref(nt, create, "block");
+  int bp = block >= 0 ? nt_ref(nt, block, "parameters") : -1;
+  return bp < 0 ? -1 : nt_ref(nt, bp, "parameters");
 }
 int a_proc_body(Compiler *c, int create) {
   NodeKind k = nt_kind(c->nt, create);
-  if (k == NK_LambdaNode) return nt_ref(c->nt, create, "body");
-  int block = nt_ref(c->nt, create, "block");
+  int block = k == NK_LambdaNode || k == NK_BlockNode ? create : nt_ref(c->nt, create, "block");
   return block >= 0 ? nt_ref(c->nt, block, "body") : -1;
 }
 static int a_call_forwards_blk_param(const NodeTable *nt, int nid, const Scope *m) {
@@ -311,6 +310,10 @@ static int a_scope_takes_block(const Scope *m) {
   return m->yields || (m->blk_param && m->blk_param[0]);
 }
 static int a_reopen_yielder_takes_block(Compiler *c, int id, TyKind rt, const char *name) {
+  if (rt == TY_IO) {
+    CplanIOBlock io = cplan_io_block(c, id, name);
+    if (io.present) return io.takes;
+  }
   int own = core_of_type(rt), oci = own >= 0 ? comp_core_class(c, own) : -1;
   int omi = oci >= 0 ? call_target(c, id, oci, name, 0, NULL) : -1;
   if (omi >= 0 && core_reopen_calls_proc_form(own)) return a_scope_takes_block(&c->scopes[omi]);
@@ -318,9 +321,9 @@ static int a_reopen_yielder_takes_block(Compiler *c, int id, TyKind rt, const ch
   int tmi, fmi;
   if (rt == TY_BOOL && cplan_bool_sides(c, id, &tmi, &fmi))
     return (tmi >= 0 && a_scope_takes_block(&c->scopes[tmi])) || (fmi >= 0 && a_scope_takes_block(&c->scopes[fmi]));
-  /* (an Enumerator's, IO's or Class's own reopening is called, or spliced,
+  /* (an Enumerator's or Class's own reopening is called, or spliced,
      without one) */
-  if (omi >= 0 && (rt == TY_ENUMERATOR || rt == TY_IO || rt == TY_CLASS))
+  if (omi >= 0 && (rt == TY_ENUMERATOR || rt == TY_CLASS))
     return 0;
   int cores[2], n = 0;
   if (ty_is_hash(rt)) cores[n++] = CORE_HASH;
@@ -425,16 +428,18 @@ static int a_block_call_target(Compiler *c, int id, int roots, int *cls, int *cl
 }
 
 
-/* The Array block that becomes part of a first-class adjacent-run Enumerator. */
+/* The Array block that becomes part of a first-class run Enumerator
+   (chunk_while, slice_when, chunk, and slice_before and slice_after with a
+   block and no pattern). */
 int an_adjacent_predicate_mode(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
-  int mode = adjacent_run_mode(nt_str(nt, id, "name"));
-  if (!mode || nt_kind(nt, nt_ref(nt, id, "block")) != NK_BlockNode) return 0;
+  if (!is_run_grouping(nt_str(nt, id, "name")) || nt_ref(nt, id, "arguments") >= 0 ||
+      nt_kind(nt, nt_ref(nt, id, "block")) != NK_BlockNode) return 0;
   int recv = nt_ref(nt, id, "receiver");
   if (recv < 0 || an_chunk_family_to_a(c, id) || an_reopen_owner(c, id, CORE_ARRAY) >= 0) return 0;
   switch (infer_type(c, recv)) {
-    case TY_INT_ARRAY: case TY_FLOAT_ARRAY: case TY_POLY_ARRAY: case TY_STR_ARRAY: return mode;
-    case TY_RANGE: return range_enum_redispatch(c, id) ? mode : 0;
+    case TY_INT_ARRAY: case TY_FLOAT_ARRAY: case TY_POLY_ARRAY: case TY_STR_ARRAY: return 1;
+    case TY_RANGE: return range_enum_redispatch(c, id);
     default: return 0;
   }
 }
@@ -867,7 +872,7 @@ int an_program_makes_collector_enum(Compiler *c) {
   static const char *const names[] = { "map", "collect", "select", "filter", "find_all", "reject",
                                        "sort_by", "index", "find_index", "rindex", "find", "detect",
                                        "min_by", "max_by", "minmax_by", "flat_map", "collect_concat",
-                                       "filter_map", "group_by", "partition", NULL };
+                                       "filter_map", "group_by", "partition", "bsearch_index", "chunk", NULL };
   const NodeTable *nt = c->nt;
   if (memo_nt == nt && memo_n == nt->count) return memo;
   memo = 0;
@@ -923,7 +928,7 @@ static int an_program_reads_yielder_yield(Compiler *c) {
   const int *par = NULL;
   for (int id = 0; id < nt->count && !memo; id++) {
     int r = nt_kind(nt, id) == NK_CallNode ? nt_ref(nt, id, "receiver") : -1;
-    if (r < 0 || !sp_streq(nt_str(nt, id, "name"), "yield")) continue;
+    if (r < 0 || !nt_name_is(nt, id, SYM_YIELD)) continue;
     /* (a Yielder is a value: `Fiber.yield v` names a class, and its value
        is what the fiber's next resume hands in, no Enumerator's block) */
     if (nt_is_const_ref_kind(nt_kind(nt, r))) continue;
@@ -987,7 +992,7 @@ int an_blockless_chunk_raises(Compiler *c, int id) {
    not: it yields the items, whatever made them. */
 int an_each_collector_arm(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
-  if (nt_kind(nt, id) != NK_CallNode || !sp_streq(nt_str(nt, id, "name"), "each")) return 0;
+  if (nt_kind(nt, id) != NK_CallNode || !nt_name_is(nt, id, SYM_EACH)) return 0;
   int blk = nt_ref(nt, id, "block"), recv = nt_ref(nt, id, "receiver");
   if (blk < 0 || nt_kind(nt, blk) != NK_BlockNode || recv < 0) return 0;
   /* (an Enumerator's each reads through its enum_each_wrap hop) */
@@ -1345,7 +1350,10 @@ void mark_proc_captures(Compiler *c) {
   McBody *mc_bodies = NULL;
   for (int id = 0; id < nt->count; id++)
     if (a_proc_create_or_lifted(c, id) || a_block_forwarded_to_proc(c, id)) {
-      int body = a_proc_body(c, id); if (body >= 0) a_mark_subtree(c, body, inproc); }
+      int body = a_proc_body(c, id), pn = a_proc_params_node(c, id);
+      if (body >= 0) a_mark_subtree(c, body, inproc);
+      if (pn >= 0) a_mark_subtree(c, pn, inproc);
+    }
 
   /* Which proc frame each node belongs to: the INNERMOST proc whose body
      contains it, or -1 for the enclosing scope's own code. A local written in
@@ -1366,6 +1374,8 @@ void mark_proc_captures(Compiler *c) {
       if (!a_proc_create_or_lifted(c, id) && !a_block_forwarded_to_proc(c, id)) continue;
       int body = a_proc_body(c, id);
       if (body >= 0) a_count_subtree(c, body, pdepth, 0);
+      int pn = a_proc_params_node(c, id);
+      if (pn >= 0) a_count_subtree(c, pn, pdepth, 0);
     }
     int maxd = 0;
     for (int id = 0; id < nt->count; id++) {
@@ -1378,6 +1388,8 @@ void mark_proc_captures(Compiler *c) {
         if (pdepth[id] != d) continue;
         int body = a_proc_body(c, id);
         if (body >= 0) a_stamp_subtree(c, body, procof, id, 0);
+        int pn = a_proc_params_node(c, id);
+        if (pn >= 0) a_stamp_subtree(c, pn, procof, id, 0);
       }
   }
   free(pdepth);

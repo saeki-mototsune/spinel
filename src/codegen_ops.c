@@ -627,6 +627,7 @@ static int (*const bop_emitters[BOPE__COUNT])(Compiler *, const BopCtx *, Buf *)
   [BOPE_ARRAY_MINMAX] = emit_op_array_minmax,
   [BOPE_ARRAY_SORT] = emit_op_array_sort,
   [BOPE_ARRAY_UNIQ] = emit_op_array_uniq,
+  [BOPE_ARRAY_FILL] = emit_op_array_fill,
   [BOPE_ARRAY_NMIN] = emit_op_array_nmin,
   [BOPE_ARRAY_SUM0] = emit_op_array_sum0,
   [BOPE_BOXED_ARRAY_COUNT] = emit_op_boxed_array_count,
@@ -724,6 +725,8 @@ static int emit_selected_op(Compiler *c, const BopCtx *x, int observe, Buf *b) {
 static int emit_builtin_op_ex(Compiler *c, int id, int recv, TyKind rt, const char *name,
                               const char *rtext, int t0, int stage, int observe, Buf *b) {
   if (recv < 0 && rt != BOP_KERNEL) return 0;
+  /* (grapheme_clusters, renamed chars: emit_scalar_call walks clusters) */
+  if (rt == TY_STRING && name && sp_streq(name, "chars") && node_is_grapheme(c->nt, id)) return 0;
   int argc = 0;
   const BuiltinOp *op = cplan_builtin_op_row(c, id, rt, name, stage, &argc);
   BopCtx x = { id, recv, argc, rt, name, op, rtext, t0 };
@@ -760,7 +763,7 @@ int emit_builtin_handle_call(Compiler *c, int id, Buf *b) {
   size_t at = b->len;
   Buf *pre = g_pre;
   size_t pre_at = pre ? pre->len : 0;
-  int mark = view_mark();
+  ViewMark mark = view_mark();
   int recv = nt_ref(c->nt, id, "receiver"), argc;
   call_args(c->nt, id, &argc);
   int explicit_kernel = op->recv == BOP_KERNEL && recv >= 0 && nt_kind(c->nt, recv) != NK_SelfNode;

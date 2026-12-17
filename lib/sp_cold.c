@@ -3210,6 +3210,21 @@ sp_PolyArray *sp_str_chars_poly(const char *s) {SP_GC_ROOT_STR(s);
   return a;
 }
 
+sp_PolyArray *sp_str_gclusters_poly(const char *s) {SP_GC_ROOT_STR(s);
+  sp_PolyArray *a = sp_PolyArray_new();
+  SP_GC_ROOT(a);
+  if (!s) sp_nil_recv("grapheme_clusters");
+  int bin = sp_str_is_binary(s);
+  size_t bl = sp_str_byte_len(s);
+  for (size_t at = 0; at < bl; ) {
+    size_t n = sp_str_gcluster_width(s, bl, at);
+    sp_String *g = bin ? sp_String_from_cbinstr(s + at, n) : sp_String_new_inline_len(s + at, n);
+    sp_PolyArray_push(a, sp_box_obj(g, SP_BUILTIN_STRBUF));
+    at += n;
+  }
+  return a;
+}
+
 /* ---- Native backtrace formatting (spinel --debug) ----
    Moved from spinel_rt.h. The capture itself (backtrace() at raise time)
    stays in the header next to sp_raise_cls; only the cold symbol->Ruby-frame
@@ -5441,6 +5456,7 @@ void sp_Enumerator_scan(void *p) {
   if (e->gen_cap) sp_gc_mark(e->gen_cap);
   if (e->peeked) sp_mark_rbval(e->peek_val);
   if (e->is_bsearch) sp_mark_rbval(e->bsearch_result);
+  if (e->bsearch_src) sp_gc_mark(e->bsearch_src);
   sp_mark_rbval(e->sub_pat);
   sp_mark_rbval(e->size);
   if (e->has_feed) sp_mark_rbval(e->feed);
@@ -5482,7 +5498,7 @@ static void sp_io_codepoint_gen(sp_Fiber *f);
 static int sp_enum_returns_source(sp_Enumerator *e) {
   if (e->gen == sp_io_codepoint_gen) return 1;
   const char *m = e->meth;
-  return m && (strcmp(m, "each") == 0 || strcmp(m, "each_with_index") == 0 ||
+  return m && (strcmp(m, "each") == 0 || strcmp(m, "each_entry") == 0 || strcmp(m, "each_with_index") == 0 ||
                strncmp(m, "cycle(", 6) == 0 || strncmp(m, "combination(", 12) == 0 ||
                strcmp(m, "permutation") == 0 || strncmp(m, "permutation(", 12) == 0 ||
                strncmp(m, "repeated_combination(", 21) == 0 ||
@@ -5524,6 +5540,8 @@ int sp_enum_with_index_gen_pull(sp_Enumerator *run, sp_Fiber **fiber, sp_int *cu
 sp_RbVal sp_enum_with_index_result(sp_Enumerator *e, sp_PolyArray *mapped) {SP_GC_ROOT(e);
   if (e->meth && (strcmp(e->meth, "map") == 0 || strcmp(e->meth, "collect") == 0))
     return sp_box_poly_array(mapped);
+  /* (a sequence's source is not its receiver) */
+  if (e->is_aseq) return sp_aseq_receiver(e);
   if (sp_enum_returns_source(e))
     return e->source;
   sp_raise_cls("NotImplementedError",
@@ -5703,7 +5721,9 @@ static sp_EnumRunStep sp_enum_with_index_pull(sp_EnumDirect *direct, sp_RbVal fe
   sp_RbVal value;
   sp_EnumRunStep step = sp_enum_derived_pull(run, feed, &value);
   if (step != SP_ENUM_RUN_YIELD) {
-    if (step == SP_ENUM_RUN_RETURN) *out = value;
+    /* (an arithmetic sequence's each answers the sequence, its with_index
+       the step's receiver) */
+    if (step == SP_ENUM_RUN_RETURN) *out = run->walk && run->walk->is_aseq ? sp_aseq_receiver(run->walk) : value;
     return step;
   }
   SP_GC_ROOT_RBVAL(value);
@@ -6442,21 +6462,79 @@ static void sp_enum_bsearch_advance(sp_Enumerator *e) {
   sp_RbVal v = e->has_feed ? e->feed : sp_box_nil();
   e->has_feed = FALSE; e->feed = sp_box_nil();
   if (v.tag == SP_TAG_INT) {
-    if (v.v.i == 0) { e->bsearch_result = e->items->data[e->bsearch_mid]; e->bsearch_hi = e->bsearch_mid - 1; }
+    if (v.v.i == 0) { e->bsearch_result = e->bsearch_src->data[e->bsearch_mid]; e->bsearch_hi = e->bsearch_mid - 1; }
     else if (v.v.i < 0) e->bsearch_hi = e->bsearch_mid - 1;
     else e->bsearch_lo = e->bsearch_mid + 1;
   }
   else if (v.tag == SP_TAG_FLT) {
-    if (v.v.f == 0.0) { e->bsearch_result = e->items->data[e->bsearch_mid]; e->bsearch_hi = e->bsearch_mid - 1; }
+    if (v.v.f == 0.0) { e->bsearch_result = e->bsearch_src->data[e->bsearch_mid]; e->bsearch_hi = e->bsearch_mid - 1; }
     else if (v.v.f < 0.0) e->bsearch_hi = e->bsearch_mid - 1;
     else e->bsearch_lo = e->bsearch_mid + 1;
   }
   else if (v.tag != SP_TAG_NIL && !(v.tag == SP_TAG_BOOL && !v.v.b)) {
-    e->bsearch_result = e->items->data[e->bsearch_mid];
+    e->bsearch_result = e->bsearch_src->data[e->bsearch_mid];
     e->bsearch_hi = e->bsearch_mid - 1;
   }
   else e->bsearch_lo = e->bsearch_mid + 1;
   e->bsearch_waiting = FALSE;
+}
+/* The walk of a blockless bsearch's Enumerator that a boxed receiver's each
+   runs (sp_poly_iter_walk): each step's element is the one the block's
+   answer for the step before leads to (the feed), as sp_enum_bsearch_next
+   steps; at the end the walk returns the element found, nil for none,
+   which the each answers */
+typedef struct {
+  sp_EnumDirect direct;
+  sp_Enumerator *search;       /* a copy of the search, which this run moves */
+} sp_BsearchRun;
+static void sp_bsearch_run_scan(void *p) {
+  sp_BsearchRun *run = (sp_BsearchRun *)p;
+  sp_mark_rbval(run->direct.last);
+  if (run->search) sp_gc_mark(run->search);
+}
+static sp_EnumDirect *sp_bsearch_run_fresh(sp_EnumDirect *direct) {
+  sp_BsearchRun *source = (sp_BsearchRun *)direct;
+  SP_GC_ROOT(source);
+  sp_BsearchRun *run = (sp_BsearchRun *)sp_gc_alloc(sizeof *run, NULL, sp_bsearch_run_scan);
+  SP_GC_ROOT(run);
+  run->direct.fresh = direct->fresh;
+  run->direct.pull = direct->pull;
+  sp_Enumerator *s = sp_Enumerator_dup(source->search);
+  sp_gc_wb((void *)run);
+  run->search = s;
+  sp_Enumerator_rewind(s);
+  return &run->direct;
+}
+static sp_EnumRunStep sp_bsearch_run_pull(sp_EnumDirect *direct, sp_RbVal feed, sp_RbVal *out) {
+  sp_BsearchRun *run = (sp_BsearchRun *)direct;
+  SP_GC_ROOT(run); SP_GC_ROOT_RBVAL(feed);
+  sp_Enumerator *e = run->search;
+  /* (a find-any block's 0 is the element found: the search ends there, as the block form's does) */
+  if (e->bsearch_waiting && ((feed.tag == SP_TAG_INT && feed.v.i == 0) || (feed.tag == SP_TAG_FLT && feed.v.f == 0.0))) {
+    e->bsearch_waiting = FALSE;
+    *out = e->bsearch_src->data[e->bsearch_mid];
+    return SP_ENUM_RUN_RETURN;
+  }
+  if (e->bsearch_waiting) { sp_gc_wb((void *)e); e->feed = feed; e->has_feed = TRUE; }
+  sp_enum_bsearch_advance(e);
+  if (e->bsearch_lo > e->bsearch_hi) { *out = e->bsearch_result; return SP_ENUM_RUN_RETURN; }
+  e->bsearch_mid = e->bsearch_lo + (e->bsearch_hi - e->bsearch_lo + 1) / 2;
+  e->bsearch_waiting = TRUE;
+  *out = e->bsearch_src->data[e->bsearch_mid];
+  return SP_ENUM_RUN_YIELD;
+}
+sp_Enumerator *sp_enum_bsearch_walk(sp_Enumerator *e) {
+  SP_GC_ROOT(e);
+  sp_BsearchRun *saved = (sp_BsearchRun *)sp_gc_alloc(sizeof *saved, NULL, sp_bsearch_run_scan);
+  SP_GC_ROOT(saved);
+  saved->direct.fresh = sp_bsearch_run_fresh;
+  saved->direct.pull = sp_bsearch_run_pull;
+  sp_gc_wb((void *)saved);
+  saved->search = e;
+  sp_Enumerator *w = sp_Enumerator_new_direct(&saved->direct, sp_box_nil());
+  SP_GC_ROOT(w);
+  sp_enum_with_src(w, e->source, SPL("bsearch"));
+  return w;
 }
 static sp_RbVal sp_enum_bsearch_next(sp_Enumerator *e) {
   SP_GC_ROOT(e);
@@ -6464,7 +6542,7 @@ static sp_RbVal sp_enum_bsearch_next(sp_Enumerator *e) {
   if (e->bsearch_lo > e->bsearch_hi) sp_raise_stop_iteration(e->bsearch_result);
   e->bsearch_mid = e->bsearch_lo + (e->bsearch_hi - e->bsearch_lo + 1) / 2;
   e->bsearch_waiting = TRUE;
-  return e->items->data[e->bsearch_mid];
+  return e->bsearch_src->data[e->bsearch_mid];
 }
 /* What a materialized Enumerator's each returns, StopIteration#result at
    its end: its source, or a blockless each_with_object's memo */
@@ -6512,7 +6590,7 @@ sp_RbVal sp_enum_peek_item(sp_Enumerator *e) {SP_GC_ROOT(e); sp_gc_wb((void*)e);
       sp_enum_bsearch_advance(e);
       if (e->bsearch_lo > e->bsearch_hi) sp_raise_stop_iteration(e->bsearch_result);
       e->bsearch_mid = e->bsearch_lo + (e->bsearch_hi - e->bsearch_lo + 1) / 2;
-      e->peek_val = e->items->data[e->bsearch_mid]; e->peeked = TRUE;
+      e->peek_val = e->bsearch_src->data[e->bsearch_mid]; e->peeked = TRUE;
     }
     return e->peek_val;
   }
@@ -6541,7 +6619,7 @@ sp_Enumerator *sp_Enumerator_rewind(sp_Enumerator *e) { sp_gc_wb((void*)e);
   if (e->gen == sp_io_codepoint_gen) sp_io_codepoint_rewind(e);
   if (e->gen) { e->fib = NULL; e->gen_finished = FALSE; e->peeked = FALSE; e->gen_result = sp_box_nil(); }
   else { e->cursor = 0; e->gen_finished = FALSE; e->peeked = FALSE; if (SP_UNLIKELY(e->live)) sp_enum_live_rewind(e); }
-  if (e->is_bsearch) { e->bsearch_lo = 0; e->bsearch_hi = e->items ? e->items->len - 1 : -1; e->bsearch_mid = -1; e->bsearch_waiting = FALSE; e->bsearch_result = sp_box_nil(); e->peeked = FALSE; }
+  if (e->is_bsearch) { e->bsearch_lo = 0; e->bsearch_hi = e->bsearch_src ? e->bsearch_src->len - 1 : -1; e->bsearch_mid = -1; e->bsearch_waiting = FALSE; e->bsearch_result = sp_box_nil(); e->peeked = FALSE; }
   e->feed = sp_box_nil(); e->has_feed = FALSE;
   return e;
 }
@@ -6890,16 +6968,16 @@ static void sp_sig_thread_body(sp_Fiber *f) {
     sp_sig_thread_dispatch();
   }
 }
+static int sp_sig_thread_started;
 static void sp_sig_thread_start(void) {
-  static int started = 0;
-  if (started) return;
+  if (sp_sig_thread_started) return;
   int pf[2];
   if (sp_io_make_pipe(pf) != 0) return;
   for (int e = 0; e < 2; e++) { int fl = fcntl(pf[e], F_GETFL, 0); if (fl >= 0) fcntl(pf[e], F_SETFL, fl | O_NONBLOCK); }
   sp_sig_wake[0] = pf[0];
   SP_ATOMIC_STORE(&sp_sig_wake[1], pf[1], __ATOMIC_RELEASE);   /* the handler writes it from here on */
   { extern int sp_sched_single_worker(void); SP_ATOMIC_STORE(&sp_sig_flag_main_too, sp_sched_single_worker(), __ATOMIC_RELAXED); }
-  started = 1;
+  sp_sig_thread_started = 1;
   sp_Thread_spawn_internal(sp_Fiber_new(sp_sig_thread_body));
   /* a delivery recorded before the pipe, whose proc has not run yet */
   if (SP_ATOMIC_LOAD(&sp_sig_pending_flag, __ATOMIC_ACQUIRE)) { char b = 0; ssize_t w = write(pf[1], &b, 1); (void)w; }
@@ -6912,6 +6990,24 @@ static void sp_sig_thread_start(void) {
 static int sp_sig_trapped;
 void sp_sig_threads_began(void) {
   if (sp_sig_trapped) sp_sig_thread_start();
+}
+/* The child of a fork made after the trap thread started: that thread is
+   the parent's and gone with the rest, so a signal is again flagged for the
+   main thread's safe points and waits, as before the first thread, and the
+   child's first thread starts a trap thread of its own (lib/sp_sched.c,
+   sp_sched_fork). */
+void sp_sig_fork_child_threads(void) {
+  if (!sp_sig_thread_started) return;
+  int rfd = sp_sig_wake[0], wfd = sp_sig_wake[1];
+  SP_ATOMIC_STORE(&sp_sig_wake[1], -1, __ATOMIC_RELEASE);
+  sp_sig_wake[0] = -1;
+  if (rfd >= 0) close(rfd);
+  if (wfd >= 0) close(wfd);
+  sp_sig_thread_started = 0;
+  sp_sig_trap_thread = NULL;
+  SP_ATOMIC_STORE(&sp_sig_flag_main_too, 0, __ATOMIC_RELAXED);
+  for (int no = 1; no < SP_SIG_MAX; no++)
+    if (SP_ATOMIC_LOAD(&sp_sig_pending[no], __ATOMIC_ACQUIRE)) SP_ATOMIC_STORE(&sp_sig_pending_flag, 1, __ATOMIC_RELEASE);
 }
 #endif
 void sp_sig_exit_dispatch(void) {
@@ -7099,7 +7195,7 @@ sp_int sp_process_kill1(sp_RbVal sig, sp_int pid) {SP_GC_ROOT_RBVAL(sig);
 /* These searches can stop at their first hit, so CRuby gives their
    Enumerator no size; neither gsub's nor gsub!'s Enumerator has one. */
 sp_bool sp_enum_meth_sizeless(const sp_Enumerator *e) {
-  return e->meth && (strcmp(e->meth, "bsearch") == 0 ||
+  return e->meth && (strcmp(e->meth, "bsearch") == 0 || strcmp(e->meth, "bsearch_index") == 0 ||
                      strcmp(e->meth, "index") == 0 || strcmp(e->meth, "rindex") == 0 ||
                      strcmp(e->meth, "find_index") == 0 || strcmp(e->meth, "find") == 0 ||
                      strcmp(e->meth, "detect") == 0 || strcmp(e->meth, "take_while") == 0 ||
@@ -7116,6 +7212,12 @@ sp_RbVal sp_Enumerator_size(sp_Enumerator *e) {SP_GC_ROOT(e);
   /* an argless cycle is endless unless there is nothing to repeat */
   if (e->endless) return (e->items && e->items->len > 0) ? sp_box_float(1.0 / 0.0) : sp_box_int(0);
   if (sp_enum_meth_sizeless(e)) return sp_box_nil();
+  /* a Float Range's walk (sp_frange_enum_named): its size walks it */
+  {
+    extern int sp_frange_enum_p(const sp_Enumerator *e);    /* lib/sp_poly_cold.c */
+    extern void sp_frange_enum_size_raise(sp_RbVal src);
+    if (sp_frange_enum_p(e)) sp_frange_enum_size_raise(e->source);
+  }
   /* over a String handle, the String's count now */
   if (SP_UNLIKELY(e->live)) return sp_enum_live_size(e);
   if (e->items) return sp_box_int(e->items->len);
@@ -9190,6 +9292,39 @@ void sp_class_freeze_id(sp_int cls_id) {
   sp_int ix = cls_id >= 0 ? cls_id : (3900 - cls_id);
   if (ix >= 0 && ix < 4096) sp_class_frozen_map[ix] = 1;
 }
+#ifdef SP_THREADS
+#include <pthread.h>
+#endif
+/* See sp_alloc.h. A named class keeps its slot for the run; the names past
+   the last slot share slot 0. */
+sp_int sp_class_civ_slot(sp_Class k, sp_int nb) {
+  static char *names[SP_CIV_NAMED_SLOTS];
+  static int n;
+  if (k.name) {
+    sp_int slot = 0;
+#ifdef SP_THREADS
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+#endif
+    int i = 0;
+    while (i < n && strcmp(names[i], k.name) != 0) i++;
+    if (i < n) slot = nb + i;
+    else if (n < SP_CIV_NAMED_SLOTS) {
+      size_t len = strlen(k.name) + 1;
+      char *d = (char *)malloc(len);
+      if (d) {
+        memcpy(d, k.name, len);
+        names[n] = d;
+        slot = nb + n++;
+      }
+    }
+#ifdef SP_THREADS
+    pthread_mutex_unlock(&lock);
+#endif
+    return slot;
+  }
+  return k.cls_id < 0 && k.cls_id > -nb ? -k.cls_id : 0;
+}
 sp_bool sp_class_frozen_id(sp_int cls_id) {
   unsigned char *(*rf)(sp_int) = SP_ATOMIC_LOAD(&sp_rtclass_frozen_fn, __ATOMIC_ACQUIRE);
   if (rf && sp_rtclass_id_p(cls_id)) return (sp_bool)*rf(cls_id);
@@ -9672,7 +9807,12 @@ sp_int sp_io_sysopen(const char *path, sp_int flags, sp_int perm) {SP_GC_ROOT_ST
    nanosleep(); Windows uses Sleep() (milliseconds). Negative or NaN
    inputs no-op. */
 void sp_sleep(sp_float s) {
-  if (!(s > 0.0)) return;
+  if (!(s > 0.0)) {
+#ifdef SP_THREADS
+    if (s == 0.0) sp_fiber_fire_inject_if_pending();
+#endif
+    return;
+  }
 #ifdef SP_THREADS
   /* Scheduler-aware: park the green thread and free its OS worker for others; a
      monitor thread wakes it after the duration (see lib/sp_sched.c). */
@@ -9787,6 +9927,7 @@ void sp_addrinfo_scan(void *p) {
   sp_Addrinfo *a = (sp_Addrinfo *)p;
   if (a->ip) sp_mark_string((void *)a->ip);
   if (a->afname) sp_mark_string((void *)a->afname);
+  if (a->canon) sp_mark_string((void *)a->canon);
 }
 sp_RbVal sp_box_addrinfo(sp_Addrinfo *v) { return sp_box_obj(v, SP_BUILTIN_ADDRINFO); }
 sp_RbVal sp_box_sockopt(sp_SockOpt *v) { return sp_box_obj(v, SP_BUILTIN_SOCKOPT); }
@@ -9804,7 +9945,7 @@ const char *sp_sockopt_inspect(sp_SockOpt *o) {SP_GC_ROOT(o);
    #remote_address. `stype` is SOCK_STREAM / SOCK_DGRAM, 0 for a bare address. */
 sp_Addrinfo *sp_addrinfo_new(const char *ip, sp_int port, sp_int stype, sp_int is_unix) {SP_GC_ROOT_STR(ip);
   sp_Addrinfo *a = (sp_Addrinfo *)sp_gc_alloc(sizeof(sp_Addrinfo), NULL, sp_addrinfo_scan);
-  a->ip = NULL; a->afname = NULL;
+  a->ip = NULL; a->afname = NULL; a->canon = NULL;
   SP_GC_ROOT(a);
   /* each sprintf can collect and promote the rooted object, so each store
      takes the barrier after the allocation it stores: one barrier after
@@ -9815,6 +9956,7 @@ sp_Addrinfo *sp_addrinfo_new(const char *ip, sp_int port, sp_int stype, sp_int i
   s = sp_sprintf("%s", is_unix ? "AF_UNIX" : v6 ? "AF_INET6" : "AF_INET");
   sp_gc_wb((void *)a); a->afname = sp_str_retained(s);
   a->afamily = is_unix ? AF_UNIX : v6 ? AF_INET6 : AF_INET;
+  a->pfamily = a->afamily;
   a->port = port;
   a->socktype = stype;
   a->protocol = 0;
@@ -9829,6 +9971,7 @@ sp_Addrinfo *sp_addrinfo_empty(sp_int stype) {
   const char *s = sp_sprintf("%s", "AF_UNSPEC");
   sp_gc_wb((void *)a); a->afname = sp_str_retained(s);
   a->afamily = AF_UNSPEC;
+  a->pfamily = AF_UNSPEC;
   return a;
 }
 const char *sp_addrinfo_inspect(sp_Addrinfo *a) {SP_GC_ROOT(a);
@@ -9851,9 +9994,13 @@ const char *sp_addrinfo_inspect(sp_Addrinfo *a) {SP_GC_ROOT(a);
   }
   const char *st = a->socktype == SOCK_DGRAM ? " UDP"
                  : a->socktype == SOCK_STREAM ? " TCP" : "";
+  /* the host name it was resolved from follows in parentheses, as CRuby's */
+  const char *cn = a->canon ? sp_sprintf(" (%s)", a->canon) : "";
+  /* port 0 shows the address alone, an IPv6 one without brackets */
+  if (a->port == 0) return sp_sprintf("#<Addrinfo: %s%s%s>", a->ip, st, cn);
   if (strcmp(a->afname, "AF_INET6") == 0)
-    return sp_sprintf("#<Addrinfo: [%s]:%lld%s>", a->ip, (long long)a->port, st);
-  return sp_sprintf("#<Addrinfo: %s:%lld%s>", a->ip, (long long)a->port, st);
+    return sp_sprintf("#<Addrinfo: [%s]:%lld%s%s>", a->ip, (long long)a->port, st, cn);
+  return sp_sprintf("#<Addrinfo: %s:%lld%s%s>", a->ip, (long long)a->port, st, cn);
 }
 const char *sp_brat_to_s(sp_BigRational *r) {SP_GC_ROOT(r);
   /* Each text is a fresh string-heap string that nothing but its local refers
