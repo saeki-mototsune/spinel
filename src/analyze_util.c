@@ -6772,6 +6772,13 @@ TyKind method_call_ret(Compiler *c, int mi, int call_id) {
   }
   return c->scopes[mi].ret;
 }
+/* Is every call of the method around call_id given a block (bp_method's BP_WITH)? method_call_ret types the
+   `{ |__fwd| yield __fwd }` a forwarded `&b` became by the block arm alone there, and codegen decides the
+   spliced `block_given?` by it too (static_block_given_cond). */
+int an_encl_always_given_block(Compiler *c, int call_id) {
+  Scope *encl = call_id >= 0 ? comp_scope_of(c, call_id) : NULL;
+  return encl && bp_method(c, (int)(encl - c->scopes), NULL) == BP_WITH;
+}
 int is_proc_constant(const NodeTable *nt, int n) {
   if (n < 0) return 0;
   NodeKind k = nt_kind(nt, n);
@@ -9342,8 +9349,11 @@ const LowerRow *lower_row_nt(const NodeTable *nt, int id, int family) {
       if (r->recv_const && !lower_const_is(nt, nt_ref(nt, recv, "receiver"), r->recv_const)) continue;
       if (!lower_args_fit(nt, recv, r->rargc_min, r->rargc_max, r->rflags)) continue;
     }
-    if (r->recv_calls && recv >= 0 && nt_kind(nt, recv) == NK_CallNode && nt_ref(nt, recv, "block") < 0) {
-      const char *rn = nt_str(nt, recv, "name");
+    /* (an each on a held Enumerator, lowered onto the local that holds its source: that source's call) */
+    int rc = r->recv_calls ? (int)nt_int(nt, id, "enum_held_src", -1) : -1;
+    if (rc < 0) rc = recv;
+    if (r->recv_calls && rc >= 0 && nt_kind(nt, rc) == NK_CallNode && nt_ref(nt, rc, "block") < 0) {
+      const char *rn = nt_str(nt, rc, "name");
       int k = 0;
       while (rn && r->recv_calls[k] && !sp_streq(rn, r->recv_calls[k])) k++;
       if (!rn || !r->recv_calls[k]) continue;
