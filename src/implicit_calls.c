@@ -152,9 +152,10 @@ static int ic_calls(Compiler *c, int id, IcSink *s, IcMode mode) {
       if (s->roles & BCR_ARG) ic_push(s, "to_int", id, BCR_ARG, 0, NULL);
       return s->n;
     }
-    /* ENV writes convert their two arguments through to_str. ENV is a
-       singleton value, so the core class callback rows have no row for it. */
-    if (nk == NK_CallNode && is_store_alias(name) && call_plain_argc(c, id) == 2) {
+    /* ENV converts both store operands and every values_at name through
+       to_str. This singleton has no core class callback row. */
+    if (nk == NK_CallNode && (sp_streq(name, "values_at") ||
+                              (is_store_alias(name) && call_plain_argc(c, id) == 2))) {
       int recv = nt_ref(nt, id, "receiver");
       int env = c->ic && c->ic->typed ? env_value_recv(c, recv, comp_ntype(c, recv))
                 : nt_kind(nt, recv) == NK_ConstantReadNode && nt_name_is(nt, recv, SYM_ENV);
@@ -222,6 +223,7 @@ static int ic_pattern_host_kind(NodeKind k) {
   switch (k) {
   case NK_InNode: case NK_ArrayPatternNode: case NK_FindPatternNode: case NK_HashPatternNode: case NK_AlternationPatternNode:
   case NK_CapturePatternNode: case NK_MatchPredicateNode: case NK_MatchRequiredNode:
+  case NK_PinnedVariableNode: case NK_PinnedExpressionNode:
     return 1;
   default:
     return 0;
