@@ -4,7 +4,8 @@
 # C toolchain a compiled program needs, on Ubuntu 24.04 -- the same toolchain
 # CI's ubuntu-latest/gcc lane builds and tests with (gcc 13, glibc 2.39,
 # OpenSSL 3.0). Published by .github/workflows/docker.yml on every push to
-# master as ghcr.io/<owner>/spinel (the tags are listed there).
+# master and every release tag as ghcr.io/<owner>/spinel (the tags are
+# listed there).
 #
 #   docker run --rm -v "$PWD:/work" ghcr.io/<owner>/spinel spinel app.rb
 #   docker run --rm -v "$PWD:/work" ghcr.io/<owner>/spinel spin build

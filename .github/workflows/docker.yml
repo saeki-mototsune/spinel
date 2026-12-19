@@ -1,43 +1,61 @@
 name: Docker image
 
-# Every push to master builds the image the Dockerfile describes (the compiler,
-# spin and the tools, plus the C toolchain a compiled program needs) for
-# linux/amd64 and linux/arm64, each on a native runner, and publishes the
-# manifest list as this repository's package on GitHub Container Registry:
-# ghcr.io/<owner>/spinel. It is tagged
+# Builds the image the Dockerfile describes (the compiler, spin and the
+# tools, plus the C toolchain a compiled program needs) for linux/amd64 and
+# linux/arm64, each on a native runner, and publishes the manifest list as
+# this repository's package on GitHub Container Registry:
+# ghcr.io/<owner>/spinel. Two kinds of build, tagged differently:
 #
-#   latest          the newest master build
-#   YYYY.MM.DD.N    the version: the commit's date (UTC) and N, the number of
-#                   commits on master's first-parent line up to it, so a later
-#                   build sorts later and one commit always gets the same name.
-#                   The shape of a release tag, but every master build has one:
-#                   only the release list says which of them are releases.
-#   sha-<rev>       the commit, for pinning
-#   YYYY.MM.DD[.N]  the release name too, when the commit is exactly a release tag
-#                   of another name than the version
+#   a push to master
+#     latest          the newest master build
+#     sha-<rev>       the commit, for pinning
+#   a pushed release tag (YYYY.MM.DD or YYYY.MM.DD.N, release.yml's patterns)
+#     <the tag>       e.g. 2026.12.14.16721
+#
+# A master build never takes a release-shaped tag. Its commit is usually
+# pushed before the release tag is, so its `spinel --version` names the
+# previous release plus a commit count ("2026.12.11.16719+2"): an image
+# tagged with the new release's name from that build would claim a version
+# it does not carry. Only the tag's own build, which sees the tag, publishes
+# under the release name, and it checks first that `spinel --version` in the
+# image on each platform says exactly that release.
 #
 # `spinel --version` inside the image says what a `make` of the same commit
 # says: the release and revision come from the Makefile's own stamp rule here
 # and reach the Dockerfile as build args (the build context carries no .git).
 #
 # Each platform is built and pushed by digest, then one manifest list carrying
-# both digests gets the tags: the two builds never race for a tag. Re-runnable
-# by hand (workflow_dispatch) on any branch; only a default-branch build moves
-# `latest`.
+# both digests gets the tags: the two builds never race for a tag.
+#
+# Re-runnable by hand (workflow_dispatch). With the `tag` input it rebuilds
+# that release tag and overwrites its image (for a tag pushed before this
+# workflow built tags, or whose image came from the wrong build); the
+# workflow file used is the one on the branch dispatched from, so this works
+# for old tags too. Without it, it builds the branch dispatched on, as a push
+# would; only a default-branch build moves `latest`.
 
 on:
   push:
     branches: [master, main]
+    tags:
+      - "[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]"
+      - "[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9]*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to (re)build the image for; empty builds the branch"
+        required: false
+        default: ""
 
 permissions:
   contents: read
   packages: write
 
-# One publish at a time per branch, in push order and never cancelled midway,
-# so `latest` ends on the newest commit even when pushes land back to back.
+# One publish at a time per branch or tag, in push order and never cancelled
+# midway, so `latest` ends on the newest commit even when pushes land back to
+# back.
 concurrency:
-  group: docker-${{ github.ref }}
+  group: docker-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -51,39 +69,63 @@ jobs:
     timeout-minutes: 5
     outputs:
       image: ${{ steps.stamp.outputs.image }}
+      sha: ${{ steps.stamp.outputs.sha }}
+      shatag: ${{ steps.stamp.outputs.shatag }}
       release: ${{ steps.stamp.outputs.release }}
       rev: ${{ steps.stamp.outputs.rev }}
-      version: ${{ steps.stamp.outputs.version }}
-      release_tag: ${{ steps.stamp.outputs.release_tag }}
+      tag: ${{ steps.stamp.outputs.tag }}
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0   # the release stamp (git describe) and the commit count need the history and the tags
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0   # the release stamp (git describe) needs the history and the tags
 
-      - name: Compute the release stamp and the image version
+      - name: Compute the release stamp and the image's names
         id: stamp
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           # The package is named after the repository; ghcr.io wants it in lower case.
           image="$REGISTRY/${GITHUB_REPOSITORY,,}"
+          # The release tag this build is for, if it is one: the dispatch
+          # input, or the pushed tag.
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ] && [ "$GITHUB_REF_TYPE" = tag ]; then tag="$GITHUB_REF_NAME"; fi
+          if [ -n "$tag" ]; then
+            # The release tag patterns are release.yml's and the Makefile's.
+            case "$tag" in
+              [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]) ;;
+              [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9]*) ;;
+              *) echo "::error::$tag is not a release tag (YYYY.MM.DD or YYYY.MM.DD.N)"; exit 1 ;;
+            esac
+            if [ "$(git rev-parse HEAD)" != "$(git rev-parse "refs/tags/$tag^{commit}")" ]; then
+              echo "::error::the checkout is not at tag $tag"; exit 1
+            fi
+          fi
           # The Makefile's rule, not a copy of it: the image's `spinel --version`
           # is then exactly what a build of this commit from the tree prints.
           make build/csrc/spinel_rev.h NO_CCACHE=1 >/dev/null
           release=$(sed -n 's/^#define SPINEL_RELEASE "\(.*\)"/\1/p' build/csrc/spinel_rev.h)
           rev=$(sed -n 's/^#define SPINEL_BUILD_REV "\(.*\)"/\1/p' build/csrc/spinel_rev.h)
-          date=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y.%m.%d)
-          count=$(git rev-list --count --first-parent HEAD)
-          # The release tag patterns are release.yml's and the Makefile's.
-          release_tag=$(git describe --tags --exact-match \
-                          --match '[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]' \
-                          --match '[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9]*' 2>/dev/null || true)
+          sha=$(git rev-parse HEAD)
+          # The pinning tag a master build gets (docker/metadata-action's
+          # type=sha form), from the commit built rather than github.sha,
+          # which a tag dispatched from master does not share.
+          shatag="sha-${sha:0:7}"
+          if [ -n "$tag" ] && [ "$release" != "$tag" ]; then
+            # Another release tag on the same commit would make git describe
+            # name that one: the image would not say it is $tag.
+            echo "::error::a build of tag $tag would say it is release $release"; exit 1
+          fi
           {
             echo "image=$image"
+            echo "sha=$sha"
+            echo "shatag=$shatag"
             echo "release=$release"
             echo "rev=$rev"
-            echo "version=$date.$count"
-            echo "release_tag=$release_tag"
+            echo "tag=$tag"
           } >> "$GITHUB_OUTPUT"
-          echo "spinel $release ($rev): $image version $date.$count${release_tag:+, release $release_tag}"
+          echo "spinel $release ($rev): $image${tag:+:$tag}"
 
   build:
     name: build (${{ matrix.platform }})
@@ -103,6 +145,8 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.version.outputs.sha }}
 
       - name: Name the platform for the artifact (linux/amd64 -> linux-amd64)
         env:
@@ -125,7 +169,8 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ needs.version.outputs.image }}
-          tags: type=raw,value=${{ needs.version.outputs.version }}
+          tags: type=raw,value=${{ needs.version.outputs.tag || needs.version.outputs.shatag }}
+          labels: org.opencontainers.image.revision=${{ needs.version.outputs.sha }}
 
       - name: Build and push by digest
         id: build
@@ -144,6 +189,28 @@ jobs:
           provenance: false
           cache-from: type=gha,scope=${{ env.PLATFORM_PAIR }}
           cache-to: type=gha,mode=max,scope=${{ env.PLATFORM_PAIR }}
+
+      # The image just pushed, run on its own platform before any tag points
+      # at it: `spinel --version` must name the release and revision this
+      # build is for. For a release tag that is the tag itself.
+      - name: Check the image's spinel --version
+        env:
+          IMAGE: ${{ needs.version.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          PLATFORM: ${{ matrix.platform }}
+          RELEASE: ${{ needs.version.outputs.release }}
+          REV: ${{ needs.version.outputs.rev }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          out=$(docker run --rm --platform "$PLATFORM" "$IMAGE@$DIGEST" spinel --version)
+          echo "$out"
+          case "$out" in
+            "spinel $RELEASE ($REV)"*) ;;
+            *) echo "::error::expected spinel $RELEASE ($REV), got: $out"; exit 1 ;;
+          esac
+          if [ -n "$TAG" ] && [ "$RELEASE" != "$TAG" ]; then
+            echo "::error::the image for tag $TAG says it is $RELEASE"; exit 1
+          fi
 
       - name: Export the digest
         env:
@@ -189,15 +256,16 @@ jobs:
           DOCKER_METADATA_ANNOTATIONS_LEVELS: index
         with:
           images: ${{ needs.version.outputs.image }}
-          # Priorities order the list; the first entry is what the version
-          # annotation names. The release line is disabled off a release tag
-          # and when the release is named as the version already is; its
-          # placeholder value is there only because a raw tag needs one.
+          # A release tag's build gets the tag's name and nothing else; a
+          # branch build gets sha-<rev>, and `latest` too when the branch is
+          # the default one. Priorities order the list; the first entry is
+          # what the version annotation names. The release line's fallback
+          # value is there only because a raw tag needs one.
           tags: |
-            type=raw,value=${{ needs.version.outputs.version }},priority=1000
-            type=raw,value=${{ needs.version.outputs.release_tag || 'unreleased' }},enable=${{ needs.version.outputs.release_tag != '' && needs.version.outputs.release_tag != needs.version.outputs.version }},priority=900
-            type=sha,priority=800
-            type=raw,value=latest,enable={{is_default_branch}},priority=700
+            type=raw,value=${{ needs.version.outputs.tag || 'unreleased' }},enable=${{ needs.version.outputs.tag != '' }},priority=1000
+            type=raw,value=${{ needs.version.outputs.shatag }},enable=${{ needs.version.outputs.tag == '' }},priority=800
+            type=raw,value=latest,enable=${{ needs.version.outputs.tag == '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }},priority=700
+          annotations: org.opencontainers.image.revision=${{ needs.version.outputs.sha }}
 
       - name: Create the manifest list and push it
         working-directory: ${{ runner.temp }}/digests
@@ -214,5 +282,5 @@ jobs:
       - name: Inspect the published image
         env:
           IMAGE: ${{ needs.version.outputs.image }}
-          VERSION: ${{ needs.version.outputs.version }}
-        run: docker buildx imagetools inspect "$IMAGE:$VERSION"
+          NAME: ${{ needs.version.outputs.tag || needs.version.outputs.shatag }}
+        run: docker buildx imagetools inspect "$IMAGE:$NAME"
