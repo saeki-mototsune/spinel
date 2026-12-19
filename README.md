@@ -531,9 +531,9 @@ Override install prefix: `make install PREFIX=$HOME/.local`
 
 ### Docker image
 
-Every push to `master` also publishes the built toolchain as an image on
-GitHub Container Registry, for `linux/amd64` and `linux/arm64`
-(`.github/workflows/docker.yml` builds the `Dockerfile`). It carries
+Every push to `master`, and every release tag, also publishes the built
+toolchain as an image on GitHub Container Registry, for `linux/amd64` and
+`linux/arm64` (`.github/workflows/docker.yml` builds the `Dockerfile`). It carries
 `spinel`, `spin` and the `spinel-*` tools with the C toolchain a compiled
 program needs, on Ubuntu 24.04; CRuby is not in it.
 
@@ -543,9 +543,11 @@ docker run --rm -v "$PWD:/work" ghcr.io/saeki-mototsune/spinel spinel app.rb
 docker run --rm -it -v "$PWD:/work" ghcr.io/saeki-mototsune/spinel   # a shell in the tree
 ```
 
-The tags are `latest`; the version, `YYYY.MM.DD.N` (the commit's date and
-its position on `master`, e.g. `2026.09.26.10234`); `sha-<rev>` (the
-commit); and the release name when the commit is a release tag.
+A release tag's build is tagged with the release name (e.g.
+`ghcr.io/saeki-mototsune/spinel:2026.12.14.16721`); a `master` build is
+tagged `latest` and `sha-<rev>` (the commit) only, never with a release
+name, since it usually runs before the release tag is pushed and would name
+the previous release.
 `spinel --version` inside the image names the same release and revision a
 `make` of that commit prints.
 
