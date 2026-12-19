@@ -1403,7 +1403,7 @@ static FxConst *fx_const_add(FxClass *c, sp_sym name, sp_RbVal v) {
      none at the start of the program, when the builtin constants are made */
   const FxFrameStack *s = L.nsources > 0 ? fx_fs() : NULL;
   const pm_node_t *at = s && s->depth ? s->tr[s->depth - 1].at : NULL;
-  c->consts[c->nconsts] = (FxConst){ name, v, NULL, 0, at };
+  c->consts[c->nconsts] = (FxConst){ name, v, NULL, 0, 0, at };
   return &c->consts[c->nconsts++];
 }
 
@@ -1458,6 +1458,7 @@ static void fx_const_set(FxClass *c, sp_sym name, sp_RbVal v) {
     free((char *)k->autoload);
     k->autoload = NULL;
     k->loading = 0;
+    k->internal = 0;
     k->value = v;
     return;
   }
@@ -1478,6 +1479,13 @@ static void fx_autoload_set(FxClass *c, sp_sym name, const char *path) {
   if (!k) k = fx_const_add(c, name, sp_box_nil());
   free((char *)k->autoload);
   k->autoload = strdup(path);
+  k->internal = 0;
+}
+
+static void fx_autoload_builtin(FxClass *c, sp_sym name, const char *path) {
+  fx_autoload_set(c, name, path);
+  FxConst *k = fx_const_own(c, name);
+  if (k && k->autoload) k->internal = 1;
 }
 
 /* The path of the autoload of c for autoload?: NULL for a constant that
@@ -1520,15 +1528,27 @@ static const char *fx_autoload_path(const FxClass *c, sp_sym name, int inherit) 
    not define the constant, or a require loaded it already (a `class Set` in
    the file of Set, which a require runs now), the autoload goes and the
    constant is not defined: NULL. */
+static void fx_autoload_require(const char *path) {
+  SP_GC_SAVE();
+  sp_RbVal arg = fx_new_string((const uint8_t *)path, strlen(path));
+  SP_GC_ROOT_RBVAL(arg);
+  fx_send(L.main, "require", 1, &arg);
+}
+
 static FxConst *fx_const_load(FxClass *c, sp_sym name, FxConst *k) {
   /* a copy: the definition of the constant in the file frees k->autoload,
      and the require reads the path after the file ran */
   char *const path = strdup(k->autoload);
+  const int internal = k->internal;
   k->loading = 1;
   const int depth = fx_fs()->depth;
   FX_TRY_PUSH();
   if (setjmp(sp_exc_stack[sp_exc_top - 1]) == 0) {
-    if (path[0] == '/' || !strncmp(path, "./", 2) || !strncmp(path, "../", 3)) fx_require(NULL, path, 0);
+    /* a feature that a require provided already runs no require, nor the hook of one */
+    if (!internal) {
+      if (!fx_autoload_provided(path)) fx_autoload_require(path);
+    }
+    else if (path[0] == '/' || !strncmp(path, "./", 2) || !strncmp(path, "../", 3)) fx_require(NULL, path, 0);
     else fx_require_lib(path);
     sp_exc_top--;
     fx_autoload_ran(path);
@@ -1899,6 +1919,18 @@ static FxSubTail *fx_bsub_tail(sp_RbVal v) {
   if (h) return &h->t;
   FxStrSub *s = fx_strsub_of(v);
   return s ? &s->t : NULL;
+}
+
+/* The runtime hands a hook an instance of a class under Array, Hash or String
+   boxed under its class (sp_poly_bsub_obj); the value of the program is the
+   box of its handle. Any other value comes back as it was. */
+static sp_RbVal fx_bsub_unview(sp_RbVal v) {
+  if (v.tag != SP_TAG_OBJ || v.cls_id < FX_CLS_BASE || !v.v.p) return v;
+  const sp_gc_hdr *h = (const sp_gc_hdr *)v.v.p - 1;
+  if (h->scan == fx_arysub_scan) v.cls_id = SP_BUILTIN_POLY_ARRAY;
+  else if (h->scan == fx_hashsub_scan) v.cls_id = SP_BUILTIN_POLY_POLY_HASH;
+  else if (h->scan == fx_strsub_scan) v.cls_id = SP_BUILTIN_STRBUF;
+  return v;
 }
 
 /* The class of an instance, for the runtime; -1 for a plain value. */
@@ -2394,12 +2426,36 @@ static const char *fx_default_to_s(int cls_id, void *p) {
   return sp_sprintf("#<%s:0x%016llx>", fx_hook_class_name(cls_id), (unsigned long long)(uintptr_t)p);
 }
 
+/* The Array that instance_variables_to_inspect returns, or NULL for nil or
+   when the object has no such method */
+static sp_PolyArray *fx_ivars_to_inspect(sp_RbVal obj) {
+  FxMethod *m = fx_find_method(fx_lookup_class(obj), sp_sym_intern("instance_variables_to_inspect"));
+  if (!m) return NULL;
+  sp_RbVal v = fx_invoke(m, obj, 0, NULL);
+  if (v.tag == SP_TAG_NIL) return NULL;
+  if (v.tag != SP_TAG_OBJ || !sp_poly_is_array_kind(v.cls_id))
+    sp_raise_cls("TypeError", sp_sprintf("Expected #instance_variables_to_inspect to return an Array or nil, but it returned %s",
+                                         sp_poly_class_name(v)));
+  return sp_poly_to_poly_array(v);
+}
+
+static int fx_ivar_names_has(const sp_PolyArray *a, sp_sym s) {
+  for (sp_int j = 0; j < a->len; j++)
+    if (a->data[j].tag == SP_TAG_SYM && a->data[j].v.i == (sp_int)s) return 1;
+  return 0;
+}
+
 static const char *fx_default_inspect(int cls_id, void *p) {
   if (p == L.main.v.p) return SPL("main");
   FxClass *c = fx_class_by_id(cls_id);
   if (fx_record_of(c)) return fx_record_inspect(sp_box_obj(p, cls_id));
   if (c->native) return fx_default_to_s(cls_id, p);
   FxObject *o = (FxObject *)p;
+  /* CRuby asks the hook before its recursion check */
+  sp_PolyArray *only = fx_ivars_to_inspect(sp_box_obj(p, cls_id));
+  SP_GC_ROOT(only);
+  /* an empty list: the identity alone, at each visit */
+  if (only && only->len == 0) return fx_default_to_s(cls_id, p);
   if (sp_poly_recur_seen(SP_POLY_RECUR_INSPECT, p, NULL))
     return sp_sprintf("#<%s:0x%016llx ...>", c->name, (unsigned long long)(uintptr_t)p);
   int mark = sp_poly_recur_push(SP_POLY_RECUR_INSPECT, p, NULL);
@@ -2408,6 +2464,7 @@ static const char *fx_default_inspect(int cls_id, void *p) {
   int first = 1;
   for (int i = 0; o->iv && i < c->nivars && i < o->iv->len; i++) {
     if (fx_ivar_gone(o->iv->data[i]) || sp_sym_to_s(c->ivars[i])[0] != '@') continue;
+    if (only && !fx_ivar_names_has(only, c->ivars[i])) continue;
     sp_String_append(out, first ? " " : ", ");
     sp_String_append(out, sp_sym_to_s(c->ivars[i]));
     sp_String_append(out, "=");
@@ -2473,12 +2530,17 @@ static sp_RbVal fx_hook_obj_inspect(int cls_id, void *p, int *found) {
 /* The runtime asks a user object for an operator (==, <=>, + ...) through
    this hook, for example inside Array#include? or Array#sort. */
 static __attribute__((noreturn)) void fx_cmp_failed(sp_RbVal a, sp_RbVal b) {
+  /* (rb_cmperr names a special constant -- nil, true, false, a Symbol, a small
+     Integer, a Float -- by its inspect, any other value by its class) */
+  int special = b.tag == SP_TAG_NIL || b.tag == SP_TAG_BOOL || b.tag == SP_TAG_INT || b.tag == SP_TAG_FLT ||
+                b.tag == SP_TAG_SYM;
   sp_raise_cls("ArgumentError", sp_sprintf("comparison of %s with %s failed", sp_poly_class_name(a),
-                                           b.tag == SP_TAG_NIL ? "nil" : sp_poly_class_name(b)));
+                                           special ? sp_poly_inspect(b) : sp_poly_class_name(b)));
 }
 
 /* Comparable on a Fluxpinel object: an operator that the class does not define
-   answers from its <=>. Answers 0 when it does not apply. */
+   answers from its <=>. Answers 0 when it does not apply: a class with a <=>
+   that does not include Comparable has no such operator. */
 static int fx_comparable(const char *op, sp_RbVal a, sp_RbVal b, sp_RbVal *out) {
   int lt = !strcmp(op, "<"), le = !strcmp(op, "<="), gt = !strcmp(op, ">"), ge = !strcmp(op, ">=");
   int eq = !strcmp(op, "==");
@@ -2488,14 +2550,22 @@ static int fx_comparable(const char *op, sp_RbVal a, sp_RbVal b, sp_RbVal *out) 
      == by its bytes, whatever <=> the program wrote */
   if (eq && (!fx_is_a(a, comparable) || fx_is_string_class(fx_lookup_class(a)))) return 0;
   FxMethod *cmp = fx_find_method(fx_lookup_class(a), sp_sym_intern("<=>"));
-  if (!cmp && !fx_is_a(a, comparable)) return 0;
+  if (!fx_is_a(a, comparable)) return 0;
   /* no <=> in the program: Object#<=>, 0 for the same object or for an
      == of the program that answers true (Comparable#== would come back
      here), else nil */
   int same = a.tag == b.tag && a.v.p == b.v.p;
   FxMethod *eqm = cmp || same ? NULL : fx_find_method(fx_lookup_class(a), sp_sym_intern("=="));
   if (eqm && sp_poly_truthy(fx_invoke(eqm, a, 1, &b))) same = 1;
-  sp_RbVal c = cmp ? fx_invoke(cmp, a, 1, &b) : same ? sp_box_int(0) : sp_box_nil();
+  /* a subclass of String compares as String#<=> does */
+  int strcmpm = !cmp && fx_is_string_class(fx_lookup_class(a));
+  /* (the hook gets the instance under its class id, over the same String handle) */
+  sp_RbVal as = a;
+  as.cls_id = SP_BUILTIN_STRBUF;
+  const char *sa = strcmpm ? sp_rbval_string_bytes(as) : NULL, *sb = strcmpm && sp_rbval_is_string(b) ? sp_rbval_string_bytes(b) : NULL;
+  int strok = sa && sb;
+  sp_int strc = strok ? sp_str_cmp_bytes(sa, sb) : 0;
+  sp_RbVal c = cmp ? fx_invoke(cmp, a, 1, &b) : strok ? sp_box_int(strc) : same ? sp_box_int(0) : sp_box_nil();
   if (c.tag != SP_TAG_INT) {
     if (eq) { *out = sp_box_bool(0); return 1; }
     fx_cmp_failed(a, b);
@@ -2516,6 +2586,10 @@ static sp_RbVal fx_hook_binop_u(const char *op, sp_RbVal a, sp_RbVal b, sp_bool 
     return fx_send(a, op, 1, &b);
   }
   if (!m) {
+    /* an Array has no <, <=, > or >= (a Hash has, as subset tests) */
+    if ((!strcmp(op, "<") || !strcmp(op, "<=") || !strcmp(op, ">") || !strcmp(op, ">=")) &&
+        fx_is_array_class(fx_lookup_class(a)) && !fx_is_a(a, fx_builtin("Comparable")))
+      fx_no_method(a, op, FX_MISS_METHOD);
     if (!fx_comparable(op, a, b, &out)) return sp_box_nil();
     *handled = TRUE;
     return out;
@@ -2890,7 +2964,8 @@ static int fx_object_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
   }
   /* Comparable#between? and #clamp from the operators, which answer from
      <=> (fx_comparable) */
-  if (argc == 2 && fx_is_fx_object(r) && (!strcmp(name, "between?") || !strcmp(name, "clamp"))) {
+  if (argc == 2 && fx_is_fx_object(r) && (!strcmp(name, "between?") || !strcmp(name, "clamp")) &&
+      fx_is_a(r, fx_builtin("Comparable"))) {
     sp_RbVal lo = argv[0], hi = argv[1];
     int below = sp_poly_truthy(fx_send(r, "<", 1, &lo));
     int above = sp_poly_truthy(fx_send(r, ">", 1, &hi));

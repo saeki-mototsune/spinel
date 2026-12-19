@@ -104,15 +104,15 @@ void ensure_hash_dproc_set_tramp(TyKind hrt) {
   const char *hn = ty_hash_cname(hrt);
   char key[96];
   snprintf(key, sizeof key, " _sp_hash_dproc_set_%s(", hn);
-  if (g_procs.p && strstr(g_procs.p, key)) return;
+  if (g_pbuf.procs.p && strstr(g_pbuf.procs.p, key)) return;
   TyKind kt = ty_hash_key(hrt);
   const char *keyct = kt == TY_SYMBOL ? "sp_sym" : kt == TY_STRING ? "const char *" : "sp_RbVal";
   const char *kbox = kt == TY_SYMBOL ? "sp_box_sym(_key)"
                    : kt == TY_STRING ? "sp_box_str_new(_key)" : "_key";
-  buf_printf(&g_proc_protos,
+  buf_printf(&g_pbuf.proc_protos,
     "static sp_RbVal _sp_hash_dproc_set_%s(sp_%sHash *_self_h, %s _key, void *_dproc_self);\n",
     hn, hn, keyct);
-  buf_printf(&g_procs,
+  buf_printf(&g_pbuf.procs,
     "static sp_RbVal _sp_hash_dproc_set_%s(sp_%sHash *_self_h, %s _key, void *_dproc_self) {\n"
     "  SP_GC_ROOT(_self_h);\n"
     "  SP_GC_ROOT(_dproc_self);\n"
@@ -196,7 +196,7 @@ int emit_op_hash_default_proc(Compiler *c, const BopCtx *x, Buf *b) {
   }
   char key[64];
   snprintf(key, sizeof key, " _hdp_tramp_%s(", hnn);
-  if (!g_procs.p || !strstr(g_procs.p, key)) {
+  if (!g_pbuf.procs.p || !strstr(g_pbuf.procs.p, key)) {
     int set = prog_calls_default_proc_set(c);
     char set_check[128] = "";
     if (set) {
@@ -204,12 +204,12 @@ int emit_op_hash_default_proc(Compiler *c, const BopCtx *x, Buf *b) {
       snprintf(set_check, sizeof set_check,
                "  if (h->dproc == _sp_hash_dproc_set_%s) return (sp_Proc *)h->dproc_self;\n", hnn);
     }
-    if (!g_needs_proc_poly_argslot) {
-      g_needs_proc_poly_argslot = 1;
-      buf_puts(&g_proc_protos, "extern SP_TLS sp_RbVal _sp_proc_poly_args[SP_PROC_ARG_SLOTS];\n");
+    if (!g_cgp.needs_proc_poly_argslot) {
+      g_cgp.needs_proc_poly_argslot = 1;
+      buf_puts(&g_pbuf.proc_protos, "extern SP_TLS sp_RbVal _sp_proc_poly_args[SP_PROC_ARG_SLOTS];\n");
     }
     const char *kexpr = hdp_v == 0 ? "(sp_sym)sp_poly_to_i(_sp_proc_poly_args[1])" : "_sp_proc_poly_args[1]";
-    buf_printf(&g_procs,
+    buf_printf(&g_pbuf.procs,
       "static sp_int _hdp_tramp_%s(void *cap, sp_int argc, sp_int *args) {\n"
       "  sp_%sHash *src = (sp_%sHash *)cap; (void)args;\n"
       "  sp_%sHash *h = (argc >= 1 && _sp_proc_poly_args[0].tag == SP_TAG_OBJ)"
@@ -257,33 +257,33 @@ int emit_op_hash_to_proc(Compiler *c, const BopCtx *x, Buf *b) {
   const char *foreign_key = (kt == TY_SYMBOL) ? "_k.tag != SP_TAG_SYM"
                           : (kt == TY_STRING) ? "!sp_rbval_is_string(_k)"
                           : (kt == TY_INT) ? "_k.tag != SP_TAG_INT" : NULL;
-  g_needs_proc_poly_argslot = 1;
-  buf_printf(&g_proc_protos, "static sp_int _hashproc_%s(void *cap, sp_int argc, sp_int *args);\n", pn);
-  buf_printf(&g_procs, "static sp_int _hashproc_%s(void *cap, sp_int argc, sp_int *args) {\n", pn);
+  g_cgp.needs_proc_poly_argslot = 1;
+  buf_printf(&g_pbuf.proc_protos, "static sp_int _hashproc_%s(void *cap, sp_int argc, sp_int *args);\n", pn);
+  buf_printf(&g_pbuf.procs, "static sp_int _hashproc_%s(void *cap, sp_int argc, sp_int *args) {\n", pn);
   /* the hash proc is a lambda: exactly one key, as CRuby's raises --
      the old `argc < 1 -> return 0` left the return slot holding the
      previous call's value */
-  buf_printf(&g_procs, "  if (argc != 1) sp_raise_cls(\"ArgumentError\","
+  buf_printf(&g_pbuf.procs, "  if (argc != 1) sp_raise_cls(\"ArgumentError\","
              " sp_sprintf(\"wrong number of arguments (given %%lld, expected 1)\", (long long)argc));\n");
-  buf_printf(&g_procs, "  sp_%sHash *_h = (sp_%sHash *)cap; (void)args;\n", hn, hn);
-  buf_puts(&g_procs, "  sp_RbVal _k = _sp_proc_poly_args[0];\n");
+  buf_printf(&g_pbuf.procs, "  sp_%sHash *_h = (sp_%sHash *)cap; (void)args;\n", hn, hn);
+  buf_puts(&g_pbuf.procs, "  sp_RbVal _k = _sp_proc_poly_args[0];\n");
   if (foreign_key) {
-    buf_printf(&g_procs, "  if (%s) { _sp_proc_poly_ret = sp_poly_hash_foreign_miss(", foreign_key);
-    emit_boxed_text(c, rt, "_h", &g_procs);
-    buf_puts(&g_procs, ", _k); return 0; }\n");
+    buf_printf(&g_pbuf.procs, "  if (%s) { _sp_proc_poly_ret = sp_poly_hash_foreign_miss(", foreign_key);
+    emit_boxed_text(c, rt, "_h", &g_pbuf.procs);
+    buf_puts(&g_pbuf.procs, ", _k); return 0; }\n");
   }
   /* Universal return ABI: publish the boxed value into _sp_proc_poly_ret
      for every value type; the .call site reads the slot back. */
-  buf_puts(&g_procs, "  _sp_proc_poly_ret = ");
+  buf_puts(&g_pbuf.procs, "  _sp_proc_poly_ret = ");
   { char _ge[256];
     /* an Integer-valued hash answers a miss as its default or nil (oget) */
-    if (vt == TY_INT) buf_printf(&g_procs, "sp_box_oint(sp_%sHash_oget(_h, %s))", hn, keyexpr);
+    if (vt == TY_INT) buf_printf(&g_pbuf.procs, "sp_box_oint(sp_%sHash_oget(_h, %s))", hn, keyexpr);
     else {
       /* (a String value boxed as the Hash holds it, the handle's own box) */
       snprintf(_ge, sizeof _ge, "sp_%sHash_get%s(_h, %s)", hn, typed_elem_store_sfx(rt), keyexpr);
-      emit_held_boxed_text(c, typed_elem_held(rt), _ge, &g_procs);
+      emit_held_boxed_text(c, typed_elem_held(rt), _ge, &g_pbuf.procs);
     } }
-  buf_puts(&g_procs, ";\n  return 0;\n}\n");
+  buf_puts(&g_pbuf.procs, ";\n  return 0;\n}\n");
   buf_printf(b, "sp_proc_new_meta((void *)_hashproc_%s, (void *)(", pn);
   emit_expr(c, recv, b);
   /* CRuby's Hash#to_proc is a lambda: lambda? answers true and a
@@ -689,7 +689,9 @@ int emit_op_hash_replace(Compiler *c, const BopCtx *x, Buf *b) {
     buf_printf(b, " SP_GC_ROOT(_t%d); %s _t%d = ", trp, c_type_name(rt), to);
     if (empty) buf_puts(b, eb.p); else if (cvk != TY_UNKNOWN) buf_puts(b, cv.p ? cv.p : "NULL"); else emit_expr(c, argv[0], b);
     free(eb.p); free(cv.p);
-    buf_printf(b, "; SP_GC_ROOT(_t%d); sp_%sHash_replace(_t%d, _t%d);", to, hn, trp, to);
+    buf_printf(b, "; SP_GC_ROOT(_t%d);", to);
+    if (!keep_default) buf_printf(b, " sp_hash_iter_check_replace(_t%d, _t%d);", trp, to);
+    buf_printf(b, " sp_%sHash_replace(_t%d, _t%d);", hn, trp, to);
     if (!keep_default) {
       buf_printf(b, " if (_t%d && _t%d) { sp_gc_wb((void *)_t%d); _t%d->default_v = _t%d->default_v;",
                  trp, to, trp, trp, to);
@@ -836,34 +838,6 @@ int emit_op_hash_set_default(Compiler *c, const BopCtx *x, Buf *b) {
   else if (ohold && !repr_opt_producer(c, x->id)) buf_printf(b, "%s(%s)", at == TY_FLOAT ? "sp_ofloat_arg" : "sp_oint_arg", av);
   else if (held || is_nil) buf_puts(b, av); else emit_expr(c, argv[0], b);
   buf_puts(b, "; })"); return 1;
-}
-
-/* merge!/update with several hash arguments: fold each one in, in
-   order (#2431). Blockless, same-variant arguments only; a PolyPoly
-   receiver, which folds any variant in, is left to the arms after the
-   lookup. */
-int emit_op_hash_merge_bang_many(Compiler *c, const BopCtx *x, Buf *b) {
-  int recv = x->recv;
-  TyKind rt = x->rt;
-  int argc;
-  const int *argv = call_args(c->nt, x->id, &argc);
-  if (rt == TY_POLY_POLY_HASH) return 0;
-  TyKind kt = ty_hash_key(rt);
-  for (int ai = 0; ai < argc; ai++)
-    if (!repr_hash_is(repr_of(c, argv[ai]), ty_hash_key(rt), ty_hash_val(rt))) return 0;
-  int tr = ++g_tmp;
-  buf_printf(b, "({ %s _t%d = ", c_type_name(rt), tr); emit_expr(c, recv, b); buf_puts(b, ";");
-  buf_printf(b, " if (sp_gc_is_frozen(_t%d)) sp_raise_frozen_hash_at(_t%d, %s);", tr, tr, hash_box_cls(rt));   /* (#3001) */
-  for (int ai = 0; ai < argc; ai++) {
-    int to = ++g_tmp, ti = ++g_tmp, tk = ++g_tmp;
-    buf_printf(b, " %s _t%d = ", c_type_name(rt), to); emit_expr(c, argv[ai], b); buf_puts(b, ";");
-    buf_printf(b, " for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++) {", ti, ti, to, ti);
-    buf_printf(b, " %s _t%d = _t%d->order[_t%d];", c_bytes_type_name(kt), tk, to, ti);
-    int mvn = ty_hash_val(rt) == TY_INT && hash_vals_nullable(c, recv);   /* with its nil (D3b-ii) */
-    buf_puts(b, " "); emit_hash_entry_copy(rt, mvn, tr, to, tk, b); buf_puts(b, " }");
-  }
-  buf_printf(b, " _t%d; })", tr);
-  return 1;
 }
 
 /* Hash#shift: remove and return the first-inserted [key, value] pair, or
@@ -1540,7 +1514,7 @@ int emit_call_hash_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
         ((hvm == HVM_DEFAULT && argc <= 1) ||   /* default(key) too (#2409) */
          (hvm == HVM_VALUES_AT && argc >= 1) || /* all keys miss -> defaults (#2408) */
          (hvm == HVM_AREF && argc == 1))) {
-      int dn = hash_new_default_arg(c, recv);
+      int dn = hash_new_direct_default_arg(c, recv);
       if (dn >= 0) {
         Repr dtr = repr_of(c, dn);
         TyKind dt = dtr.as_ty;
@@ -1597,7 +1571,7 @@ int emit_call_hash_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
         if (argc == 0 && hash_new_blockless(c, recv)) {
           /* the hash itself has no C value here (it never narrowed), so evaluate
              only a default argument the receiver may carry, for its effect */
-          int dn = hash_new_default_arg(c, recv);
+          int dn = hash_new_direct_default_arg(c, recv);
           buf_puts(b, "(");
           if (dn >= 0) { buf_puts(b, "(void)("); emit_expr_for_effect(c, dn, b); buf_puts(b, "), "); }
           buf_puts(b, "(sp_Proc *)NULL)");

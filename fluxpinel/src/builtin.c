@@ -680,7 +680,12 @@ static int fx_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, sp_Rb
       *out = fn ? fn(r, argv) : sp_box_int(sp_rbval_hash_key(r));
       return 1;
     }
-    if (!strcmp(name, "-@") && !fx_is_string(r)) { *out = sp_poly_neg(r); return 1; }
+    /* (a value of another kind has no -@: the lookup raises NoMethodError) */
+    if (!strcmp(name, "-@") && (fx_is_integer(r) || r.tag == SP_TAG_FLT || sp_poly_is_rat_kind(r) ||
+                                (r.tag == SP_TAG_OBJ && r.cls_id == SP_BUILTIN_COMPLEX))) {
+      *out = sp_poly_neg(r);
+      return 1;
+    }
     if (!strcmp(name, "~") && fx_is_integer(r)) {
       *out = r.tag == SP_TAG_INT ? sp_box_int(~r.v.i) : sp_box_bigint(sp_bigint_not((sp_Bigint *)r.v.p));
       return 1;
@@ -1752,9 +1757,12 @@ static sp_RbVal fx_send_v(sp_RbVal recv, const char *name, int argc, sp_RbVal *a
   if (blk && priv && argc == 0 && !strcmp(name, "fork")) return fx_fork(blk);
   /* a send reaches it: obj.send(:puts, "x"). A builtin class with a public
      method of the name that Fluxpinel lacks keeps its gap. */
-  if (!check && !blk && fx_kernel_private(name) && (plain || !fx_builtin_responds(recv, name)) &&
-      fx_kernel(name, argc, argv, &out))
-    return out;
+  if (!check && !blk && fx_kernel_private(name) && (plain || !fx_builtin_responds(recv, name))) {
+    if (fx_kernel(name, argc, argv, &out)) return out;
+    if ((!strcmp(name, "require") || !strcmp(name, "load")) &&
+        fx_load_call(NULL, recv, 1, name, argc, argv, &out))
+      return out;
+  }
   if (blk && priv) fx_gap(sp_sprintf("block for the builtin %s#%s", sp_poly_class_name(recv), name));
   fx_prelude_gap(name, argc, argv);
   if (fx_method_missing(recv, name, argc, argv, blk, FX_MISS_METHOD, &out)) return out;

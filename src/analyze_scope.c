@@ -1546,7 +1546,7 @@ int class_reopen_cmethod(Compiler *c, int call, int recv, const char *name) {
     NodeKind rk = nt_kind(c->nt, recv);
     const char *cn = nt_is_const_ref_kind(rk) ? nt_str(c->nt, recv, "name") : NULL;
     /* (a path naming a builtin whole, `Errno::ENOENT` or `File::Stat`: its leaf is no builtin's name) */
-    const char *qn = cn ? const_path_builtin_name(c, recv) : NULL;
+    const char *qn = cn ? const_reopen_builtin_name(c, recv) : NULL;
     if (qn) cn = qn;
     int ci = cn ? const_node_class_index(c, recv) : -1;
     if (!cn || !(qn || builtin_class_known(cn)) || (ci >= 0 && call_target(c, call, ci, name, CT_CMETHOD, NULL) >= 0)) return -1;
@@ -5749,13 +5749,21 @@ void register_structs(Compiler *c) {
         /* `Ns::S = Struct.new(:a)` or a branch of a constant's write
            (`S = k.new(:x)` with k a Class value that may be Struct, split on
            it): the write names the class it holds when it runs. */
+        /* (so does a constant written with what a call answers, the class passed to it: `P = id(Struct.new(:a))`,
+           whose method may answer its argument) */
         if (!is_recv) {
           VpUp up;
-          if (vp_climb(nt, par, id, VPS_ALL | VP_AND_LEFT, &up) == VPU_ENDED && up.parent >= 0) {
+          int at = id;
+          for (int hop = 0; hop < 4 && vp_climb(nt, par, at, VPS_ALL | VP_AND_LEFT, &up) == VPU_ENDED && up.parent >= 0; hop++) {
             NodeKind ak = nt_kind(nt, up.parent);
             if ((ak == NK_ConstantWriteNode || ak == NK_ConstantPathWriteNode) &&
-                nt_ref(nt, up.parent, "value") == up.node)
+                nt_ref(nt, up.parent, "value") == up.node) {
               nt_node_set_int((NodeTable *)nt, id, "class_new_anonymous", 2);
+              break;
+            }
+            int call = ak == NK_ArgumentsNode ? par[up.parent] : -1;
+            if (call < 0 || nt_kind(nt, call) != NK_CallNode || nt_ref(nt, call, "arguments") != up.parent) break;
+            at = call;
           }
         }
         ClassInfo *cls = comp_class_new(c, an, id);
@@ -6159,7 +6167,7 @@ static int alias_target_defined_before(Compiler *c, ClassInfo *cls, int cid, con
 
 /* Only lower a direct call when [] still meant the constructor at the
    alias. Leave the class method table intact for dynamic receivers. */
-int an_record_index_alias(Compiler *c, int ci, int i, int *prior, int *close) {
+int an_record_index_alias(Compiler *c, int ci, int i, ElabRecordAlias *out) {
   ClassInfo *cl = &c->classes[ci];
   if (!cl->is_struct || !cl->alias_sg[i] || !is_aref_name(cl->alias_old[i])) return 0;
   /* A singleton prepend can answer either name ahead of the class. */
@@ -6167,7 +6175,7 @@ int an_record_index_alias(Compiler *c, int ci, int i, int *prior, int *close) {
   const LrMixin *mx = elab_class_mixins(c, ci, &n);
   for (int j = 0; j < n; j++)
     if (mx[j].kind == LR_SG_PREPEND) return 0;
-  return elab_record_alias(c, ci, cl->alias_new[i], cl->alias_node[i], prior, close);
+  return elab_record_alias(c, ci, cl->alias_new[i], cl->alias_node[i], out);
 }
 
 /* The class or module body node `n` stands in, innermost first, or -1 at the
@@ -7044,10 +7052,14 @@ void register_alias_methods(Compiler *c, int modules) {
     int nb = 0;
     ElabEntry *b = elab_body_aliases(c, &nb);
     for (int i = 0; i < nb; i++) {
-      int src_mi = call_target(c, -1, b[i].cls, b[i].target, b[i].sg ? CT_CMETHOD : 0, NULL);
+      int src_mi = !b[i].body ? b[i].scope
+                 : call_target(c, -1, b[i].cls, b[i].target, b[i].sg ? CT_CMETHOD : 0, NULL);
       if (src_mi < 0 || c->scopes[src_mi].mixin_guarded || c->scopes[src_mi].entry != ENTRY_NONE ||
-          c->scopes[src_mi].is_proc_form || c->scopes[src_mi].def_node < 0)
+          c->scopes[src_mi].is_proc_form || c->scopes[src_mi].def_node < 0 ||
+          (!b[i].body && !cplan_guard_kept_alias(c, b[i].node, b[i].cls, b[i].target, c->scopes[src_mi].def_node))) {
+        if (!b[i].body) unsupported_feature(c, b[i].node, "cannot guard the method captured by a saved singleton alias");
         continue;
+      }
       int hold = -1, calls_super = scope_calls_super(c, src_mi);
       if (calls_super) {
         int dn = c->scopes[src_mi].def_node;
@@ -8524,28 +8536,9 @@ static int node_is_direct_empty_hash(Compiler *c, int node) {
     int en = 0; nt_arr(nt, node, "elements", &en);
     return en == 0;
   }
-  if (nk == NK_CallNode) {
-    const char *nm = nt_str(nt, node, "name");
-    if (!nm || !sp_streq(nm, "new")) return 0;
-    int r = nt_ref(nt, node, "receiver");
-    if (r < 0 || nt_kind(nt, r) != NK_ConstantReadNode) return 0;
-    const char *rn = key_name(c, r);
-    if (!rn || !sp_streq(rn, "Hash")) return 0;
-    int a = nt_ref(nt, node, "arguments");
-    int an = 0; if (a >= 0) nt_arr(nt, a, "arguments", &an);
-    if (nt_ref(nt, node, "block") >= 0) return 0;
-    if (an == 0) return 1;
-    /* `Hash.new(default)` starts just as empty as `Hash.new`: the argument is
-       what a miss answers, not a member, so it decides no key type. Requiring
-       no argument left a global assigned one on the poly slot, where every
-       call that read it typed as nil and its VALUE was discarded -- `$g =
-       Hash.new(0); $g["b"] = 1; $g["b"]` printed nil -- and a constant
-       assigned one did not build at all. A keyword-hash argument is not a
-       default but `Hash.new(capacity: n)`, which starts empty all the same;
-       hash_new_default_arg tells the two apart. */
-    return an == 1;
-  }
-  return 0;
+  /* A default or capacity supplies no key type. The slot's writes
+     still determine it. A block needs the default Proc's own layout. */
+  return nk == NK_CallNode && nt_ref(nt, node, "block") < 0 && an_empty_container_kind(c, node) == 2;
 }
 
 /* (ud: an EmptyHashWalk; with nil_ok a nil may be written too, and saw_hash tells an empty Hash was) */
@@ -9715,6 +9708,16 @@ int class_super_index(Compiler *c, int i, int *wr) {
   return p;
 }
 
+/* The superclass of class k, read from its definition while the passes
+   still place classes (ClassInfo.parent may not be set yet) */
+int an_class_parent(Compiler *c, int k) {
+  if (c->classes[k].parent >= 0) return c->classes[k].parent;
+  /* (the class its definition names, as resolve_parents reads it: `<
+     Base`, `< Other::Base`, `< Impl` after `Impl = Base`) */
+  int wr = -1, q = class_super_index(c, k, &wr);
+  return q == k || q < 0 ? -1 : q;
+}
+
 void resolve_parents(Compiler *c) {
   check_class_redeclarations(c);
   check_blk_param_writes(c);
@@ -10487,6 +10490,69 @@ static int program_removes_dynamically(Compiler *c) {
   answer = dyn;
   return dyn;
 }
+/* May a removal of the forms program_removes_dynamically counts remove method `name` of class ci? Not one written
+   in the body of another class or module with no receiver, nor one whose names are literals other than `name`. */
+static int class_removed_dynamically(Compiler *c, int ci, const char *name) {
+  if (!program_removes_dynamically(c)) return 0;
+  const NodeTable *nt = c->nt;
+  const int *par = comp_parent_map(c);
+  const char *cn = c->classes[ci].name, *tail = cn ? strrchr(cn, ':') : NULL;
+  tail = tail ? tail + 1 : cn;
+  int hit = 0;
+  NT_FOREACH_KIND(nt, NK_CallNode, id) {
+    const char *nm = nt_str(nt, id, "name");
+    if (!nm || hit) continue;
+    int an = nt_ref(nt, id, "arguments"), n = 0, first = 0;
+    const int *av = an >= 0 ? nt_arr(nt, an, "arguments", &n) : NULL;
+    if (sp_streq(nm, "send") || sp_streq(nm, "__send__") || sp_streq(nm, "public_send")) {
+      if (n < 1) continue;
+      NodeKind k = nt_kind(nt, av[0]);
+      if (k != NK_SymbolNode && k != NK_StringNode) continue;
+      const char *sn = nt_str(nt, av[0], "value");
+      if (sn && !sp_streq(sn, "remove_method") && !sp_streq(sn, "undef_method")) continue;
+      first = 1;
+    }
+    else if (!sp_streq(nm, "remove_method") && !sp_streq(nm, "undef_method")) continue;
+    else {
+      int lit = 1;
+      for (int i = 0; i < n; i++) {
+        NodeKind k = nt_kind(nt, av[i]);
+        if (k != NK_SymbolNode && k != NK_StringNode) lit = 0;
+      }
+      if (lit) continue;   /* (the class's own list holds it) */
+    }
+    /* (the names, where each is a literal) */
+    int named = n > first, same = 0;
+    for (int i = first; i < n; i++) {
+      NodeKind k = nt_kind(nt, av[i]);
+      const char *t = k == NK_SymbolNode ? nt_str(nt, av[i], "value") : k == NK_StringNode ? nt_str(nt, av[i], "content") : NULL;
+      if (!t) named = 0;
+      else if (sp_streq(t, name)) same = 1;
+    }
+    if (named && !same) continue;
+    /* (the class, where the call has no receiver and stands in a class or module body) */
+    if (nt_ref(nt, id, "receiver") < 0) {
+      int q = par[id];
+      while (q >= 0 && nt_kind(nt, q) != NK_ClassNode && nt_kind(nt, q) != NK_ModuleNode && nt_kind(nt, q) != NK_DefNode &&
+             nt_kind(nt, q) != NK_BlockNode && nt_kind(nt, q) != NK_LambdaNode && nt_kind(nt, q) != NK_SingletonClassNode)
+        q = par[q];
+      if (q >= 0 && (nt_kind(nt, q) == NK_ClassNode || nt_kind(nt, q) == NK_ModuleNode)) {
+        int cp = nt_ref(nt, q, "constant_path");
+        const char *qn = cp >= 0 ? nt_str(nt, cp, "name") : NULL;
+        if (qn && tail && !sp_streq(qn, tail)) continue;
+      }
+    }
+    hit = 1;
+  }
+  return hit;
+}
+/* Has the mixin statement that made cell `cell` run, whenever it runs at all, before statement stmt does? */
+static int mixin_cell_set_before(Compiler *c, int cell, int stmt) {
+  const struct CellWrites *cw = &c->cell_writes;
+  int at = cell > 0 && cell < cw->nat ? cw->at[cell] : -1;
+  if (at < 0 || stmt < 0 || elab_point_may(c, at) || elab_point_partial(c, at)) return 0;
+  return elab_cmp(elab_point_of(c, at), elab_point_of(c, stmt)) == PROG_BEFORE;
+}
 /* Copy module mod_id's instance methods into class ci, one clone per
    includer, as `include` does (process_include_body). guard: an include a
    reopening runs after the class's first body; the copy that becomes the
@@ -10546,23 +10612,35 @@ static void include_module_methods(Compiler *c, int ci, int mod_id, int guard, i
     /* (...but where the module aliases it, the one such copy comes over for the alias alone, include_shadow_copy,
        unguarded: no call of the name reaches it) */
     int alias_only = 0;
-    if (src->shadow && src->mixin_guarded) {
-      const char *un = comp_scope_user_name(src);
-      int uoc = -1, uown = comp_self_method_in_chain(c, ci, un, &uoc);
-      if (uoc == ci && uown >= 0 && !c->scopes[uown].is_include_copy && !c->scopes[uown].shadow &&
-          !elab_history_absent(c, ci, 0, un) && !mixin_reached_behind_own(c, ci, 0, uown, ms) &&
-          !class_aliases_name(c, &c->classes[ci], un, NULL) &&
-          !scope_calls_super(c, uown) &&
-          !program_removes_dynamically(c) &&
-          !(c->classes[ci].nremoves && name_list_has(c->classes[ci].removes, c->classes[ci].nremoves, un))) {   /* (a name the class removes leaves the copy the answer) */
-        if (!module_aliases_name(&c->classes[mod_id], un)) continue;
-        /* (one such copy alone: of two, which the alias names only the run tells) */
-        int ng = 0;
-        for (int k = 0; k < snap; k++)
-          if (c->scopes[k].class_id == mod_id && c->scopes[k].shadow && c->scopes[k].mixin_guarded && !c->scopes[k].is_cmethod &&
-              sp_streq(comp_scope_user_name(&c->scopes[k]), un))
-            ng++;
-        alias_only = ng == 1;
+    const char *un = src->name;
+    int viasuper = 0;
+    if (src->shadow) {
+      const char *usr = comp_scope_user_name(src);
+      int uoc = -1, uown = comp_self_method_in_chain(c, ci, usr, &uoc);
+      /* (a name the class removes leaves the copy the answer) */
+      int removed = class_removed_dynamically(c, ci, usr) || (c->classes[ci].nremoves && name_list_has(c->classes[ci].removes, c->classes[ci].nremoves, usr));
+      /* (a method of the module's own of the name stands in front of the copy: the def's super reaches that method,
+         whose chain holds the copy) */
+      int mod_own = 0;
+      for (int k = 0; k < snap && !mod_own; k++)
+        mod_own = c->scopes[k].class_id == mod_id && !c->scopes[k].shadow && !c->scopes[k].is_cmethod && c->scopes[k].name &&
+                  sp_streq(c->scopes[k].name, usr);
+      if (!removed && uoc == ci && uown >= 0 && !c->scopes[uown].is_include_copy && !c->scopes[uown].shadow) {
+        if (scope_calls_super(c, uown)) {
+          /* (a def that calls super reaches the module's copy: the live copy comes behind the def as an unguarded
+             include's does, and the stand-in of the guard's other arm is never reached) */
+          if (src->mixin_guarded && !mod_own) { own = uown; oc = ci; un = usr; viasuper = 1; }
+        }
+        else if (src->mixin_guarded && !elab_history_absent(c, ci, 0, usr) && !mixin_reached_behind_own(c, ci, 0, uown, ms)) {
+          if (!module_aliases_name(&c->classes[mod_id], usr)) continue;
+          /* (one such copy alone: of two, which the alias names only the run tells) */
+          int ng = 0;
+          for (int k = 0; k < snap; k++)
+            if (c->scopes[k].class_id == mod_id && c->scopes[k].shadow && c->scopes[k].mixin_guarded && !c->scopes[k].is_cmethod &&
+                sp_streq(comp_scope_user_name(&c->scopes[k]), usr))
+              ng++;
+          alias_only = ng == 1;
+        }
       }
     }
     if (oc != ci) own = -1;
@@ -10576,6 +10654,10 @@ static void include_module_methods(Compiler *c, int ci, int mod_id, int guard, i
       continue;
     }
     int guarded = guard && !src->is_cmethod && !src->shadow;
+    if (viasuper) guarded = 0;
+    /* (a module's guarded copy under a guarded include that runs after the module's own: the include's cell is the
+       later of the two, and the class's copy is guarded by it) */
+    int late_inc = guard && src->shadow && mixin_cell_set_before(c, src->mixin_guarded, stmt);
     if (src->shadow) {
       /* (one the class has already, from the module mixed in before that
          brings the method: the module's chain reaches that copy, as the
@@ -10587,8 +10669,10 @@ static void include_module_methods(Compiler *c, int ci, int mod_id, int guard, i
          include skips that module, so the module's chain ends there and a
          super falls through to what the class's own super reaches) */
       if (mixin_already_brought(c, ci, mixin_def_module(c, src), LR_INCLUDE, NULL, 0, NULL, -1)) continue;
-      mixin_shadow_name(c, ci, src, inc_shadow, sizeof inc_shadow);
-      dst_name = inc_shadow;
+      if (!viasuper) {
+        mixin_shadow_name(c, ci, src, inc_shadow, sizeof inc_shadow);
+        dst_name = inc_shadow;
+      }
     }
     /* an include of a module whose method the class already has from the
        same definition (reached through another module included before) is
@@ -10665,25 +10749,27 @@ static void include_module_methods(Compiler *c, int ci, int mod_id, int guard, i
          module makes of it reaches it too: then it is copied under a
          shadow name only, which the alias names (register_include_attrs).
          Otherwise the module method is simply shadowed -- nothing to emit. */
-      int behind_own = elab_history_absent(c, ci, 0, src->name) || mixin_reached_behind_own(c, ci, 0, own, ms);
-      if (!behind_own && !module_aliases_name(&c->classes[mod_id], src->name) &&
-          !class_aliases_name(c, &c->classes[ci], src->name, NULL)) {
+      int behind_own = elab_history_absent(c, ci, 0, un) || mixin_reached_behind_own(c, ci, 0, own, ms);
+      if (!behind_own && !module_aliases_name(&c->classes[mod_id], un) &&
+          !class_aliases_name(c, &c->classes[ci], un, NULL)) {
         if (!src->is_module_function) src->is_transplanted_source = 1;
         continue;
       }
-      const char *existing = behind_own ? comp_prep_chain_target(c, ci, src->name) : NULL;
+      const char *existing = behind_own ? comp_prep_chain_target(c, ci, un) : NULL;
       /* spaces keep the shadow unwritable in Ruby source, so an explicit
          `obj.__inc_0_tag` finds nothing and raises; mc() folds them back
          to underscores, so the C symbol is unchanged (#3738) */
       snprintf(inc_shadow, sizeof inc_shadow, "__inc %d %s",
-               c->classes[ci].prep_shadow_count++, src->name);
+               c->classes[ci].prep_shadow_count++, un);
       /* (a guarded include's copy behind the override is guarded too: the
          override's super reaches it through its guard entry, and until the
          include has run what the super reached before it, the earlier
          include's copy or the hidden `= super`: super_guard_entry) */
-      if (guarded && behind_own && existing) behind = comp_method_in_class(c, ci, existing);
-      else if (guarded && behind_own) {
-        behind = mixin_method_behind(c, ci, src->name, src->def_node, -1);
+      /* (so is the copy of a module's guarded copy, by the module's guard: until the module's include has run, the
+         override's super reaches what it reached before it) */
+      if ((guarded || viasuper) && behind_own && existing) behind = comp_method_in_class(c, ci, existing);
+      else if ((guarded || viasuper) && behind_own) {
+        behind = mixin_method_behind(c, ci, un, src->def_node, -1);
         src = &c->scopes[ms];
       }
       if (existing) {
@@ -10695,7 +10781,7 @@ static void include_module_methods(Compiler *c, int ci, int mod_id, int guard, i
         char *prev = sp_xstrdup(existing);  /* stable copy: the slot is freed below */
         ClassInfo *cif = &c->classes[ci];
         for (int kk = 0; kk < cif->nprep_chain; kk++)
-          if (sp_streq(cif->prep_from[kk], src->name)) {
+          if (sp_streq(cif->prep_from[kk], un)) {
             free(cif->prep_to[kk]);
             cif->prep_to[kk] = sp_xstrdup(inc_shadow);
             break;
@@ -10704,7 +10790,7 @@ static void include_module_methods(Compiler *c, int ci, int mod_id, int guard, i
         free(prev);
       }
       else if (behind_own) {
-        comp_prep_chain_add(&c->classes[ci], src->name, inc_shadow);
+        comp_prep_chain_add(&c->classes[ci], un, inc_shadow);
       }
       dst_name = inc_shadow;
     }
@@ -10716,7 +10802,7 @@ static void include_module_methods(Compiler *c, int ci, int mod_id, int guard, i
     src = &c->scopes[ms];
     Scope *dst = &c->scopes[dst_idx];
     if (vguard >= 0) comp_scope_copy_shadow(c, dst_idx, vguard, NULL);
-    else if (dst_name == inc_shadow) comp_scope_set_shadow(c, dst_idx, src->shadow ? src->shadow : SHADOW_INC, comp_scope_user_name(src));
+    else if (dst_name == inc_shadow) comp_scope_set_shadow(c, dst_idx, src->shadow && !viasuper ? src->shadow : SHADOW_INC, comp_scope_user_name(src));
     else comp_scope_copy_shadow(c, dst_idx, ms, NULL);
     { dst->origin_module_ci = src->class_id + 1; comp_touch_scope(dst->idx); }  /* #owner names it (#3662) */
     dst->is_include_copy = 1;
@@ -10742,10 +10828,13 @@ static void include_module_methods(Compiler *c, int ci, int mod_id, int guard, i
     }
     else if (dst_name == inc_shadow && behind >= 0) {
       int dm = mixin_def_module(c, src);
-      dst->mixin_guarded = prepend_cell(c, &cells[dm >= 0 ? dm : mod_id]); dst->guard_behind = behind;
+      dst->mixin_guarded = viasuper && !late_inc ? src->mixin_guarded : prepend_cell(c, &cells[dm >= 0 ? dm : mod_id]); dst->guard_behind = behind;
     }
     else if (vguard >= 0) { dst->mixin_guarded = c->scopes[vguard].mixin_guarded; dst->guard_behind = c->scopes[vguard].guard_behind; }
-    else if (src->mixin_guarded && !alias_only) { dst->mixin_guarded = src->mixin_guarded; dst->guard_behind = -1 - src->guard_behind; }
+    else if (src->mixin_guarded && !alias_only && !viasuper) {
+      int dm = mixin_def_module(c, src);
+      dst->mixin_guarded = late_inc ? prepend_cell(c, &cells[dm >= 0 ? dm : mod_id]) : src->mixin_guarded; dst->guard_behind = -1 - src->guard_behind;
+    }
     /* (a clone of the module's method behind its guarded copies is one too: a lookup past it finds what the class's
        own super does, guard_behind_finds_none) */
     if (src->super_behind) dst->super_behind = src->super_behind;
@@ -10850,6 +10939,12 @@ static BodyMix *body_mixins(Compiler *c, int ci, int body, int only_stmt, unsign
           !(mx[i].kind == LR_EXTEND && mx[i].body > 0)) continue;
       if (mx[i].kind != LR_EXTEND && rtm_singleton_reach(c)) continue;   /* (master's handling, where a singleton's hook may answer) */
       list = elab_conditional_mixin_list(c, &mx[i]);
+      /* (in a block a method of the class's may run at a time the record does not prove: the class would lack the
+         module where it ran) */
+      if (list < 0 && elab_mixin_block_run(c, &mx[i]) == ELAB_MIXBLK_UNPROVED)
+        unsupported_feature(c, mx[i].node, "include or prepend in a block given to a method of the class whose use of the "
+                                           "block the compiler cannot follow; write it as a statement of the class body "
+                                           "(see docs/limitations.md)");
       if (list < 0 || (ci == comp_core_class(c, CORE_STRING) && !(string_prepend && string_reader_prepend(c, ci, mod)))) continue;
     }
     else if (string_prepend) {
@@ -12725,6 +12820,10 @@ static ExtMix *class_extend_mixins(Compiler *c, int ci, const LrOpen *ob, int nb
     if (!mx[i].applied) {
       /* (a method-body extend, or a class-body one under a condition, `extend M if c`: not one in a loop or a block,
          which may run several times or none, ext_under_branches) */
+      /* (an extend in a block a method of the class's runs, or may run: the class would lack the module's methods) */
+      if (mx[i].kind == LR_EXTEND && mx[i].body <= 0 && elab_mixin_block_run(c, &mx[i]) != ELAB_MIXBLK_NONE)
+        unsupported_feature(c, mx[i].node, "extend in a block given to a method of the class; write it as a statement of "
+                                           "the class body (see docs/limitations.md)");
       if (mx[i].kind != LR_EXTEND || (mx[i].body <= 0 && !ext_under_branches(c, mx[i].node, fbody))) continue;
       list = elab_conditional_mixin_list(c, &mx[i]);
       if (list < 0 || ci == comp_core_class(c, CORE_STRING)) continue;
@@ -13321,6 +13420,7 @@ static int cmethod_sends_to_own(Compiler *c, int mi, int ci, int def_cls) {
 }
 /* (the method's own part of the answer: what its body and the methods it
    reaches say, without the siblings' say) */
+static const char *cls_call_name(Compiler *c, int id);
 static int cmethod_needs_specialization_own(Compiler *c, int mi, int ci, int def_cls, int *has_new) {
   const NodeTable *nt = c->nt;
   int need = 0;
@@ -13331,6 +13431,13 @@ static int cmethod_needs_specialization_own(Compiler *c, int mi, int ci, int def
     if (nt_kind(nt, id) != NK_CallNode) continue;
     /* `allocate` / `self.allocate` builds the calling class, as a bare `new` does */
     if (allocate_on_own_class(c, id) >= 0) { if (has_new) *has_new = 1; need = 1; continue; }
+    /* An inherited alias of Struct.[] constructs the calling class,
+       just as a bare new does. Keep self on the specialized copy. */
+    if (c->has_cm_builtin_alias && cm_call_on_self(nt, id) &&
+        cplan_inherited_record_alias(c, id, def_cls, cls_call_name(c, id)) >= 0) {
+      if (has_new) *has_new = 1;
+      need = 1;
+    }
     if (nt_ref(nt, id, "receiver") >= 0) continue;   /* receiverless only */
     const char *nm = nt_str(nt, id, "name");
     if (!nm) continue;
@@ -13692,6 +13799,25 @@ static int name_called_on_dynamic_recv(Compiler *c, int mi, const int *from, int
    the inherited cls method into each calling subclass (the copy's class_id
    makes codegen's `new` resolve to that subclass). The defining-class source
    is DCE'd unless it is itself called directly. Covers #224 / #229 / #1451. */
+/* A reopening of Object can first supply the implementation after
+   the forwarding method has already run. Use the same cell and hidden
+   chain as a late extend. Until the def runs, the original forwarder
+   without the new link still reports the missing super and its args. */
+static void guard_late_super_copy(Compiler *c, int own, int cp, int def) {
+  const Scope *s = &c->scopes[own];
+  if (def < 0 || elab_def_before_call(c, s->def_node, def)) return;
+  int n;
+  const int *par = elab_node_parents(c, &n);
+  int list = def < n ? par[def] : -1;
+  if (nt_kind(c->nt, list) != NK_StatementsNode) return;
+  int bh = cmethod_copy_behind_extend(c, own, s->class_id, s->class_id, s->name);
+  if (bh < 0) return;
+  int cell = 0;
+  c->scopes[cp].guard_behind = bh;
+  c->scopes[cp].mixin_guarded = prepend_cell(c, &cell);
+  prepend_cell_write(c, def, list, def, cell);
+}
+
 /* A class method `own` that calls super into its parent's method of the
    name: super runs that method with self still own's class, so a
    class-level @ivar it names is own's class's. The inherited copy above is
@@ -13706,6 +13832,22 @@ static void specialize_super_cmethod(Compiler *c, int own, int snap) {
   int ci = os->class_id;
   if (!os->is_cmethod || ci < 0 || !os->name || !scope_body_has_super(c, own) ||
       comp_super_shadow(c, os)) return;
+  /* A copy of Module's own replacement starts super after Module.
+     Specialize Object's implementation for the same class receiver,
+     behind the copy, without exposing it as a new singleton method. */
+  if (os->is_cmethod_copy && class_method_vis_of_name(os->name) &&
+      comp_replaced_class_core(c, os, os->name) == CORE_MODULE) {
+    int obj = comp_core_class(c, CORE_OBJECT);
+    int target = obj >= 0 ? call_target(c, -1, obj, os->name, CT_REACH, NULL) : -1;
+    if (target >= 0) {
+      int cp = cmethod_copy_behind_extend(c, target, c->scopes[target].class_id, ci, os->name);
+      if (cp < 0) return;
+      int def = c->scopes[target].def_node;
+      guard_late_super_copy(c, own, cp, def);
+      comp_cprep_chain_add(&c->classes[ci], c->scopes[own].name, c->scopes[cp].name);
+    }
+    return;
+  }
   /* A copy this pass made of an inherited method for a subclass that calls
      it (own >= snap): its super starts above the class that wrote the
      method, not above the subclass, and still runs with self the subclass */
@@ -14355,6 +14497,14 @@ static void prepend_cell_seed(Compiler *c, int late, int cell) {
 }
 static int prepend_cell_write_at(Compiler *c, int late, int list, int stmt, int cell, int after) {
   int g = prepend_cell_set_at(c, list, stmt, cell, after);
+  struct CellWrites *cw = &c->cell_writes;
+  if (cell >= cw->nat) {
+    int n = cell + 16;
+    cw->at = sp_xrealloc(cw->at, sizeof(int) * (size_t)n);
+    for (int i = cw->nat; i < n; i++) cw->at[i] = -1;
+    cw->nat = n;
+  }
+  if (cw->at[cell] < 0) cw->at[cell] = stmt;
   prepend_cell_seed(c, late, cell);
   return g;
 }
@@ -14408,7 +14558,7 @@ static void process_prepend_body(Compiler *c, int ci, int body, int only_stmt) {
         late = mx[j].body > 0 ? mixin_body_late_stmt(c, ci, body) : mixin_cond_late_stmt(c, ci, body);
       int list = mx[j].list, at = list == body ? late : mx[j].stmt;
       int stmt_here = late >= 0 && list_has_stmt(nt, list, mx[j].stmt);
-      int layered = stmt_here && !string_chain && mixin_layers_call_super(c, ci, mod_id, at, mx[j].stmt);
+      int layered = stmt_here && !string_chain && !mx[j].conditional && mixin_layers_call_super(c, ci, mod_id, at, mx[j].stmt);
       int here = stmt_here && !mixin_rebrought_behind(c, ci, mod_id, at) && !mixin_meets_plain_late(c, ci, mod_id) && !layered;
       if (mx[j].conditional && !here) {
         if (mx[j].body > 0) nt_node_set_int((NodeTable *)nt, mx[j].stmt, "body_mixin_declined", 1);
@@ -17352,10 +17502,47 @@ int struct_aset_receiver(Compiler *c, int id, int *cls) {
 }
 /* Is class k's `[]=` the Struct's own: a Struct, not a Data, with no `[]=`
    of the program's (cplan_struct_aset's)? */
+/* Does class k's own `[]=` hand its key and value, unchanged, to a super
+   (`super` or `super(k, v)`), which stores them as the Struct's does? */
+static int struct_aset_forwards_super(Compiler *c, int k) {
+  const NodeTable *nt = c->nt;
+  int mi = call_target(c, -1, k, "[]=", CT_METHODS, NULL);
+  if (mi < 0 || mi >= c->nscopes || c->scopes[mi].class_id != k) return 0;
+  Scope *ms = &c->scopes[mi];
+  if (ms->body < 0 || ms->nparams != 2 || ms->rest_idx >= 0 || !ms->pnames[0] || !ms->pnames[1]) return 0;
+  int n = 0, root = ms->body, sup = 0, ok = 1;
+  int *ids = nt_subtree_ids((NodeTable *)nt, &root, 1, &n);
+  for (int q = 0; q < n && ok; q++) {
+    int id = ids[q];
+    NodeKind kk = nt_kind(nt, id);
+    if (kk == NK_LocalVariableWriteNode || kk == NK_LocalVariableOperatorWriteNode ||
+        kk == NK_LocalVariableOrWriteNode || kk == NK_LocalVariableAndWriteNode || kk == NK_LocalVariableTargetNode) {
+      const char *ln = nt_str(nt, id, "name");
+      if (ln && (sp_streq(ln, ms->pnames[0]) || sp_streq(ln, ms->pnames[1]))) ok = 0;
+    }
+    else if (kk == NK_ForwardingSuperNode) sup = nt_ref(nt, id, "block") < 0 ? 1 : (ok = 0);
+    else if (kk == NK_SuperNode) {
+      int an = 0; const int *av = nt_call_args(nt, id, &an);
+      if (nt_ref(nt, id, "block") >= 0 || an != 2) { ok = 0; continue; }
+      for (int j = 0; j < 2 && ok; j++)
+        if (nt_kind(nt, av[j]) != NK_LocalVariableReadNode || !sp_streq(nt_str(nt, av[j], "name"), ms->pnames[j])) ok = 0;
+      sup = 1;
+    }
+  }
+  free(ids);
+  return ok && sup;
+}
 static int struct_aset_class(Compiler *c, int k) {
   ClassInfo *ci = &c->classes[k];
   return ci->is_struct && !ci->is_data && !ci->is_native_class && ci->nmembers > 0 &&
          !call_answers(c, -1, k, "[]=", 0, NULL);
+}
+/* ... or one whose own `[]=` forwards to it: the members such a store
+   types (the call itself runs the class's method) */
+static int struct_aset_types_class(Compiler *c, int k) {
+  ClassInfo *ci = &c->classes[k];
+  return struct_aset_class(c, k) ||
+         (ci->is_struct && !ci->is_data && !ci->is_native_class && ci->nmembers > 0 && struct_aset_forwards_super(c, k));
 }
 /* See analyze_internal.h. */
 int struct_aset_may_reach(Compiler *c, int id) {
@@ -17373,7 +17560,7 @@ int struct_aset_may_reach(Compiler *c, int id) {
 int struct_aset_members(Compiler *c, int id, int k, int *lo, int *hi) {
   const NodeTable *nt = c->nt;
   ClassInfo *ci = &c->classes[k];
-  if (!struct_aset_class(c, k)) return 0;
+  if (!struct_aset_types_class(c, k)) return 0;
   int an; const int *av = nt_call_args(nt, id, &an);
   NodeKind kk = nt_kind(nt, av[0]);
   if (kk == NK_SymbolNode || kk == NK_StringNode || kk == NK_IntegerNode) {
@@ -17956,7 +18143,22 @@ int infer_ivar_types(Compiler *c) {
       if (ty_is_object(rt)) {
         /* concrete receiver: attribute to its class. */
         ClassInfo *ci = &c->classes[ty_object_class(rt)];
-        if (!comp_is_writer(ci, base)) continue;
+        if (!comp_is_writer(ci, base)) {
+          /* a class whose subclasses define the writer (`b.v = x` with b
+             typed Base, Left and Right each `attr_accessor :v`): the value
+             reaches each of theirs the call's dispatch takes */
+          int nd = 0;
+          const int *ds = comp_descendants(c, ty_object_class(rt), &nd);
+          for (int q = 0; q < nd; q++) {
+            ClassInfo *dc = &c->classes[ds[q]];
+            if (!comp_is_writer(dc, base)) continue;
+            int div = comp_ivar_index(dc, ivname);
+            if (div < 0 || class_ivar_pin_holds(dc, ivname, vt)) continue;
+            TyKind dm = ty_unify(dc->ivar_types[div], empty_container_write(c, argv[0], vt, dc->ivar_types[div]));
+            if (dm != dc->ivar_types[div]) { ivar_set_type(dc, div, dm); changed = 1; }
+          }
+          continue;
+        }
         int iv = comp_ivar_index(ci, ivname);
         if (iv < 0 || class_ivar_pin_holds(ci, ivname, vt)) continue;
         TyKind merged = ty_unify(ci->ivar_types[iv], empty_container_write(c, argv[0], vt, ci->ivar_types[iv]));

@@ -363,7 +363,7 @@ class Set
     # CRuby's Set#each answers an Enumerator when called without a block; the
     # yield below would raise LocalJumpError instead (#3624).
     return @data.dup.each unless block_given?
-    @iter += 1
+    @iter += 1 unless frozen?
     begin
       _i = 0
       while _i < @data.size
@@ -375,7 +375,7 @@ class Set
         _i += 1 if _i < @data.size && @data[_i].equal?(x)
       end
     ensure
-      @iter -= 1
+      @iter -= 1 unless frozen?
     end
     self
   end
@@ -438,6 +438,11 @@ class Set
     end
     t = Set.new
     r.each { |v| t.add(v) }
+    # (the members are replaced, which a walk forbids, only after the block
+    # saw them all and the new table is filled, as CRuby's collect! builds
+    # its new set before it replaces: an error from a mapped value's hash
+    # comes first, then the refusal)
+    check_iterating("cannot replace set during iteration")
     @data = []
     @index = nil
     @hashes = []

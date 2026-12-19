@@ -830,6 +830,7 @@ static sp_RbVal fx_invoke_b(const FxMethod *m, sp_RbVal self, int argc, sp_RbVal
    (fx_find_super). */
 static sp_RbVal fx_invoke_at(const FxMethod *m, const FxEntry *at, sp_RbVal self, int argc, sp_RbVal *argv,
                                const FxBlock *blk) {
+  self = fx_bsub_unview(self);
   /* an accessor keeps the slot of its ivar in the method, which is heap
      memory that the callers see as const */
   if (m->kind == FX_M_READER) {
@@ -2091,6 +2092,10 @@ static sp_RbVal fx_call_self(FxFrame *f, const char *name, int argc, sp_RbVal *a
   /* a method of Queue, called on self in a subclass of Thread::Queue */
   if (fx_is_fx_object(self) && fx_class_by_id(self.cls_id)->qkind != 1 && fx_queue_delegate(self, name, argc, argv, blk, &out))
     return out;
+  /* a method of a Struct or a Data, called on self in a class of the
+     program below it (`to_a` in a method of class Opts < Struct) */
+  if (fx_is_fx_object(self) && fx_record_own(self, name, argc, argv, blk, &out)) return out;
+  if (fx_is_fx_object(self) && fx_record_of(fx_class_of(self)) && fx_enum_core(self, name, argc, argv, blk, &out)) return out;
   if (fx_math_self(self, NULL, name, argc, argv, blk, &out)) return out;
   /* a function of Kernel is in the backtrace from here to the return */
   int kd __attribute__((cleanup(fx_bt_builtin_exit))) = fx_bt_kernel_enter(name);
@@ -2235,6 +2240,8 @@ static sp_RbVal fx_super_call(FxFrame *f, const pm_node_t *n, const pm_arguments
   if (!strcmp(name, "method_missing") && argc >= 1 && argv[0].tag == SP_TAG_SYM)
     fx_no_method_args(f->self, sp_sym_to_s((sp_sym)argv[0].v.i), argc - 1, argv + 1, L.mm_why);
   if (!strcmp(name, "respond_to_missing?")) return sp_box_bool(0);
+  /* the builtin instance_variables_to_inspect: nil, each variable */
+  if (!strcmp(name, "instance_variables_to_inspect") && argc == 0) return sp_box_nil();
   /* the builtin initialize: an exception takes its message, a Struct or a
      Data its members */
   if (!strcmp(name, "initialize")) {
@@ -2251,11 +2258,30 @@ static sp_RbVal fx_super_call(FxFrame *f, const pm_node_t *n, const pm_arguments
   /* an object of the program: the defaults of Object, which do not call
      the hooks (to_s through a hook would call the program's to_s again) */
   if (fx_is_fx_object(f->self)) {
+    /* a Struct's or a Data's own method (each, to_a, select, ...) reads the members; the names of Enumerable alone
+       go over the each of the object */
+    /* (a Data that includes Enumerable answers to_h from Enumerable, which comes before Data's own) */
+    const FxClass *rk = fx_record_of(fx_class_of(f->self));
+    int data_enum_to_h = rk && rk->record == FX_REC_DATA && !strcmp(name, "to_h") && fx_is_a(f->self, fx_builtin("Enumerable"));
+    if (rk && !data_enum_to_h && (!fx_record_enum(name) || !strcmp(name, "select") || !strcmp(name, "filter")) &&
+        fx_record_core(f->self, name, argc, argv, blk, &out))
+      return out;
     /* a method of Enumerable, over the each of the object */
     if (fx_enum_core(f->self, name, argc, argv, blk, &out)) return out;
+    /* (a record whose class has no each of the program: the members) */
+    if (rk && !data_enum_to_h && fx_record_core(f->self, name, argc, argv, blk, &out)) return out;
     if (fx_queue_delegate(f->self, name, argc, argv, blk, &out)) return out;
     if (blk) fx_gap(sp_sprintf("super with a block to the builtin %s", name));
     if (fx_object_core(f->self, name, argc, argv, &out)) return out;
+  } else if (argc == 1 && fx_bsub_tail(f->self) && (!strcmp(name, "<=>") || !strcmp(name, "==") || !strcmp(name, "eql?"))) {
+    /* the builtin operator reads the values: on the instance it would run
+       the operator of the program again */
+    sp_RbVal plain[2] = { sp_box_nil(), argv[0] };
+    SP_GC_ROOT_RBVAL(plain[0]);
+    SP_GC_ROOT_RBVAL(plain[1]);
+    plain[0] = sp_poly_dup(f->self, 0);
+    if (fx_bsub_tail(argv[0])) plain[1] = sp_poly_dup(argv[0], 0);
+    if (fx_builtin_call(plain[0], name, 1, plain + 1, NULL, &out)) return out;
   } else if (fx_builtin_call(f->self, name, argc, argv, blk, &out)) {
     return out;
   } else if (blk) {
@@ -2266,7 +2292,12 @@ static sp_RbVal fx_super_call(FxFrame *f, const pm_node_t *n, const pm_arguments
   /* a function of Kernel (warn, puts, ...): the super of a method of a
      module that Kernel or Object prepends, as prism's polyfill of warn; a
      BasicObject has no Kernel */
-  if (!blk && !fx_basic_only(f->self, name) && fx_kernel(name, argc, argv, &out)) return out;
+  if (!blk && !fx_basic_only(f->self, name)) {
+    if (fx_kernel(name, argc, argv, &out)) return out;
+    if ((!strcmp(name, "require") || !strcmp(name, "load")) &&
+        fx_load_call(NULL, f->self, 1, name, argc, argv, &out))
+      return out;
+  }
   /* initialize_copy and its kin of Object do nothing: a super from the
      program's answers the object */
   if (fx_is_fx_object(f->self) &&
