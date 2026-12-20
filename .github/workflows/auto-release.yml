@@ -1,0 +1,83 @@
+name: Auto release
+
+# Cuts a release by itself once a push to master has passed CI: tags the
+# commit YYYY.MM.DD.N (the commit's date in UTC and N, the number of commits
+# on master's first-parent line up to it, the name every release so far has
+# had), then starts the two workflows a pushed release tag starts:
+# release.yml (the source archive on a GitHub release) and docker.yml (the
+# image published under the release name, after it checks that
+# `spinel --version` inside says exactly that name).
+#
+# The tag is pushed with GITHUB_TOKEN, and a push made with it starts no
+# workflow, so the two are dispatched with their `tag` input instead
+# (workflow_dispatch is the exception to that rule).
+#
+# Nothing is cut when the commit is no longer master's head (a newer push
+# is on its way through CI and will be released itself) or already carries a
+# release tag (a re-run, or one pushed by hand).
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [master]
+
+permissions:
+  contents: write   # push the tag
+  actions: write    # dispatch release.yml and docker.yml
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0   # the first-parent count and the existing tags
+
+      - name: Tag the commit
+        id: tag
+        env:
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          git fetch --quiet origin master
+          head=$(git rev-parse origin/master)
+          if [ "$head" != "$SHA" ]; then
+            echo "master has moved on to $head: not releasing $SHA"; exit 0
+          fi
+          # The release tag patterns are release.yml's and the Makefile's.
+          existing=$(git tag --points-at "$SHA" \
+                       --list '[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]' \
+                              '[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9]*' | head -n1)
+          if [ -n "$existing" ]; then
+            echo "$SHA is already release $existing"; exit 0
+          fi
+          tag="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y.%m.%d "$SHA").$(git rev-list --count --first-parent "$SHA")"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::tag $tag already exists on another commit"; exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "spinel $tag" "$SHA"
+          git push origin "refs/tags/$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "released $SHA as $tag"
+
+      - name: Start the release archive and the Docker image
+        if: steps.tag.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          gh workflow run release.yml --ref "$BRANCH" -f tag="$TAG"
+          gh workflow run docker.yml --ref "$BRANCH" -f tag="$TAG"

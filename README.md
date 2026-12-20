@@ -548,6 +548,10 @@ A release tag's build is tagged with the release name (e.g.
 tagged `latest` and `sha-<rev>` (the commit) only, never with a release
 name, since it usually runs before the release tag is pushed and would name
 the previous release.
+A push to `master` that passes CI is released by itself
+(`.github/workflows/auto-release.yml`): it is tagged `YYYY.MM.DD.N` (the
+commit's date and its position on `master`), which publishes the source
+archive and the image under that name.
 `spinel --version` inside the image names the same release and revision a
 `make` of that commit prints.
 
