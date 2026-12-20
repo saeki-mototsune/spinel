@@ -73,6 +73,11 @@ int emit_poly_concat_splat(Compiler *c, int t, int splat, Buf *b) {
    print each one's inspect, and answer what Kernel#p does: nil for none, the
    argument for one, the array for more. */
 /* the inspect a value-form p or pp prints with (pp_leaves_own_inspect) */
+/* The line p writes an inspect result with: its byte count where the program has an inspect of its own, which
+   may answer a String with a NUL byte in it (emit_p_one's, as a statement); a builtin inspect escapes the byte */
+static const char *p_line_fn(Compiler *c) {
+  return any_class_defines(c, "inspect") ? "sp_p_line" : "sp_puts_line";
+}
 static const char *p_inspect_fn(Compiler *c, const char *name) {
   return pp_leaves_own_inspect(c, name) ? "sp_pp_inspect" : "sp_poly_inspect";
 }
@@ -95,7 +100,7 @@ static int emit_p_splat_value(Compiler *c, const char *name, int is_p, int argc,
                t, t, t, t, t, p_inspect_fn(c, name), t, t, t, is_p ? "sp_io_stdout_check_frozen(); " : "");
   else
     buf_printf(b, "for (sp_int _i%d = 0; _i%d < _t%d->len; _i%d++) { "
-                  "sp_puts_line(%s(_t%d->data[_i%d])); } ", t, t, t, t, p_inspect_fn(c, name), t, t);
+                  "%s(%s(_t%d->data[_i%d])); } ", t, t, t, t, p_line_fn(c), p_inspect_fn(c, name), t, t);
   buf_printf(b, "_t%d->len == 0 ? sp_box_nil() : _t%d->len == 1 ? _t%d->data[0] : sp_box_poly_array(_t%d); })",
              t, t, t, t);
   return 1;
@@ -323,6 +328,7 @@ int emit_op_kernel_conv(Compiler *c, const BopCtx *x, Buf *b) {
       /* with a base only a String converts, so a number is nil here */
       /* (an Integer that can be nil hands its nil on: Integer(nil, exception: false) is nil) */
       if (at0 == TY_INT && ac == 1) { oint_open(c, id, TY_INT, b); emit_oint_expr(c, av[0], TY_INT, b); oint_close(c, id, b); return 1; }
+      if (at0 == TY_BIGINT && ac == 1) { emit_kconv_call(c, id, av, ac, 0, b); return 1; }
       /* a user object, a boxed value that may hold one, a Float (NaN and
          Infinity are nil, CRuby's FloatDomainError swallowed), a Rational or
          a Complex converts through the runtime's Kernel#Integer path, nil for every
@@ -386,6 +392,7 @@ int emit_op_kernel_conv(Compiler *c, const BopCtx *x, Buf *b) {
                         : "; sp_poly_flo_domain_ck(_t%d); sp_float_fit_i(_t%d); })", tf, tf);
       }
       else if (at == TY_NIL) { buf_puts(b, "((void)("); emit_expr_for_effect(c, av[0], b); buf_puts(b, "), sp_raise_cls(\"TypeError\", \"can't convert nil into Integer\"), (sp_int)0)"); }  /* #2514 */
+      else if (at == TY_BIGINT) emit_kconv_call(c, id, av, ac, 1, b);
       /* (boxed, promote mode's: a String past sp_int is a Bignum) */
       else if (at == TY_POLY && repr_of(c, id).kind == RK_BOXED) emit_kconv_call(c, id, av, ac, 1, b);
       else if (at == TY_POLY) { buf_puts(b, "sp_poly_Integer("); emit_expr(c, av[0], b); buf_puts(b, ")"); }
@@ -1281,26 +1288,43 @@ int emit_op_kernel_output(Compiler *c, const BopCtx *x, Buf *b) {
                    is_p ? "sp_io_stdout_check_frozen(); fflush(stdout); " : "", t);
       else
         buf_printf(b, "for (sp_int _i%d = 0; _i%d < _t%d->len; _i%d++) { "
-                      "sp_puts_line(%s(_t%d->data[_i%d])); } %s_t%d; })",
-                   t, t, t, t, p_inspect_fn(c, name), t, t, is_p ? "fflush(stdout); " : "", t);
+                      "%s(%s(_t%d->data[_i%d])); } %s_t%d; })",
+                   t, t, t, t, p_line_fn(c), p_inspect_fn(c, name), t, t, is_p ? "fflush(stdout); " : "", t);
       return 1;
     }
     if (argc == 1) {
       TyKind at = repr_of(c, argv[0]).as_ty;
+      /* (an argument and a call with no type of their own, a value the
+         analysis made of the argument (`(held; Array.new)`), written to a
+         typed variable: read as the variable's type, which the write does
+         not convert) */
+      if (ty_is_unknown_or_void(at) && ty_is_unknown_or_void(repr_of(c, id).as_ty) && repr_of(c, id).kind != RK_BOXED) {
+        VpUp up;
+        vp_climb(nt, codegen_node_parents(c, id), id, VPS_ALL & ~VP_WRITES, &up);
+        if (up.kind == VPU_ENDED && up.parent >= 0 && vp_is_value_edge(nt, up.parent, up.node, VP_WRITES)) {
+          Repr wr = repr_of(c, up.parent);
+          if (wr.kind != RK_BOXED && !ty_is_nil_void_or_unknown(wr.as_ty)) at = wr.as_ty;
+        }
+      }
       int t = ++g_tmp;
       buf_puts(b, "({ "); t = hold_operand(c, argv[0], TY_POLY, 1, t, 1, " ", b);
       if (emit_io_frozen(c))
         buf_printf(b, "{ const char *_s%d = %s(_t%d); sp_io_stdout_check_frozen(); sp_p_line(_s%d); } %s", t, p_inspect_fn(c, name), t, t,
                    is_p ? "sp_io_stdout_check_frozen(); fflush(stdout); " : "");
       else
-        buf_printf(b, "sp_puts_line(%s(_t%d)); %s", p_inspect_fn(c, name), t,
+        buf_printf(b, "%s(%s(_t%d)); %s", p_line_fn(c), p_inspect_fn(c, name), t,
                    is_p ? "fflush(stdout); " : "");   /* p flushes, as CRuby's does */
       char tv[16]; snprintf(tv, sizeof tv, "_t%d", t);
       /* a nullable number printed and handed on answers its oint */
       /* (the call's own value boxed, where its argument is typed: a yield's
          value at one site of a yielding method whose `p yield` answers every
          site's, boxed) */
-      if (repr_of(c, id).kind == RK_BOXED && repr_of(c, argv[0]).kind != RK_BOXED) buf_puts(b, tv);
+      /* (an argument with no type, one that raises before it has a value
+         (`p Foo::Missing`), hands on the box: its reader holds it as one) */
+      if (at == TY_UNKNOWN || (repr_of(c, id).kind == RK_BOXED && repr_of(c, argv[0]).kind != RK_BOXED)) buf_puts(b, tv);
+      /* (an argument of no type, a call that raises before it answers: its
+         box, as such a call's own value is) */
+      else if (ty_is_unknown_or_void(at) && ty_is_unknown_or_void(repr_of(c, id).as_ty)) buf_puts(b, tv);
       else if (oint_kind(at) && repr_opt_producer(c, id)) buf_printf(b, "%s(%s)", oint_unbox(at), tv);
       else emit_unbox_text(c, at, tv, b);
       buf_puts(b, "; })");
@@ -1461,7 +1485,7 @@ int emit_op_kernel_flow(Compiler *c, const BopCtx *x, Buf *b) {
                  bt == TY_RANGE ? "(sp_Range){0}" : default_value_from_compiler(c, bt));
       /* rooted like the while form's: a `break <v>` stores it here and then
          runs the ensure bodies it leaves, which may allocate */
-      if (ty_gc_holds_refs(c, bt) && bt != TY_STR_RANGE) {
+      if (ty_gc_holds_refs(c, bt)) {
         emit_indent(g_pre, g_indent);
         emit_gc_root_tmp_refs_h(c, bt, 1, t, g_pre);
         buf_puts(g_pre, "\n");
@@ -1675,6 +1699,10 @@ int emit_op_kernel_flow(Compiler *c, const BopCtx *x, Buf *b) {
     emit_indent(g_pre, g_indent); buf_printf(g_pre, "sp_proc_home *_cph%d = sp_proc_ret_head;\n", t);
     emit_indent(g_pre, g_indent);
     buf_puts(g_pre, "if (setjmp(sp_catch_stack[sp_catch_top-1]) == 0) {\n");
+    /* the entry is dropped on any way out of the block but the throw's
+       longjmp (sp_catch_scope_end): a `return` there leaves past the pop */
+    emit_indent(g_pre, g_indent + 1);
+    buf_printf(g_pre, "int SP_CLEANUP(sp_catch_scope_end) _ccg%d = sp_catch_top - 1; (void)_ccg%d;\n", t, t);
     /* a bare break in a catch body keeps today's C-break behavior */
     const char *sv_cser = g_cg.loop.brk_ser_var; g_cg.loop.brk_ser_var = NULL;
     int body = nt_ref(nt, blk, "body");
@@ -1840,7 +1868,9 @@ int emit_op_kernel_flow(Compiler *c, const BopCtx *x, Buf *b) {
    (BOPE_KERNEL_REQUIRE, stage 4): normal requires are lowered to LoadNodes
    by spinel_parse.c; a CallNode that still reaches here (for example a
    rewritten send or a non-path argument) searches sp_load_candidates through
-   sp_require_search when computed, or returns false (0). */
+   sp_require_search when computed, or returns false (0). The load model
+   places no file at such a call, so the search is unplaced: it does not run
+   a file that defines (prog_file_defines) ahead of the file's literal load. */
 int emit_op_kernel_require(Compiler *c, const BopCtx *x, Buf *b) {
   const NodeTable *nt = c->nt;
   int id = x->id;
@@ -1878,9 +1908,9 @@ int emit_op_kernel_require(Compiler *c, const BopCtx *x, Buf *b) {
         free(dir);
       }
       else buf_puts(b, "NULL");
-      buf_puts(b, ", 1, sp_Kernel_require_relative)");
+      buf_puts(b, ", 1, 1, sp_Kernel_require_relative)");
     }
-    else buf_puts(b, "NULL, 0, sp_Kernel_require)");
+    else buf_puts(b, "NULL, 0, 1, sp_Kernel_require)");
     return 1;
   }
   buf_puts(b, "0");

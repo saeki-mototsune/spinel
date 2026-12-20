@@ -179,7 +179,8 @@ typedef struct FxClass {
    first), so the runtime reads its class id as it reads an AOT object's. */
 typedef struct {
   sp_int cls_id;
-  sp_PolyArray *iv;   /* slot i holds the ivar cls->ivars[i] */
+  sp_PolyArray *iv;        /* slot i holds the ivar cls->ivars[i] */
+  sp_IntArray *iv_order;   /* slot indices in insertion order when it differs from 0..len-1 */
 } FxObject;
 
 /* The slot of an ivar that remove_instance_variable took: a nil whose class
@@ -689,6 +690,7 @@ static int fx_record_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
                             sp_RbVal *out);
 static int fx_record_enum(const char *name);
 static int fx_record_own(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk, sp_RbVal *out);
+static int fx_record_first(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk, sp_RbVal *out);
 static int fx_record_responds(sp_RbVal r, const char *name);
 
 /* fiber.c */
@@ -698,6 +700,7 @@ static int fx_fiber_kernel(const char *name, int argc, sp_RbVal *argv, sp_RbVal 
 static sp_RbVal fx_to_enum(sp_RbVal recv, int argc, sp_RbVal *argv);
 static sp_RbVal fx_to_enum_b(sp_RbVal recv, int argc, sp_RbVal *argv, const FxBlock *blk);
 static int fx_toenum_size(sp_RbVal r, sp_RbVal *out);
+static void fx_regroup_size_attach(sp_Enumerator *res, sp_Enumerator *src, sp_int n, int cons);
 static int fx_toenum_each(sp_RbVal r, const FxBlock *blk, sp_RbVal *out);
 static void fx_sched_end(void);
 static sp_RbVal fx_fork(const FxBlock *blk);   /* process.c: Kernel#fork and Process.fork */
@@ -889,6 +892,7 @@ static int fx_is_kernel_object(sp_RbVal v);
 static int fx_basic_only(sp_RbVal r, const char *name);
 static int fx_unknown_builtin(const char *name);
 static void fx_autoload_set(FxClass *c, sp_sym name, const char *path);
+static int fx_const_autoload_dead(const FxClass *c, sp_sym name);
 static void fx_autoload_builtin(FxClass *c, sp_sym name, const char *path);
 /* An instance of a class of the program under Array, Hash or String: its
    Array, Hash or String handle, with the class and its ivars after it

@@ -135,8 +135,8 @@ static long g_pa_trial_kept, g_pa_trial_dropped;
 void emit_penum_kind_test(Buf *b, int tv) {
   buf_printf(b, "_t%d.tag == SP_TAG_OBJ && (sp_poly_is_array_kind(_t%d.cls_id) || sp_poly_is_hash_kind(_t%d.cls_id) || "
                 "_t%d.cls_id == SP_BUILTIN_RANGE || _t%d.cls_id == SP_BUILTIN_STR_RANGE || _t%d.cls_id == SP_BUILTIN_ENUMERATOR || "
-                "_t%d.cls_id == SP_BUILTIN_FLOAT_RANGE)",
-             tv, tv, tv, tv, tv, tv, tv);
+                "_t%d.cls_id == SP_BUILTIN_FLOAT_RANGE || _t%d.cls_id == SP_BUILTIN_OBJ_RANGE)",
+             tv, tv, tv, tv, tv, tv, tv, tv);
 }
 /* (codegen_internal.h) an Array (or Hash) subclass instance is boxed as its
    Array (or Hash): one whose class answers `name` itself keys the dispatch
@@ -2389,7 +2389,7 @@ int emit_poly_defaults0(Compiler *c, int id, int recv, const char *name, const P
     D0_DISPLAY, D0_HASH
   };
   static const PolyNameArm k_def0[] = {
-    {"__to_enum_each", D0_ENUM_EACH, NULL, 0},
+    {"__to_enum#each", D0_ENUM_EACH, NULL, 0},
     {"upcase", D0_CASE_CONV, NULL, 0}, {"downcase", D0_CASE_CONV, NULL, 0},
     {"capitalize", D0_CASE_CONV, NULL, 0}, {"swapcase", D0_CASE_CONV, NULL, 0},
     {"abs", D0_NUM, "sp_poly_abs", 0}, {"round", D0_NUM, "sp_poly_round", 0},
@@ -5138,7 +5138,7 @@ void emit_poly_defaults_n(Compiler *c, int id, int recv, const char *name, const
     int dl_open = b->len == dl_pos || (b->len > 0 && b->p[b->len - 1] == '}');
     int obj_arity = dl_open && emit_poly_plan_default_n(c, id, name, kw->kwh, pos_argc, splat_a, tv, b);
     int sum_done = !obj_arity && dl_open && ret == TY_POLY &&
-                   emit_poly_default_blk_arm(c, id, name, argc, argv, atmp, atmp_ty, T->atmp_h, tv, tr, blk_tmp2, b);
+                   emit_poly_default_blk_arm(c, id, name, T, kw, blk_tmp2, b);
     int answer = sum_done ? 1 : 0;
     /* the builtin's re-entered call reads each keyword value from the temp
        the dispatch evaluated it into, as the pack-sharing names above do: the

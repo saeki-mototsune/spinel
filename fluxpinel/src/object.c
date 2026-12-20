@@ -1536,6 +1536,7 @@ static void fx_autoload_require(const char *path) {
 }
 
 static FxConst *fx_const_load(FxClass *c, sp_sym name, FxConst *k) {
+  if (!k->internal && fx_autoload_provided(k->autoload)) return NULL;
   /* a copy: the definition of the constant in the file frees k->autoload,
      and the require reads the path after the file ran */
   char *const path = strdup(k->autoload);
@@ -1573,10 +1574,16 @@ static FxConst *fx_const_load(FxClass *c, sp_sym name, FxConst *k) {
    for defined? (an autoload counts as defined). NULL when c has none, and
    while the file of an autoload runs: the constant is not defined until
    the file defines it. */
+static int fx_const_autoload_dead(const FxClass *c, sp_sym name) {
+  const FxConst *k = fx_const_own(c, name);
+  return k && k->autoload && (k->loading || fx_autoload_provided(k->autoload));
+}
+
 static FxConst *fx_const_find(const FxClass *c, sp_sym name, int load) {
   FxConst *k = fx_const_own(c, name);
   if (!k || !k->autoload) return k;
   if (k->loading) return NULL;
+  if (!load && fx_autoload_provided(k->autoload)) return NULL;
   return load ? fx_const_load((FxClass *)c, name, k) : k;
 }
 
@@ -1680,6 +1687,7 @@ static sp_RbVal fx_cvar_names(const FxClass *c, int inherit) {
 static int fx_const_in(const FxClass *scope, sp_sym name, sp_RbVal *out, int top, int load) {
   int has_object = 0;
   for (const FxEntry *e = fx_anc_first(scope); e && (top || e->mod != L.object); e = fx_anc_next(e)) {
+    if (!load && fx_const_autoload_dead(e->mod, name)) return 0;
     FxConst *k = fx_const_find(e->mod, name, load);
     if (k) { *out = k->value; return 1; }
     has_object |= e->mod == L.object;
@@ -1859,12 +1867,14 @@ static __attribute__((noreturn)) void fx_const_missing(const FxClass *scope, sp_
 static void fx_obj_scan(void *p) {
   FxObject *o = (FxObject *)p;
   if (o->iv) sp_gc_mark(o->iv);
+  if (o->iv_order) sp_gc_mark(o->iv_order);
 }
 
 static sp_RbVal fx_new_object(FxClass *c) {
   FxObject *o = (FxObject *)sp_gc_alloc(sizeof *o, NULL, fx_obj_scan);
   o->cls_id = c->inst_id;
   o->iv = NULL;
+  o->iv_order = NULL;
   return sp_box_obj(o, (int)c->inst_id);
 }
 
@@ -2042,13 +2052,13 @@ static void fx_hashsub_fill(sp_RbVal to, sp_RbVal from) {
   SP_GC_ROOT_RBVAL(to);
   SP_GC_ROOT_RBVAL(from);
   sp_PolyPolyHash *h = &((FxHashSub *)to.v.p)->h;
-  const sp_PolyPolyHash *o = (const sp_PolyPolyHash *)from.v.p;
+  sp_PolyPolyHash *o = (sp_PolyPolyHash *)from.v.p;
   sp_gc_wb(h);
   h->default_v = o->default_v;
   h->dproc = o->dproc;
   h->dproc_self = o->dproc_self;
   h->ident = o->ident;
-  for (sp_int i = 0; i < o->len; i++) sp_PolyPolyHash_set(h, o->keys[o->order[i]], o->vals[o->order[i]]);
+  for (sp_int i = 0; i < SP_HLEN(o); i++) sp_PolyPolyHash_set(h, o->keys[o->order[i]], o->vals[o->order[i]]);
 }
 
 /* Hash#initialize on an instance: the default of Hash.new with the same
@@ -2079,6 +2089,11 @@ static sp_RbVal fx_bsub_like(sp_RbVal v) {
     FxObject *to = (FxObject *)iv.v.p;
     sp_gc_wb(to);
     to->iv = a;
+    if (from->iv_order) {
+      sp_IntArray *ord = sp_IntArray_dup(from->iv_order);
+      sp_gc_wb(to);
+      to->iv_order = ord;
+    }
   }
   sp_gc_wb(c.v.p);
   fx_bsub_tail(c)->ivars = iv;
@@ -2306,6 +2321,8 @@ static void fx_ivar_set(sp_RbVal self, sp_sym name, sp_RbVal v) {
   /* a frozen object: an ivar, an attr writer or a Struct member */
   if (fx_is_fx_object(self) && sp_gc_is_frozen(self.v.p)) fx_raise_frozen(self);
   int slot = fx_ivar_slot(fx_class_by_id(o->cls_id), name, 1);
+  int old_len = o->iv ? (int)o->iv->len : 0;
+  int was_absent = slot >= old_len || fx_ivar_gone(o->iv->data[slot]);
   if (!o->iv) {
     sp_PolyArray *iv = sp_PolyArray_new();
     sp_gc_wb(o);
@@ -2316,6 +2333,19 @@ static void fx_ivar_set(sp_RbVal self, sp_sym name, sp_RbVal v) {
   sp_RbVal gone = sp_box_nil();
   gone.cls_id = FX_IVAR_GONE;
   while (o->iv->len <= slot) sp_PolyArray_push(o->iv, gone);
+  if (was_absent) {
+    if (o->iv_order) {
+      sp_IntArray_push(o->iv_order, slot);
+    } else if (slot != old_len) {
+      sp_IntArray *ord = sp_IntArray_new();
+      SP_GC_ROOT(ord);
+      for (int i = 0; i < old_len; i++)
+        if (!fx_ivar_gone(o->iv->data[i])) sp_IntArray_push(ord, i);
+      sp_IntArray_push(ord, slot);
+      sp_gc_wb(o);
+      o->iv_order = ord;
+    }
+  }
   sp_PolyArray_set(o->iv, slot, v);
 }
 
@@ -2347,6 +2377,17 @@ static sp_RbVal fx_ivar_remove(sp_RbVal self, sp_RbVal namev) {
   sp_RbVal gone = sp_box_nil();
   gone.cls_id = FX_IVAR_GONE;
   sp_PolyArray_set(o->iv, slot, gone);
+  if (o->iv_order) {
+    sp_IntArray *ord = o->iv_order;
+    for (sp_int i = 0; i < ord->len; i++) {
+      if (ord->data[ord->start + i] == slot) {
+        for (sp_int j = i + 1; j < ord->len; j++)
+          ord->data[ord->start + j - 1] = ord->data[ord->start + j];
+        ord->len--;
+        break;
+      }
+    }
+  }
   /* the last slots gone: the list is shorter, as before their writes */
   while (o->iv->len > 0 && fx_ivar_gone(o->iv->data[o->iv->len - 1])) o->iv->len--;
   return v;
@@ -2382,7 +2423,7 @@ static sp_RbVal fx_ivar_get_c(sp_RbVal self, sp_sym name, FxIvarCache *ic) {
 static void fx_ivar_set_c(sp_RbVal self, sp_sym name, sp_RbVal v, FxIvarCache *ic) {
   if (FX_IC_HIT(self, ic)) {
     FxObject *o = (FxObject *)self.v.p;
-    if (o->iv && ic->slot < o->iv->len && !sp_gc_is_frozen(o)) {
+    if (o->iv && ic->slot < o->iv->len && !fx_ivar_gone(o->iv->data[ic->slot]) && !sp_gc_is_frozen(o)) {
       sp_PolyArray_set(o->iv, ic->slot, v);
       return;
     }
@@ -2466,7 +2507,10 @@ static const char *fx_default_inspect(int cls_id, void *p) {
   sp_String *out = sp_String_new(sp_sprintf("#<%s:0x%016llx", c->name, (unsigned long long)(uintptr_t)p));
   SP_GC_ROOT(out);
   int first = 1;
-  for (int i = 0; o->iv && i < c->nivars && i < o->iv->len; i++) {
+  int n = o->iv_order ? (int)o->iv_order->len : (o->iv ? (c->nivars < o->iv->len ? c->nivars : (int)o->iv->len) : 0);
+  for (int j = 0; o->iv && j < n; j++) {
+    int i = o->iv_order ? (j < o->iv_order->len ? (int)o->iv_order->data[o->iv_order->start + j] : -1) : j;
+    if (i < 0 || i >= c->nivars || i >= o->iv->len) continue;
     if (fx_ivar_gone(o->iv->data[i]) || sp_sym_to_s(c->ivars[i])[0] != '@') continue;
     if (only && !fx_ivar_names_has(only, c->ivars[i])) continue;
     sp_String_append(out, first ? " " : ", ");
@@ -2529,6 +2573,79 @@ static sp_RbVal fx_hook_obj_inspect(int cls_id, void *p, int *found) {
   if (fx_kernel_cls(cls_id) && fx_kernel_hooks.obj_inspect)
     return fx_kernel_hooks.obj_inspect(cls_id, p, found);
   return fx_hook_obj_text(cls_id, p, "inspect", found);
+}
+
+/* JSON.generate and JSON.dump: the #to_json of the program on an object of
+   the program or a Symbol, called with a JSON::State as json calls it, or
+   NULL for a class with none (sp_obj_to_json_fn, packages/json/sp_json.c).
+   The State is made at the first call of the walk w, kept in the walk, at
+   the depth of the value, with max_nesting 0 and allow_nan true in a dump. */
+extern void *sp_json_walk_state(void *);
+extern void sp_json_walk_keep(void *, void *);
+extern int sp_json_walk_depth(void *);
+extern int sp_json_walk_dump(void *);
+extern int sp_json_walk_limit(void *);
+extern const char *sp_json_user_answer(sp_RbVal);
+/* A #to_json of lib/fluxpinel/json.rb, which the hook leaves to the walk:
+   the method calls the walk of the package, which would come back to the
+   hook for an instance of a subclass of Hash, Array or String. */
+static int fx_json_shim_method(const FxMethod *m) {
+  static const char tail[] = "/lib/fluxpinel/json.rb";
+  if (m->kind != FX_M_DEF || !m->def) return 0;
+  const char *path = fx_source_of((const pm_node_t *)m->def)->path;
+  size_t n = path ? strlen(path) : 0, t = sizeof tail - 1;
+  return n >= t && !strcmp(path + n - t, tail);
+}
+static const char *fx_obj_to_json(sp_RbVal v, void *w) {
+  SP_GC_SAVE();
+  SP_GC_ROOT_RBVAL(v);
+  sp_sym to_json = sp_sym_intern("to_json");
+  FxClass *k = NULL;
+  FxMethod *m = NULL;
+  if (v.tag == SP_TAG_CLASS) {
+    FxClass *kc = fx_class_value(v);
+    if (kc) m = fx_find_smethod(kc, to_json);
+    if (!m) m = fx_find_method(fx_lookup_class(v), to_json);
+  } else {
+    k = v.tag == SP_TAG_SYM ? fx_builtin("Symbol") : v.tag == SP_TAG_OBJ && v.v.p ? fx_lookup_class(v) : NULL;
+    if (k) m = fx_find_method(k, to_json);
+  }
+  if (!m || m->vis != FX_VIS_PUBLIC || fx_json_shim_method(m)) return NULL;
+  /* (a plain String, Array or Hash of the runtime, which json writes itself;
+     fx_is_array_class and fx_is_hash_class match subclasses of Array and Hash) */
+  if (k && !fx_is_fx_object(v) && v.tag == SP_TAG_OBJ &&
+      (k == fx_builtin("String") || k == fx_builtin("Array") || k == fx_builtin("Hash")))
+    return NULL;
+  /* (an instance of a subclass of Array, Hash or String, which the walk
+     hands over under the id of its class: the method takes it under the
+     id of the builtin, as fx_bsub_text does) */
+  if (k && fx_is_fx_object(v) && fx_is_bsub_class(k))
+    v = sp_box_obj(v.v.p, fx_is_array_class(k) ? SP_BUILTIN_POLY_ARRAY
+                          : fx_is_hash_class(k) ? SP_BUILTIN_POLY_POLY_HASH : SP_BUILTIN_STRBUF);
+  sp_RbVal json, scls;
+  if (!fx_const_scoped_peek(L.object, sp_sym_intern("JSON"), &json) || json.tag != SP_TAG_CLASS ||
+      !fx_const_scoped_peek(fx_class_value(json), sp_sym_intern("State"), &scls) || scls.tag != SP_TAG_CLASS)
+    return NULL;
+  FxObject *so = (FxObject *)sp_json_walk_state(w);
+  sp_RbVal st = so ? sp_box_obj(so, (int)so->cls_id) : fx_send(scls, "new", 0, NULL);
+  SP_GC_ROOT_RBVAL(st);
+  if (!so) {
+    sp_json_walk_keep(w, st.v.p);
+    if (sp_json_walk_dump(w)) {
+      sp_RbVal a = sp_box_int(sp_json_walk_limit(w)), t = sp_box_bool(1);
+      fx_send(st, "max_nesting=", 1, &a);
+      fx_send(st, "allow_nan=", 1, &t);
+    }
+  }
+  sp_RbVal d = sp_box_int(sp_json_walk_depth(w));
+  fx_send(st, "depth=", 1, &d);
+  return sp_json_user_answer(fx_invoke(m, v, 1, &st));
+}
+
+static const char *fx_hook_obj_to_json(sp_RbVal v, void *w) {
+  const char *r;
+  FX_HOOKED(r = fx_obj_to_json(v, w));
+  return r;
 }
 
 /* The runtime asks a user object for an operator (==, <=>, + ...) through
@@ -2720,6 +2837,7 @@ static void fx_object_init(void) {
   sp_obj_cls_name_fn = fx_hook_obj_cls_name;
   sp_bsub_cls_fn = fx_hook_bsub_cls;
   sp_obj_to_s_fn = fx_hook_obj_to_s;
+  sp_obj_to_json_fn = fx_hook_obj_to_json;
   sp_obj_inspect_fn = fx_hook_obj_inspect;
   sp_class_is_module_fn = fx_hook_class_is_module;
   sp_class_kind_of_name_fn = fx_hook_class_kind_of_name;
@@ -2779,7 +2897,7 @@ static sp_RbVal fx_clone_kwargs(sp_RbVal h) {
   if (unknown > 0) {
     const char *s = "";
     SP_GC_ROOT_STR(s);
-    for (sp_int i = 0; i < kw->len; i++) {
+    for (sp_int i = 0; i < SP_HLEN(kw); i++) {
       sp_RbVal key = kw->keys[kw->order[i]];
       if (!sp_poly_eq(key, fk)) s = sp_sprintf("%s%s%s", s, *s ? ", " : "", sp_poly_inspect(key));
     }
@@ -2833,7 +2951,7 @@ static int fx_object_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
          statics with such a header */
       else if (r.tag == SP_TAG_OBJ && r.v.p &&
                (r.cls_id == SP_BUILTIN_THREAD || r.cls_id == SP_BUILTIN_FIBER || r.cls_id == SP_BUILTIN_MUTEX ||
-                r.cls_id == SP_BUILTIN_CONDVAR))
+                r.cls_id == SP_BUILTIN_CONDVAR || r.cls_id == SP_BUILTIN_METHOD))
         sp_gc_freeze(r.v.p);
       *out = r;
       return 1;
@@ -2855,6 +2973,11 @@ static int fx_object_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
         sp_PolyArray *iv = sp_PolyArray_dup(o->iv);
         sp_gc_wb(cp.v.p);
         ((FxObject *)cp.v.p)->iv = iv;
+        if (o->iv_order) {
+          sp_IntArray *ord = sp_IntArray_dup(o->iv_order);
+          sp_gc_wb(cp.v.p);
+          ((FxObject *)cp.v.p)->iv_order = ord;
+        }
       }
       sp_RbVal fz = ckw ? fx_clone_kwargs(argv[0]) : sp_box_nil();
       FxClass *sg = name[0] == 'c' ? fx_singleton_of(r, 0) : NULL;
@@ -2908,9 +3031,18 @@ static int fx_object_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
         FxObject *o = (FxObject *)h.v.p;
         FxClass *c = fx_class_by_id(o->cls_id);
         /* the members of a Struct have slots too, under names with no @ */
-        for (int i = 0; o->iv && i < c->nivars && i < o->iv->len; i++)
-          if (sp_sym_to_s(c->ivars[i])[0] == '@' && !fx_ivar_gone(o->iv->data[i]))
-            sp_PolyArray_push(a, sp_box_sym(c->ivars[i]));
+        if (o->iv && o->iv_order) {
+          for (sp_int j = 0; j < o->iv_order->len; j++) {
+            int i = (int)o->iv_order->data[o->iv_order->start + j];
+            if (i >= 0 && i < c->nivars && i < o->iv->len &&
+                sp_sym_to_s(c->ivars[i])[0] == '@' && !fx_ivar_gone(o->iv->data[i]))
+              sp_PolyArray_push(a, sp_box_sym(c->ivars[i]));
+          }
+        } else {
+          for (int i = 0; o->iv && i < c->nivars && i < o->iv->len; i++)
+            if (sp_sym_to_s(c->ivars[i])[0] == '@' && !fx_ivar_gone(o->iv->data[i]))
+              sp_PolyArray_push(a, sp_box_sym(c->ivars[i]));
+        }
       }
       *out = sp_box_poly_array(a);
       return 1;
@@ -3013,6 +3145,16 @@ static FxFrame *fx_vis_frame(FxFrame *f) {
    a receiver (f is NULL) is public. */
 static int fx_scope_vis(FxFrame *f) {
   return f ? fx_vis_frame(f)->vis : FX_VIS_PUBLIC;
+}
+
+/* Set the default visibility of the scope of frame f, which a Proc that
+   kept the frame (its heap copy, FxEnv) and the frame on the C stack
+   share: both are set. */
+static void fx_set_scope_vis(FxFrame *f, int vis) {
+  FxFrame *vf = fx_vis_frame(f);
+  vf->vis = vis;
+  if (vf->env) vf->env->frame.vis = vis;
+  else if (vf->heap && vf->depth < vf->fs->depth && vf->fs->serial[vf->depth] == vf->serial) ((FxEnv *)vf)->stack->vis = vis;
 }
 
 static void fx_define_vis(FxClass *k, FxMethod *m, int singleton, int vis) {
@@ -3829,7 +3971,7 @@ static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_
     int vis = name[1] == 'u' ? FX_VIS_PUBLIC : name[2] == 'i' ? FX_VIS_PRIVATE : FX_VIS_PROTECTED;
     int cm = strchr(name, '_') != NULL;
     if (argc == 0 && !cm && f) {
-      fx_vis_frame(f)->vis = vis;
+      fx_set_scope_vis(f, vis);
       if (f->singleton_defs == 2) f->singleton_defs = 0;
     }
     fx_set_vis_args(k, cm || meta || (f && f->singleton_defs == 1), vis, argc, argv);

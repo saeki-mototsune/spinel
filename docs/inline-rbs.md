@@ -47,8 +47,11 @@ An applied annotation uses the existing RBS seed trust model:
    [Contradictions](rbs-extract.md#contradictions).
 2. **A seeded parameter converts its argument** on a dynamic call.
    Conversion depends on the parameter type. For example, an `Integer`
-   parameter converts a boxed String with `String#to_i`. A seeded object
-   or pointer parameter can raise `TypeError` on a failed type check.
+   parameter of an `--ext-entry` or `--ext-class` method converts a boxed
+   String with `String#to_i`. In another method, an `Integer` parameter
+   that a boxed argument reaches takes the box: the box can hold an
+   Integer past the 64-bit slot. A seeded object or pointer parameter can
+   raise `TypeError` on a failed type check.
    The same conversions apply to a boxed subject passed by `when` or a
    pin to the program's `===` or to the `==` called by `Kernel#===`.
 3. **With `-DSP_RBS_CHECK`**, boxed values that narrow into pinned slots
@@ -191,6 +194,12 @@ Builtin runtime classes also work inside containers: `Array[Time]`,
 `Array[Regexp]`, `Array[MatchData]`, and `Hash[Symbol, Time]` retain
 their annotations. Their elements use boxed storage; this does not add
 element-class checking or enable top-level pins for every builtin class.
+
+`Array[Foo]`, `Array[Array[Integer]]` and `Array[Array[Float]]` in a method
+signature are requests rather than pins (see
+[rbs-extract.md](rbs-extract.md#arrayarrayinteger-and-arrayarrayfloat-on-an-instance-variable)):
+the parameter or return keeps the type the compiler infers for it, and the
+signature's other types apply.
 
 ## Diagnostics and limitations
 

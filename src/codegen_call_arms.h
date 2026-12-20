@@ -28,7 +28,7 @@ int emit_call_object_override_arms(Compiler *c, int id, Buf *b, const NodeTable 
 int emit_call_print_arms(Compiler *c, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv, TyKind rt);
 int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv, TyKind rt);
 int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv, TyKind rt, TyKind a0);
-int emit_call_reflection_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv, TyKind rt);
+int emit_call_reflection_arms(Compiler *c, int id, Buf *b, const char *name, int recv, int argc, const int *argv, TyKind rt);
 int emit_call_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv);
 int emit_call_new_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv);
 int cls_reader_is_boxed(Compiler *c, int id);
@@ -167,6 +167,7 @@ int emit_respond_to_by_cls(Compiler *c, int id, int recv, int cid, int nil_obj, 
 int emit_respond_to_exc_cls(Compiler *c, int recv, const char *qm, int argc, const int *argv, Buf *b);
 int method_hidden_from_reflection(Compiler *c, int cid, const char *m);
 int refl_member_of_struct_superclass(Compiler *c, int ci, const char *m);
+void emit_cell_match(Compiler *c, const char *cell, int value, Buf *b);
 struct CplanCells;
 void emit_guarded_presence(Compiler *c, const struct CplanCells *cells, Buf *b);
 /* The test ahead of public_method capture id (CallPlan.closed CP_CLOSED_RUN) of ci's method mn (on side sg): CRuby's
@@ -438,7 +439,6 @@ void refl_free(ReflNames *r);
 int refl_note(ReflNames *r, const char *m, int show);   /* r holds m once (1 when it was new) */
 void refl_own_instance_methods(Compiler *c, int ci, int pub, int prot, int priv, int with_modules, ReflNames *r);
 int emit_ctor_new_with_proc(Compiler *c, int id, int ci, const char *rtid, Buf *b);
-int emit_struct_kw_hash(Compiler *c, int kwh);
 void emit_struct_kw_member(Compiler *c, ClassInfo *cls, int a, int ht, Buf *b);
 int emit_struct_new_early(Compiler *c, int ci, int argc, const int *argv, int kwh, int *nunk_out, int *late_out, Buf *b);
 void emit_io_reopen_call(Compiler *c, int id, int recv, const char *name, Buf *b);
@@ -544,11 +544,6 @@ int bind_user_owner(Compiler *c, int target);   /* the class of the program an i
 int builtin_method_arity(const char *cls, const char *m, int *out);
 const char *builtin_method_params(const char *owner, const char *m, int *in_c);
 int builtin_method_known(const char *cls, const char *m);
-int refl_builtin_vis(Compiler *c, int ci, const char *m, int inherit, int own, const char **owner);   /* codegen_call_class.c */
-/* The builtin class at the root of program class ci's chain, whose rows answer the methods the program defines none of
-   (refl_builtin_vis): Object unless the root names another, Struct or Data for theirs; NULL for a builtin or a module at
-   the root, "" for a superclass the rows cannot read (codegen_call_class.c) */
-const char *refl_builtin_root(Compiler *c, int ci);
 int emit_value_methods_reflection(Compiler *c, int id, Buf *b);   /* codegen_call_refl.c */
 void emit_value_methods_helpers(Compiler *c, const char *const *texts, int ntexts, Buf *protos,
                                 Buf *defs);   /* codegen_call_refl.c */
@@ -571,6 +566,7 @@ int method_legacy_int_abi(Compiler *c, int mi, int recv_bound, char *out_sig, si
 int method_node_recv_class(Compiler *c, int recv, int dflt);
 int method_poly_abi(Compiler *c, int mi, int recv_bound, int *out_fixed, int *out_ret);
 int method_scope_arity(Compiler *c, int target, int *out);
+int scope_params_node(Compiler *c, int mi);
 void emit_bm_legacy_ok(Buf *b, int tmp, int argc, const char *arg_sig);
 void emit_int_recv_named(Compiler *c, int recv, const char *name, Buf *b);
 void emit_upto_recv(Compiler *c, int recv, int lim, Buf *b);

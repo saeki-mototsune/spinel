@@ -32,7 +32,17 @@ static long fx_marshal_nivars(const FxClass *c, const FxObject *o) {
 
 static void fx_marshal_ivars(sp_mar_buf *b, const FxClass *c, const FxObject *o, long n) {
   (void)n;
-  for (long i = 0; i < fx_marshal_slots(c, o); i++) {
+  long lim = fx_marshal_slots(c, o);
+  if (o->iv && o->iv_order) {
+    for (sp_int j = 0; j < o->iv_order->len; j++) {
+      long i = (long)o->iv_order->data[o->iv_order->start + j];
+      if (i < 0 || i >= lim || fx_ivar_gone(o->iv->data[i])) continue;
+      sp_mar_sym(b, sp_sym_to_s(c->ivars[i]));
+      sp_mar_w(b, o->iv->data[i]);
+    }
+    return;
+  }
+  for (long i = 0; i < lim; i++) {
     if (fx_ivar_gone(o->iv->data[i])) continue;
     sp_mar_sym(b, sp_sym_to_s(c->ivars[i]));
     sp_mar_w(b, o->iv->data[i]);
@@ -183,7 +193,7 @@ static int fx_marshal_fn(const char *name, int argc, sp_RbVal *argv, sp_RbVal *o
     if (n == 2 && argv[1].tag != SP_TAG_NIL) fx_gap("Marshal.load with a proc");
     if (kw) {
       sp_PolyPolyHash *h = sp_poly_as_poly_poly_hash(argv[argc - 1]);
-      for (sp_int i = 0; i < h->len; i++)
+      for (sp_int i = 0; i < SP_HLEN(h); i++)
         if (sp_poly_truthy(h->vals[h->order[i]])) fx_gap("Marshal.load with freeze: true");
     }
     sp_RbVal src = argv[0];

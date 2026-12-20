@@ -224,6 +224,17 @@ void ucall_observe(Compiler *c, int id, int mi, int owner_ci, int add) {
   if (inf->mi == mi || (c->scopes[mi].is_proc_form && scope_proc_form_of(c, inf->mi) == mi)) {
     o->flags |= UO_MATCH; return;
   }
+  /* a base method copied away into its subclasses (a Struct base's into each
+     member layout) has no callable arm of its own in a dispatch switch: an arm
+     of a descendant class agrees with inference's base method */
+  if (add && inf->via == UC_INST && inf->mi >= 0 && comp_scope_copied_away(c, inf->mi) &&
+      inf->owner_ci >= 0 && owner_ci >= 0 && is_descendant(c, owner_ci, inf->owner_ci)) {
+    const char *cnm = nt_str(c->nt, id, "name");
+    int tmi = cnm ? call_target(c, id, owner_ci, cnm, 0, NULL) : -1;
+    if (tmi == mi || (tmi >= 0 && c->scopes[mi].is_proc_form && scope_proc_form_of(c, tmi) == mi)) {
+      o->flags |= UO_MATCH; return;
+    }
+  }
   int respec = ucall_respec_ctx(c, id);
   /* A call emitted once per copy resolves in its copy's class: a call on a
      yield's value in its site's class, an implicit-self call of a spliced
@@ -1063,6 +1074,7 @@ static NtWalkAction subtree_may_raise_cb(const NodeTable *nt, int id, int depth,
   /* (a constant's own implied call is the const_missing of a miss) */
   if (nt_kind_is_constant(k)) return an_const_read_may_raise(c, id) ? NT_WALK_STOP : NT_WALK_SKIP;
   if (k == NK_ClassVariableReadNode || nt_implied_calls(nt, id, NULL, 0) > 0) return NT_WALK_STOP;
+  if (k == NK_CallNode && call_is_scalar_op(c, id) && scalar_op_may_raise(c, id)) return NT_WALK_STOP;
   if (k == NK_RangeNode && !nt_range_lit_builds(nt, id)) return NT_WALK_STOP;
   return NT_WALK_CONTINUE;
 }
@@ -4012,12 +4024,32 @@ int emit_undefined_const_test(Compiler *c, int id, TyKind result, Buf *b) {
   return 1;
 }
 
+/* The call at the root of constant path n (`own(x)` of `own(x)::Inner::B`) or -1: a path that names a class is a
+   static value and does not run the call under it */
+int const_path_root_call(const NodeTable *nt, int n) {
+  if (n < 0 || nt_kind(nt, n) != NK_ConstantPathNode) return -1;
+  int p = n;
+  while (p >= 0 && nt_kind(nt, p) == NK_ConstantPathNode) p = nt_ref(nt, p, "parent");
+  return p >= 0 && nt_kind(nt, p) == NK_CallNode ? p : -1;
+}
 /* The effects of a statically resolved path, outermost parent first. The
    opening comma expression lets a caller retain the folded value or call. */
 int emit_const_read_prefix(Compiler *c, int id, Buf *b) {
   NodeKind k = nt_kind(c->nt, id);
   if (!nt_kind_is_constant(k) || view_const_read_done(c, id)) return 0;
   int n = k == NK_ConstantPathNode ? emit_const_read_prefix(c, nt_ref(c->nt, id, "parent"), b) : 0;
+  /* a call at the root of the path (`own(x)::Inner` in `own(x)::Inner::VALUE`): the path is a static value, so the
+     call runs here, ahead of the read */
+  if (k == NK_ConstantPathNode) {
+    int root = nt_ref(c->nt, id, "parent");
+    if (root >= 0 && nt_kind(c->nt, root) == NK_CallNode) {
+      buf_puts(b, n ? "" : "(");
+      buf_puts(b, "(void)(");
+      emit_expr_for_effect(c, root, b);
+      buf_puts(b, "), ");
+      n = 1;
+    }
+  }
   ConstReadEffect ce = an_const_read_effect(c, id);
   if (!an_const_effect_runs_nothing(ce)) {
     if (!n) buf_puts(b, "(");
@@ -7147,20 +7179,6 @@ int scope_written(Compiler *c, const Scope *s) {
 int scope_entry_unwritten(Compiler *c, const Scope *s) {
   return s && s->entry != ENTRY_NONE && !scope_written(c, s);
 }
-/* The method proc form `s` was cloned from, or -1. */
-int proc_form_source(Compiler *c, int s) {
-  const Scope *pf = &c->scopes[s];
-  return pf->is_proc_form ? pf->pf_source - 1 : -1;
-}
-/* Is `new` call `id`, which runs yielding initialize `initm`, a step of a
-   cycle of constructors (mark_ctor_cycles)? Its own scope, or the method a
-   clone holding it was made from, is on the same cycle as initm. */
-int ctor_site_on_cycle(Compiler *c, int id, int initm) {
-  if (initm < 0 || initm >= c->nscopes || !c->scopes[initm].ctor_cycle) return 0;
-  int s = id >= 0 && id < c->nt->count ? c->nscope[id] : -1;
-  if (s >= 0 && s < c->nscopes && c->scopes[s].is_proc_form) s = proc_form_source(c, s);
-  return s >= 0 && s < c->nscopes && c->scopes[s].ctor_cycle == c->scopes[initm].ctor_cycle;
-}
 int scope_needs_proc_form(Compiler *c, int s) {
   int pf = scope_proc_form_of(c, s);
   return pf >= 0 && proc_form_live(c, pf);   /* a clone that is not emitted is not called */
@@ -7890,6 +7908,26 @@ void emit_main_exit(Buf *b) {
   buf_puts(b, "_sp_main_rc = sp_at_exit_run(0); ");
   if (g_cgp.uses_threads) buf_puts(b, "sp_sched_drain(); ");
   buf_puts(b, "return; }\n");
+}
+
+BlockRetHome current_return_home(void) {
+  return (BlockRetHome){
+    .label = g_cg.fn.method_pr_label, .var = g_cg.fn.method_pr_var,
+    .rt = g_cg.fn.ret_type, .rh = g_cg.fn.ret_handle, .ro = g_cg.fn.ret_oint,
+    .exc = g_cg.fn.method_pr_exc_depth, .ens = g_cg.fn.method_pr_ensure_depth,
+    .rsc = g_cg.fn.method_pr_rescue_depth, .set = 1
+  };
+}
+
+void set_return_home(BlockRetHome home) {
+  g_cg.fn.method_pr_label = home.label;
+  g_cg.fn.method_pr_var = home.var;
+  g_cg.fn.ret_type = home.rt;
+  g_cg.fn.ret_handle = home.rh;
+  g_cg.fn.ret_oint = home.ro;
+  g_cg.fn.method_pr_exc_depth = home.exc;
+  g_cg.fn.method_pr_ensure_depth = home.ens;
+  g_cg.fn.method_pr_rescue_depth = home.rsc;
 }
 
 /* Whether an ensure region opened in the function being emitted (a

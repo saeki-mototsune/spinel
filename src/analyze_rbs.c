@@ -124,6 +124,7 @@ static TyKind seed_builtin_kind(const char *name) {
    #3493).
    Recorded here because the '?' is gone by the time the type is returned. */
 static int seed_obj_array_class(Compiler *c, const char *tok);
+static int seed_nested_array_req(const char *tok);
 int class_builtin_parent(Compiler *c, int cid);   /* codegen.c */
 
 static TyKind parse_seed_type(Compiler *c, const char *tok, int *nilable_out, int *unpinned_out) {
@@ -171,6 +172,10 @@ static TyKind parse_seed_type(Compiler *c, const char *tok, int *nilable_out, in
   if (sp_streq(buf, "sym_poly_hash"))  return TY_SYM_POLY_HASH;
   if (sp_streq(buf, "str_poly_hash"))  return TY_STR_POLY_HASH;
   if (sp_streq(buf, "poly_poly_hash")) return TY_POLY_POLY_HASH;
+  /* Nor is a nested table (`Array[Array[Float]]`): see seed_nested_array_req.
+     The slot keeps its inferred type, and the signature's other types still
+     pin. */
+  if (seed_nested_array_req(buf)) { if (unpinned_out) *unpinned_out = 1; return TY_UNKNOWN; }
   if (!strncmp(buf, "obj_", 4)) {
     /* the full seed matcher, not a bare table lookup: an obj_ token names a
        class the same way a `class` seed line does (module-nested leaf,
@@ -424,7 +429,8 @@ static int seed_symkey_box_gives_way(TyKind seed, TyKind val) {
    --ext-class method: the body boxes, and the value is converted at the
    boundary, raising as CRuby's conversion does.) */
 static int seed_int_box_gives_way(TyKind seed, TyKind val) {
-  return seed == TY_INT && val == TY_POLY;
+  /* (the Bignum slot an Integer seed took, param_seed_takes_bigint, too: the box may hold no Integer) */
+  return (seed == TY_INT || seed == TY_BIGINT) && val == TY_POLY;
 }
 
 /* Does ivar `name`'s pin hold against a write of `vt`? One that gives way
@@ -3835,13 +3841,13 @@ void check_rbs_obj_array_seeds(Compiler *c) {
       if (by)   /* the request is not applied, and the C is as without it */
         fprintf(stderr, "spinel: %s: warning: inline RBS: the type of %s %s is not applied: Array[%s] "
                         "stays a boxed array; every use of it must be one the unboxed array supports "
-                        "([], []=, push, pop, shift, delete_at, clear, delete, include?, index, count, "
+                        "([], []=, push, unshift, insert, pop, shift, delete_at, clear, delete, include?, index, count, "
                         "length, empty?, first, last, min, max, sort) from the class's own instance "
                         "methods or its attr_reader\n",
                 byp->head, cl->name, cl->ivars[iv], asked);
       else
         fprintf(stderr, "warning: --rbs: %s %s: Array[%s] stays a boxed array; every use of it must be "
-                        "one the unboxed array supports ([], []=, push, pop, shift, delete_at, clear, "
+                        "one the unboxed array supports ([], []=, push, unshift, insert, pop, shift, delete_at, clear, "
                         "delete, include?, index, count, length, empty?, first, last, min, max, sort) "
                         "from the class's own instance methods or its attr_reader\n",
                 cl->name, cl->ivars[iv], asked);

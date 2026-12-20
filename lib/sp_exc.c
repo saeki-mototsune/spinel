@@ -1268,18 +1268,16 @@ const char *sp_exc_cat(int n, ...) {
 }
 /* "<Class>: <msg>" and "<msg> (<Class>)": the class display can allocate.
    Keep the message bytes the caller computed live until the copy. */
-/* Exception#full_message, as CRuby's error printer writes it: the first
-   frame, the detailed message (bold where highlighted) and a `from` line for
-   each frame after it (a release build's backtrace is its raise point's frame
+/* One exception's own part of a full_message: the first frame, the
+   detailed message (bold where highlighted) and a `from` line for each
+   frame after it (a release build's backtrace is its raise point's frame
    alone). An exception never raised has no frame, and the first line is the
    place the call stands, `site` (`file:line:in 'full_message'`), where there
-   is one. order :bottom lists the frames last first under a Traceback
-   heading. highlight < 0 is CRuby's default: whether stderr is a terminal. */
-const char *sp_exc_full_render(volatile sp_Exception *ve, const char *msg,
-                               const sp_raise_site_t *site, int highlight, int bottom) {
-  sp_Exception *e = (sp_Exception *)ve;
+   is one. bottom lists the frames first, last first and numbered, and the
+   message line after them. */
+static const char *sp_exc_render_one(sp_Exception *e, const char *msg,
+                                     const sp_raise_site_t *site, int highlight, int bottom) {
   SP_GC_ROOT(e); SP_GC_ROOT_STR(msg);
-  if (highlight < 0) highlight = isatty(2) ? 1 : 0;
   sp_StrArray *bt = e ? sp_exc_backtrace(e) : NULL;
   SP_GC_ROOT(bt);
   const char *head = NULL;
@@ -1292,20 +1290,132 @@ const char *sp_exc_full_render(volatile sp_Exception *ve, const char *msg,
   sp_int nf = head && bt && bt->len > 0 && sp_StrArray_get(bt, 0) ? bt->len : 0;
   const char *r = head ? sp_exc_cat(4, head, SPL(": "), d, SPL("\n")) : sp_exc_cat(2, d, SPL("\n"));
   SP_GC_ROOT_STR(r);
-  if (!bottom) {
-    for (sp_int i = 1; i < nf; i++)
-      if (sp_StrArray_get(bt, i)) r = sp_exc_cat(4, r, SPL("\tfrom "), sp_StrArray_get(bt, i), SPL("\n"));
-    return r;
-  }
-  const char *o = highlight ? SPL("\033[1mTraceback\033[m (most recent call last):\n")
-                            : SPL("Traceback (most recent call last):\n");
-  SP_GC_ROOT_STR(o);
+  /* the frame lines, counted then copied once as sp_exc_cat copies, so a
+     long backtrace costs its length: "\tfrom F\n" each in order after the
+     message line, or numbered last-first before it in :bottom */
   int width = 1;
-  for (sp_int n = nf - 1; n >= 10; n /= 10) width++;
-  for (sp_int i = nf - 1; i >= 1; i--)
-    if (sp_StrArray_get(bt, i))
-      o = sp_exc_cat(3, o, sp_sprintf("\t%*lld: from ", width, (long long)i), sp_exc_cat(2, sp_StrArray_get(bt, i), SPL("\n")));
-  return sp_exc_cat(2, o, r);
+  if (bottom) for (sp_int n = nf - 1; n >= 10; n /= 10) width++;
+  char num[32];
+  size_t rl = sp_str_byte_len(r), total = rl;
+  for (sp_int i = 1; i < nf; i++) {
+    const char *f = sp_StrArray_get(bt, i);
+    if (!f) continue;
+    size_t pl = bottom ? (size_t)snprintf(num, sizeof num, "\t%*lld: from ", width, (long long)i) : 6;
+    total += pl + sp_str_byte_len(f) + 1;
+  }
+  char *out = sp_str_alloc_nogc(total), *w = out;
+  if (!bottom) { memcpy(w, r, rl); w += rl; }
+  for (sp_int k = 1; k < nf; k++) {
+    sp_int i = bottom ? nf - k : k;
+    const char *f = sp_StrArray_get(bt, i);
+    if (!f) continue;
+    if (bottom) { int pl = snprintf(num, sizeof num, "\t%*lld: from ", width, (long long)i); memcpy(w, num, (size_t)pl); w += pl; }
+    else { memcpy(w, "\tfrom ", 6); w += 6; }
+    size_t fl = sp_str_byte_len(f);
+    memcpy(w, f, fl); w += fl;
+    *w++ = '\n';
+  }
+  if (bottom) { memcpy(w, r, rl); w += rl; }
+  return out;
+}
+/* The message a cause renders with: the program's #message where it has
+   one (sp_user_exc_message_fn), else the runtime's; the hook answers NULL
+   for a class that overrides nothing */
+static const char *sp_exc_cause_message(sp_Exception *c) {
+  const char *m = sp_user_exc_message_fn ? sp_user_exc_message_fn(c) : NULL;
+  return m ? m : sp_exc_message(c);
+}
+/* The exceptions shown so far, the exception itself first, CRuby's
+   shown_causes set, each with its rendered part: a GC object that marks its
+   members, since a cause's #message runs between steps and may relink the
+   chain, so neither the links nor the members' liveness can be relied on
+   from one step to the next. The parts are joined once at the end, so a
+   long chain costs its output's length, not its square. */
+typedef struct { sp_Exception *e; const char *part; } sp_exc_shown_entry;
+typedef struct { sp_int n, cap; sp_exc_shown_entry v[]; } sp_exc_shown_t;
+static void sp_exc_shown_scan(void *p) {
+  sp_exc_shown_t *s = (sp_exc_shown_t *)p;
+  for (sp_int i = 0; i < s->n; i++) {
+    if (s->v[i].e) sp_gc_mark(s->v[i].e);
+    if (s->v[i].part) sp_mark_string(s->v[i].part);
+  }
+}
+static sp_exc_shown_t *sp_exc_shown_new(sp_int cap) {
+  sp_exc_shown_t *s = (sp_exc_shown_t *)sp_gc_alloc(sizeof *s + (size_t)cap * sizeof(sp_exc_shown_entry), NULL, sp_exc_shown_scan);
+  s->cap = cap;
+  return s;
+}
+static int sp_exc_shown_has(const sp_exc_shown_t *s, const sp_Exception *c) {
+  for (sp_int i = 0; i < s->n; i++) if (s->v[i].e == c) return 1;
+  return 0;
+}
+/* s and c are the caller's roots; the set may be old (it is rooted across
+   collections) and what it stores is not, so each store takes the barrier */
+static sp_exc_shown_t *sp_exc_shown_add(sp_exc_shown_t *s, sp_Exception *c) {
+  if (s->n == s->cap) {
+    sp_exc_shown_t *g = sp_exc_shown_new(s->cap * 2);
+    g->n = s->n;
+    memcpy(g->v, s->v, (size_t)s->n * sizeof(sp_exc_shown_entry));
+    s = g;
+  }
+  sp_gc_wb((void *)s);
+  s->v[s->n].e = c;
+  s->v[s->n].part = NULL;
+  s->n++;
+  return s;
+}
+static void sp_exc_shown_set_part(sp_exc_shown_t *s, sp_int i, const char *part) {
+  sp_gc_wb((void *)s);
+  s->v[i].part = part;
+}
+/* The parts joined once, after head: in the normal order the exception's
+   own first, then the causes nearest-first; in :bottom the causes
+   deepest-first, then the exception's own. As sp_exc_cat, by byte length
+   with no collection between the count and the copy. */
+static const char *sp_exc_shown_join(const sp_exc_shown_t *s, const char *head, int bottom) {
+  size_t total = head ? sp_str_byte_len(head) : 0;
+  for (sp_int i = 0; i < s->n; i++) total += sp_str_byte_len(s->v[i].part);
+  char *r = sp_str_alloc_nogc(total), *w = r;
+  if (head) { size_t l = sp_str_byte_len(head); memcpy(w, head, l); w += l; }
+  for (sp_int k = 0; k < s->n; k++) {
+    sp_int i = !bottom ? k : (k + 1 < s->n ? s->n - 1 - k : 0);
+    size_t l = sp_str_byte_len(s->v[i].part);
+    memcpy(w, s->v[i].part, l); w += l;
+  }
+  return r;
+}
+/* Exception#full_message, as CRuby's error printer writes it: the
+   exception's own part (sp_exc_render_one), then each cause of its chain
+   the same way, the nearest first, as CRuby's show_cause lists them; a cause
+   met before ends the chain, as its shown_causes set does, and nothing else
+   does. order :bottom puts a Traceback heading first and reverses the whole:
+   the deepest cause's frames and message first, the exception's own last.
+   The exception's own part is rendered first and the causes' messages
+   asked for nearest-first, as CRuby reads them before it recurses, so a
+   #message that counts its calls, or that changes the exception, has the
+   same effect in either order. highlight < 0 is CRuby's default: whether
+   stderr is a terminal. */
+const char *sp_exc_full_render(volatile sp_Exception *ve, const char *msg,
+                               const sp_raise_site_t *site, int highlight, int bottom) {
+  sp_Exception *e = (sp_Exception *)ve;   /* NULL for a nil $! */
+  SP_GC_ROOT(e); SP_GC_ROOT_STR(msg);
+  if (highlight < 0) highlight = isatty(2) ? 1 : 0;
+  sp_exc_shown_t *shown = sp_exc_shown_new(8);
+  SP_GC_ROOT(shown);
+  shown = sp_exc_shown_add(shown, e);
+  /* the exception's own part, rendered before any cause's #message runs,
+     as CRuby reads its message and backtrace first */
+  sp_exc_shown_set_part(shown, 0, sp_exc_render_one(e, msg, site, highlight, bottom));
+  sp_Exception *c = e ? e->cause : NULL;
+  SP_GC_ROOT(c);
+  for (; c && !sp_exc_shown_has(shown, c); c = c->cause) {
+    shown = sp_exc_shown_add(shown, c);
+    const char *cm = sp_exc_cause_message(c); SP_GC_ROOT_STR(cm);
+    sp_exc_shown_set_part(shown, shown->n - 1, sp_exc_render_one(c, cm, site, highlight, bottom));
+  }
+  if (!bottom) return sp_exc_shown_join(shown, NULL, 0);
+  return sp_exc_shown_join(shown, highlight ? SPL("\033[1mTraceback\033[m (most recent call last):\n")
+                                            : SPL("Traceback (most recent call last):\n"), 1);
 }
 const char *sp_exc_full_text(volatile sp_Exception *ve, const char *msg) {
   return sp_exc_full_render(ve, msg, NULL, -1, 0);
@@ -1551,9 +1661,72 @@ void *sp_exc_ctx_new(void) {
   if (!ctx) sp_oom_die();
   return ctx;
 }
+/* An iteration belongs to the Hash, even while its Fiber is stopped.
+   Index only saved contexts carrying iteration frames. This is a weak
+   list: a discarded Fiber unlinks on disposal and retains no GC roots.
+   Do not allocate, raise or enter a safepoint while holding the lock. */
+static sp_exc_ctx_t *hash_contexts;
+static int hash_context_lock, hash_context_count;
+
+static void hash_context_lock_take(void) {
+  while (SP_ATOMIC_EXCHANGE(&hash_context_lock, 1, __ATOMIC_ACQUIRE)) {}
+}
+static void hash_context_lock_drop(void) {
+  SP_ATOMIC_STORE(&hash_context_lock, 0, __ATOMIC_RELEASE);
+}
+static void hash_context_remove(sp_exc_ctx_t *x) {
+  if (!x->hash_linked) return;
+  hash_context_lock_take();
+  sp_exc_ctx_t **cursor = &hash_contexts;
+  while (*cursor != x) cursor = &(*cursor)->hash_next;
+  *cursor = x->hash_next;
+  x->hash_linked = 0;
+  x->hash_next = NULL;
+  SP_ATOMIC_ADD_FETCH(&hash_context_count, -1, __ATOMIC_RELEASE);
+  hash_context_lock_drop();
+}
+static void hash_context_add(sp_exc_ctx_t *x) {
+  hash_context_lock_take();
+  x->hash_next = hash_contexts;
+  hash_contexts = x;
+  x->hash_linked = 1;
+  SP_ATOMIC_ADD_FETCH(&hash_context_count, 1, __ATOMIC_RELEASE);
+  hash_context_lock_drop();
+}
+/* A dead Hash can be swept before the suspended Fiber referring to it.
+   Invalidate every such weak reference before the allocator reuses its
+   address. A live Fiber roots its receiver independently of this index. */
+static int hash_context_visit(const void *h, int forget, sp_int (*next)(sp_int, const void *), const void *arg) {
+  if (!SP_ATOMIC_LOAD(&hash_context_count, __ATOMIC_ACQUIRE)) return 0;
+  hash_context_lock_take();
+  int found = 0;
+  for (sp_exc_ctx_t *x = hash_contexts; x; x = x->hash_next) {
+    for (int i = 0; i < x->rrn; i++) {
+      if (x->rrf[i].kind != SP_POLY_RECUR_HASH_ITER || x->rrf[i].a != h) continue;
+      found = 1;
+      if (next) x->rrf[i].hash_next = next(x->rrf[i].hash_next, arg);
+      else if (forget) x->rrf[i].a = NULL;
+      else goto done;
+    }
+  }
+done:
+  hash_context_lock_drop();
+  return found;
+}
+int sp_hash_iter_suspended(const void *h) { return hash_context_visit(h, 0, NULL, NULL); }
+void sp_hash_iter_forget(const void *h) { hash_context_visit(h, 1, NULL, NULL); }
+void sp_hash_iter_relocate(const void *h, sp_int (*next)(sp_int, const void *), const void *arg) {
+  for (int i = sp_poly_recur_top; i-- > 0;) {
+    sp_poly_recur_frame *f = &sp_poly_recur_stack[i];
+    if (f->kind == SP_POLY_RECUR_HASH_ITER && f->a == h) f->hash_next = next(f->hash_next, arg);
+  }
+  hash_context_visit(h, 0, next, arg);
+}
+
 void sp_exc_ctx_free(void *p) {
   sp_exc_ctx_t *x = (sp_exc_ctx_t *)p;
   if (!x) return;
+  hash_context_remove(x);
 #ifdef SP_CEXT
   sp_cext_arena_context_dispose(&x->cext_arena);
 #endif
@@ -1680,6 +1853,7 @@ static void *sp_exc_grow(void *buf, int *cap, int need, size_t elem) {
    context and out of the incoming one's. */
 void sp_exc_ctx_save(void *p) {            /* current globals -> ctx */
   sp_exc_ctx_t *x = (sp_exc_ctx_t *)p;
+  hash_context_remove(x);
   x->live = 0;
   int n = sp_exc_top;
   x->ef = (sp_exc_saved_frame *)sp_exc_grow(x->ef, &x->ecap, n, sizeof(*x->ef));
@@ -1739,9 +1913,12 @@ void sp_exc_ctx_save(void *p) {            /* current globals -> ctx */
   x->rrf = (sp_poly_recur_frame *)sp_exc_grow(x->rrf, &x->rrcap, rrn, sizeof(*x->rrf));
   for (int i = 0; i < rrn; i++) x->rrf[i] = sp_poly_recur_stack[i];
   x->rrn = rrn;
+  for (int i = 0; i < rrn; i++)
+    if (x->rrf[i].kind == SP_POLY_RECUR_HASH_ITER) { hash_context_add(x); break; }
 }
 void sp_exc_ctx_load(void *p) {            /* ctx -> current globals */
   sp_exc_ctx_t *x = (sp_exc_ctx_t *)p;
+  hash_context_remove(x);
   x->live = 1;
 #ifdef SP_CEXT
   sp_cext_arena_context_load(&x->cext_arena);

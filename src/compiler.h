@@ -576,6 +576,10 @@ typedef struct {
                        from entry to return (sp_upl_enter); 2 + the index of its name among the
                        needing names, which a call's site carries, 1 for another name, 0 for none */
   int reachable;    /* method name is referenced somewhere (else dead code) */
+  /* how compute_reachable reached it: by a call that passes a count of
+     arguments it cannot take (miscalled, the "\x09<scope>" mark), or by
+     anything else (called); see comp_scope_only_miscalled */
+  unsigned char reach_miscalled, reach_called;
   /* a method's versions (#9898), from the load record once it is made:
      versioned, the record holds more than one version of the name (in any
      class), so call_target binds a call of it to the version it runs;
@@ -1536,6 +1540,7 @@ typedef struct {
      Class object as member k + cls_fact_ncls, and a class registered after
      (k >= cls_fact_ncls) is in no set */
   int cls_fact_ncls;
+  unsigned cls_pool_gen;   /* (moves each time cls_pool is replaced: a memo of a set's members keys on it) */
   struct AttrCallIndex *attr_call_ix;   /* per writer name, its calls by the classes the class facts say their receiver may hold (analyze_pass.c, attr_writer_calls), made on first ask */
   struct IvarWalkMemo *ivar_walk_memo;   /* per class ivar, the source walk's answers from a read, kept while no fact moves (analyze_pass.c, ivar_src_walk), made on first ask */
   struct SlotWriteIndex *slot_write_index;   /* each named slot's writes, by family and name (analyze_pass.c, slot_writes_each), made on first ask */
@@ -2202,7 +2207,7 @@ typedef struct {
   /* the visibility cells a visibility word inside an expression writes as
      its own call runs (`c && public(:m, :n)`), one per cell, with the
      value (call_plan.c, ver_cells_put; cplan_vis_cell_after) */
-  struct VerVisAfter { int node, cell, v, elem, cls; } *ver_vis_after;
+  struct VerVisAfter { int node, cell, v, elem, cls, entry; } *ver_vis_after;
   int nver_vis_after;
   /* the visibility and liveness cells a call guard reads (CallPlan.vis_cell,
      cplan_top_def_live_cell_var), one per call and cell: the history's name,
@@ -3379,8 +3384,11 @@ int cls_fact_bounded(Compiler *c, int k);
 int cls_fact_excludes(Compiler *c, int recv, int k);
 /* ...or, for a native class (a package's native_struct, whose instances the
    pass follows from their native_new and their bindings' answers), the set
-   names its classes and holds no builtin the core table lacks: an object a
-   binding hands back as a C value is in such a set as one (cf_bv_set). */
+   is known and does not name it. Its native_methods hand an instance back
+   only as their receiver (`:self`) or through the runtime's holder (`:any`),
+   both with its class, so a builtin's answer, however wide, holds none. (A
+   native_func's answer is read as a builtin whatever its spec, a package's
+   own `:any` one too; none hands back a native class's instance.) */
 int cls_fact_excludes_instance(Compiler *c, int recv, int k);
 /* ...and as a Class object: may recv's value not be class k itself (a
    `new` on it then builds no k)? */
@@ -3575,6 +3583,7 @@ int comp_chain_classes(Compiler *c, const char *name, int is_cm, int **out, int 
 int scope_is_initialize(const Scope *s);   /* is s compiled as a void initialize (codegen.c) */
 int comp_scope_copied_away(Compiler *c, int s);
 int comp_scope_may_run(Compiler *c, int s);
+int comp_scope_only_miscalled(const Compiler *c, int s);
 int comp_name_is_shadow_copy(Compiler *c, const char *name, int kind);
 const char *comp_super_name(Compiler *c, int parent, const Scope *s);
 const char *comp_scope_def_name(Compiler *c, const Scope *s);

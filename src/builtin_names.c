@@ -723,6 +723,7 @@ ClassSuperArm class_super_arm(const char *n) {
     { "instance_variable_get", CSA_IVAR_GET },
     { "instance_variable_set", CSA_IVAR_SET },
     { "instance_variable_defined?", CSA_IVAR_DEFINED_P },
+    { "name", CSA_TEXT }, { "to_s", CSA_TEXT }, { "inspect", CSA_TEXT },
   };
   if (!n) return CSA_NONE;
   for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++)
@@ -1133,7 +1134,7 @@ int is_boxed_self_class_name(const char *name) {
    weigh, where a chain of twenty-seven compares cost a Rails application
    ten seconds of its storage phase. */
 static const char *const builtin_reopen_names[] = {
-  "Toplevel", "String", "Integer", "Float", "Symbol", "TrueClass", "FalseClass",
+  "toplevel", "String", "Integer", "Float", "Symbol", "TrueClass", "FalseClass",
   "NilClass", "Array", "Object", "Numeric", "Dir",
   /* runtime value types with a typedef of their own (sp_Range, sp_Time,
      sp_File, sp_Class): a user struct under that name was a C-level
@@ -3713,7 +3714,7 @@ int synth_stands_for(const char *name, int i, const char **proto) {
     { "__noarg to_s",    noarg_to_s,    (int)(sizeof noarg_to_s / sizeof noarg_to_s[0]) },
     { "__noarg inspect", noarg_inspect, (int)(sizeof noarg_inspect / sizeof noarg_inspect[0]) },
     { "__enum_to_a",     enum_to_a,     (int)(sizeof enum_to_a / sizeof enum_to_a[0]) },
-    { "__to_enum_each",  to_enum_each,  (int)(sizeof to_enum_each / sizeof to_enum_each[0]) },
+    { "__to_enum#each",  to_enum_each,  (int)(sizeof to_enum_each / sizeof to_enum_each[0]) },
   };
   if (!name || i < 0) return 0;
   for (size_t k = 0; k < sizeof tbl / sizeof tbl[0]; k++) {

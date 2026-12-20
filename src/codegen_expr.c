@@ -2732,10 +2732,22 @@ static int emit_local_ivar_write_expr(Compiler *c, int id, Buf *b, const NodeTab
        the one write that reaches this expression twin with a bigint target:
        raw, the literal was reinterpreted as an sp_Bigint* and a boxed chain
        value did not compile at all. */
+    /* nil into a TY_BIGINT slot is its NULL, as the statement form writes
+       it (promoted, it read as the Bignum 0) */
+    else if (lv && lv->type == TY_BIGINT && repr_of(c, v).kind != RK_BOXED && repr_as_ty(c, v) == TY_NIL) {
+      if (nt_kind(nt, nt_paren_single(nt, v)) == NK_NilNode) buf_puts(b, "(sp_Bigint *)NULL");
+      else { buf_puts(b, "({ (void)("); emit_expr(c, v, b); buf_puts(b, "); (sp_Bigint *)NULL; })"); }
+    }
     else if (lv && lv->type == TY_BIGINT && !repr_of(c, v).big) {
       if (repr_of(c, v).kind == RK_BOXED) {
         buf_puts(b, "sp_poly_as_bigint("); emit_expr(c, v, b); buf_puts(b, ")");
       }
+      /* a nil is the slot's NULL, as the statement form writes it: made a
+         Bignum of 0, `x = (if c then v = nil ... end)` answered 0 */
+      else if (nt_kind(nt, v) == NK_NilNode) buf_puts(b, "NULL");
+      else if (ty_is_nil_or_void(repr_as_ty(c, v))) { buf_puts(b, "((void)("); emit_expr(c, v, b); buf_puts(b, "), (sp_Bigint *)NULL)"); }
+      /* ...and an Integer that can be nil carries it through (emit_bigint_operand) */
+      else if (repr_as_ty(c, v) == TY_INT && repr_has_opt(c, v)) emit_bigint_operand(c, v, b);
       else if (!emit_bigint_lit(c, v, b)) { buf_puts(b, "sp_bigint_new_int("); emit_expr(c, v, b); buf_puts(b, ")"); }
     }
     /* poly RHS into a scalar/string slot: the same unbox the statement form
@@ -2801,7 +2813,7 @@ static int emit_local_ivar_write_expr(Compiler *c, int id, Buf *b, const NodeTab
     }
     else if (cid2 < 0 && c->toplevel_class >= 0) {
       cls_slot = 1;
-      snprintf(ref2e, sizeof ref2e, "civ_Toplevel_%s", iv_c(nm + 1));
+      snprintf(ref2e, sizeof ref2e, "civ_toplevel_%s", iv_c(nm + 1));
     }
     else if (ivar_class_body_slot(c, id, cws, ref2e, sizeof ref2e)) {
       cls_slot = 1;
@@ -2960,7 +2972,7 @@ static int emit_local_ivar_write_expr(Compiler *c, int id, Buf *b, const NodeTab
     }
     else if (tl3 && cid3 >= 0) {
       cls_slot3 = 1;
-      snprintf(ref3, sizeof ref3, "civ_Toplevel_%s", iv_c(nm + 1));
+      snprintf(ref3, sizeof ref3, "civ_toplevel_%s", iv_c(nm + 1));
     }
     else
       snprintf(ref3, sizeof ref3, "%s%siv_%s", g_cg.self.self, g_cg.self.self_deref, iv_c(nm + 1));
@@ -4295,9 +4307,13 @@ static int emit_constant_value(Compiler *c, int id, Buf *b, Buf *checks, const N
     if (nm) {
       int _cpidx = const_node_class_index(c, id);
       if (_cpidx >= 0) {
+        /* (a parent that is an expression, `own(x)::Inner`, runs first) */
+        int runs = par_idc >= 0 && !nt_kind_is_constant(par_tyc_k) && par_tyc_k != NK_SelfNode;
+        if (runs) { buf_puts(b, "((void)("); emit_expr_for_effect(c, par_idc, b); buf_puts(b, "), "); }
         emit_const_read_open(c, id, NULL, b);
         buf_printf(b, "((sp_Class){%d})", _cpidx);
         emit_const_read_close(c, id, NULL, b);
+        if (runs) buf_puts(b, ")");
         return 1;
       }
       int _bcpid = builtin_class_id(nm);
@@ -4655,7 +4671,7 @@ static int defined_value_path(Compiler *c, int v, Buf *b) {
   emit_class_value_key(c, par, tkn, b); buf_puts(b, ") {");
   for (int k = 0; k < c->nclasses; k++) {
     if (k == obj_k) continue;
-    int ci2 = const_path_value_const(c, k, nm, cands, ncands);
+    int ci2 = const_path_value_const(c, k, nm, cands, ncands), vc = -1;
     if (ci2 >= 0 && const_has_flag(&c->consts[ci2])) {
       buf_printf(b, " case %d: if (cst_%s__set) _t%d_r = ", k, c->consts[ci2].name, tk);
       emit_defined_label(b, "constant"); buf_puts(b, "; break;");
@@ -4664,7 +4680,12 @@ static int defined_value_path(Compiler *c, int v, Buf *b) {
       buf_printf(b, " case %d: if (cst_%s) _t%d_r = ", k, c->consts[ci2].name, tk);
       emit_defined_label(b, "constant"); buf_puts(b, "; break;");
     }
-    else if (ci2 >= 0 || const_path_value_class(c, k, nm) >= 0) {
+    else if (ci2 < 0 && (vc = const_path_value_class(c, k, nm)) >= 0 && an_class_presence_is_read(c, vc)) {
+      /* (a class opened where the run decides: its presence flag) */
+      buf_printf(b, " case %d: if (sp_class_present_%d) _t%d_r = ", k, vc, tk);
+      emit_defined_label(b, "constant"); buf_puts(b, "; break;");
+    }
+    else if (ci2 >= 0 || vc >= 0) {
       buf_printf(b, " case %d: _t%d_r = ", k, tk);
       emit_defined_label(b, "constant"); buf_puts(b, "; break;");
     }
@@ -4856,6 +4877,8 @@ static int emit_defined_value_core(Compiler *c, int id, Buf *b, const NodeTable 
     else if (nt_kind_is_constant(vk) &&
              effect.class_presence) {
       int reads[16], n = comp_defined_reads(c, id, reads, 16);
+      /* (a path through a value, `M.m::B`: the value's class picks the answer) */
+      if (n < 1 && vk == NK_ConstantPathNode && defined_value_path(c, v, b)) return 1;
       buf_puts(b, "(");
       for (int k = 0; k < n; k++) {
         if (k) buf_puts(b, " && ");
@@ -4863,6 +4886,12 @@ static int emit_defined_value_core(Compiler *c, int id, Buf *b, const NodeTable 
       }
       if (n < 1) buf_puts(b, "0");
       buf_puts(b, " ? "); emit_defined_label(b, "constant"); buf_puts(b, " : NULL)");
+      return 1;
+    }
+    else if (nt_kind_is_constant(vk) && effect.mixin_guard && !effect.presence) {
+      /* (a constant only an include that may not run brings: found where it ran) */
+      buf_printf(b, "(sp_class_le((sp_Class){%d}, (sp_Class){%d}) ? ", effect.mixin_guard - 1, effect.mixin_mod);
+      emit_defined_label(b, "constant"); buf_puts(b, " : NULL)");
       return 1;
     }
     else if (vk == NK_ConstantReadNode) {
@@ -4913,6 +4942,40 @@ static int emit_defined_value_core(Compiler *c, int id, Buf *b, const NodeTable 
        chain holds Foo (a value constant or a nested class), as the read
        finds it (const_path_value_const), Object's top-level ones only
        for Object itself; nil for any other class */
+    /* `defined?(own(x)::Inner::VALUE)`: CRuby runs the call under the path twice (the parent's check and its
+       read) and asks the class the parent path names */
+    else if (vk == NK_ConstantPathNode && const_path_root_call(nt, v) >= 0 &&
+             nt_kind(nt, nt_ref(nt, v, "parent")) == NK_ConstantPathNode) {
+      int root = const_path_root_call(nt, v), pk = const_node_class_index(c, nt_ref(nt, v, "parent"));
+      const char *vn = key_name(c, v);
+      int *cands, ncands = vn && pk >= 0 ? comp_const_tail_cands(c, vn, &cands) : 0;
+      int ci2 = vn && pk >= 0 ? const_path_value_const(c, pk, vn, cands, ncands) : -1;
+      int vc = ci2 < 0 && vn && pk >= 0 ? const_path_value_class(c, pk, vn) : -1;
+      if (vn && pk >= 0) free(cands);
+      /* (the name is there when its flag or pointer is set, or its class opened: as the value path tests it) */
+      char pres[300]; pres[0] = 0;
+      if (ci2 >= 0 && const_has_flag(&c->consts[ci2])) snprintf(pres, sizeof pres, "cst_%s__set", c->consts[ci2].name);
+      else if (ci2 >= 0 && ty_is_builtin_ptr(c->consts[ci2].type) && !an_const_read_finds(c, v, c->consts[ci2].name))
+        snprintf(pres, sizeof pres, "cst_%s", c->consts[ci2].name);
+      else if (ci2 < 0 && vc >= 0 && an_class_presence_is_read(c, vc)) snprintf(pres, sizeof pres, "sp_class_present_%d", vc);
+      int found = ci2 >= 0 || vc >= 0;
+      /* (a root call that raises answers nil after that one call, as the definedness test does) */
+      int t = ++g_tmp, boxed = repr_as_ty(c, root) != TY_CLASS;
+      buf_printf(b, "({ const char *_dv%d = NULL; ", t);
+      if (boxed) buf_printf(b, "sp_RbVal _dr%d; ", t);
+      buf_printf(b, "int _dk%d = 0; ", t);
+      buf_printf(b, "sp_exc_check_depth(); sp_exc_rootmark[sp_exc_top] = sp_gc_nroots; sp_rescue_mark[sp_exc_top] = sp_rescue_sp; "
+                    "sp_exc_msg[sp_exc_top] = 0; sp_exc_obj[sp_exc_top] = 0; sp_exc_top++; "
+                    "if (setjmp(sp_exc_stack[sp_exc_top-1]) == 0) { ");
+      if (boxed) { buf_printf(b, "_dr%d = ", t); emit_boxed(c, root, b); buf_printf(b, "; _dk%d = _dr%d.tag == SP_TAG_CLASS; ", t, t); }
+      else { buf_puts(b, "(void)("); emit_expr_for_effect(c, root, b); buf_printf(b, "); _dk%d = 1; ", t); }
+      if (pk >= 0) { buf_printf(b, "if (_dk%d) { (void)(", t); emit_expr_for_effect(c, root, b); buf_puts(b, "); } "); }
+      buf_printf(b, "sp_exc_top--; } else { sp_exc_top--; sp_gc_nroots = sp_exc_rootmark[sp_exc_top]; sp_rescue_sp = sp_rescue_mark[sp_exc_top]; if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume(); _dk%d = 0; } ", t);
+      buf_printf(b, "if (_dk%d%s%s) _dv%d = ", t, found && pres[0] ? " && " : "", found ? pres : "", t);
+      if (found) emit_defined_label(b, "constant"); else buf_puts(b, "NULL");
+      buf_printf(b, "; _dv%d; })", t);
+      return 1;
+    }
     else if (vk == NK_ConstantPathNode && defined_value_path(c, v, b)) return 1;
     else if (vk == NK_ConstantPathNode) {
       /* a fully-resolved qualified path answers "constant"; any unresolved
@@ -5272,6 +5335,121 @@ done:
   return ok;
 }
 
+/* See codegen_internal.h. */
+int emit_deferred_hash_pair(Compiler *c, int id, const int *els, int n, int j, Repr hr, int t, Buf *deferred) {
+  const NodeTable *nt = c->nt;
+  int key = nt_ref(nt, els[j], "key"), val = nt_ref(nt, els[j], "value");
+  TyKind ht = hr.as_ty;
+  int poly_poly = repr_hash_is(hr, TY_POLY, TY_POLY);
+  int sym_poly = repr_hash_is(hr, TY_SYMBOL, TY_POLY) || repr_hash_is(hr, TY_STRING, TY_POLY);
+  const char *hn = ty_hash_cname(ht);
+  int defer_active = deferred->len != 0;
+  /* In CRuby, contiguous plain assoc pairs evaluate all keys and values before
+     inserting into the Hash (flushed ahead of any `**` splat). When a pair has
+     a potentially mutable String key and a later pair in the same run can run
+     code (`{s => 1, "z" => change(s)}`), capture each pair's key (as its live
+     sp_String * handle or boxed sp_RbVal) and value into rooted temps in Ruby
+     order, then emit the Hash_set calls once the run finishes so in-place key
+     mutations from later pairs are visible at insertion time while preserving
+     insertion order and last-wins key overwrite. */
+  TyKind kty = repr_as_ty(c, key);
+  int key_immut = repr_frozen_literal(c, key) ||
+                  (poly_poly && (kty == TY_INT || kty == TY_FLOAT || kty == TY_BIGINT ||
+                                 kty == TY_RATIONAL || kty == TY_COMPLEX ||
+                                 kty == TY_SYMBOL || kty == TY_BOOL || kty == TY_NIL));
+  if (!defer_active && ty_is_hash(ht) && (ty_hash_key(ht) == TY_STRING || poly_poly) && !key_immut) {
+    for (int m = j + 1; m < n; m++) {
+      if (nt_kind(nt, els[m]) == NK_AssocSplatNode) break;
+      if (kwh_elem_dropped(nt, id, m)) {
+        if (order_runs_code(c, nt_ref(nt, els[m], "value"))) { defer_active = 1; break; }
+        continue;
+      }
+      if (order_runs_code(c, nt_ref(nt, els[m], "key")) ||
+          order_runs_code(c, nt_ref(nt, els[m], "value"))) {
+        defer_active = 1;
+        break;
+      }
+    }
+  }
+  if (defer_active) {
+    int key_u = nt_paren_single(nt, key);
+    int tk = ++g_tmp;
+    int tk_is_handle = 0;
+    Buf kb = {0};
+    if (poly_poly) {
+      emit_boxed(c, key, &kb);
+      emit_indent(g_pre, g_indent);
+      buf_printf(g_pre, "sp_RbVal _t%d = %s; ", tk, kb.p ? kb.p : "sp_box_nil()");
+      emit_gc_root_tmp_h(c, TY_POLY, 0, tk, g_pre);
+      buf_puts(g_pre, "\n");
+    }
+    else if (ty_hash_key(ht) == TY_STRING && !view_head_held(c, key) && string_slot_read(c, key)) {
+      emit_strbuf_handle_of(c, key_u, &kb);
+      emit_indent(g_pre, g_indent);
+      buf_printf(g_pre, "sp_String *_t%d = %s; ", tk, kb.p ? kb.p : "NULL");
+      emit_gc_root_tmp_h(c, TY_STRING, 1, tk, g_pre);
+      buf_puts(g_pre, "\n");
+      tk_is_handle = 1;
+    }
+    else if (ty_hash_key(ht) == TY_STRING && repr_as_ty(c, key) == TY_STRING && repr_of(c, key).kind != RK_BOXED) {
+      emit_str_form_handle(c, key, &kb);
+      emit_indent(g_pre, g_indent);
+      buf_printf(g_pre, "sp_String *_t%d = %s; ", tk, kb.p ? kb.p : "NULL");
+      emit_gc_root_tmp_h(c, TY_STRING, 1, tk, g_pre);
+      buf_puts(g_pre, "\n");
+      tk_is_handle = 1;
+    }
+    else {
+      TyKind kt = ty_hash_key(ht);
+      emit_coerce(c, key, kt, CO_HOLD, "a Hash literal's key", &kb);
+      emit_indent(g_pre, g_indent);
+      buf_printf(g_pre, "%s _t%d = %s; ", c_bytes_type_name(kt), tk, kb.p ? kb.p : "");
+      if (needs_root(kt)) emit_gc_root_tmp(c, kt, tk, g_pre);
+      buf_puts(g_pre, "\n");
+    }
+    free(kb.p);
+
+    Buf vb = {0};
+    if (sym_poly || poly_poly) {
+      emit_boxed(c, val, &vb);
+    }
+    else if (typed_elem_is_handle(ht)) {
+      Buf ev = {0};
+      if (emit_typed_elem_coerce(c, val, ht, "a Hash literal's value", &ev)) buf_puts(&vb, ev.p ? ev.p : "");
+      else emit_typed_elem_hold(c, val, ht, ev.p ? ev.p : "", &vb);
+      free(ev.p);
+    }
+    else emit_coerce(c, val, ty_hash_val(ht), CO_HOLD, "a Hash literal's value", &vb);
+    int vheld = typed_elem_is_handle(ht);
+    TyKind vt = (sym_poly || poly_poly) ? TY_POLY : vheld ? TY_STRING : ty_hash_val(ht);
+    int vt_h = !(sym_poly || poly_poly) && vheld;
+    int tv = ++g_tmp;
+    emit_indent(g_pre, g_indent);
+    buf_printf(g_pre, "%s _t%d = %s; ",
+               vt == TY_POLY ? "sp_RbVal" : c_repr_type_name(repr_rendered(c, vt, vt_h)),
+               tv, vb.p ? vb.p : "");
+    emit_gc_root_tmp_h(c, vt, vt_h, tv, g_pre);
+    buf_puts(g_pre, "\n");
+    free(vb.p);
+
+    emit_indent(deferred, g_indent);
+    emit_elem_entry(deferred, 1, ht, hn, "set", typed_elem_store_sfx(ht));
+    buf_printf(deferred, "(_t%d, ", t);
+    if (tk_is_handle) buf_printf(deferred, "sp_strbuf_read(_t%d)", tk);
+    else buf_printf(deferred, "_t%d", tk);
+    buf_printf(deferred, ", _t%d);\n", tv);
+    return 1;
+  }
+  return 0;
+}
+
+void emit_flush_hash_pairs(Buf *deferred) {
+  if (!deferred->len) return;
+  buf_puts(g_pre, deferred->p);
+  free(deferred->p);
+  *deferred = (Buf){0};
+}
+
 /* An Array or Hash literal ([...], {...}, a keyword hash) (emit_expr_node's arms, in their order) */
 static int emit_array_hash_literal_expr(Compiler *c, int id, Buf *b, const NodeTable *nt, NodeKind ty_k, int block) {
   if (ty_k == NK_ArrayNode) {
@@ -5546,13 +5724,11 @@ else {
     int sym_poly = (repr_hash_is(hr, TY_SYMBOL, TY_POLY) || repr_hash_is(hr, TY_STRING, TY_POLY));
     int poly_poly = (repr_hash_is(hr, TY_POLY, TY_POLY));
     Buf deferred = {0};
-    int defer_active = 0;
     for (int j = 0; j < n; j++) {
       NodeKind ek = nt_kind(nt, els[j]);
       if (kwh_elem_dropped(nt, id, j)) { emit_dropped_value(c, nt_ref(nt, els[j], "value"), g_pre); continue; }
       if (ek == NK_AssocSplatNode) {
-        if (deferred.p) { buf_puts(g_pre, deferred.p); free(deferred.p); memset(&deferred, 0, sizeof deferred); }
-        defer_active = 0;
+        emit_flush_hash_pairs(&deferred);
         if (block >= 0) emit_kw_arg_first(c, els[j], j + 1 < n || subtree_has_side_effect(c, block));
         /* `**h`: merge the spread hash into the fresh literal. In `{ **h, k: v }`
            the splat is emitted before the explicit assocs, so a following key
@@ -5610,102 +5786,7 @@ else {
       if (block >= 0) emit_kw_arg_first(c, els[j], 0);
       int key = nt_ref(nt, els[j], "key");
       int val = nt_ref(nt, els[j], "value");
-      /* In CRuby, contiguous plain assoc pairs evaluate all keys and values before
-         inserting into the Hash (flushed ahead of any `**` splat). When a pair has
-         a potentially mutable String key and a later pair in the same run can run
-         code (`{s => 1, "z" => change(s)}`), capture each pair's key (as its live
-         sp_String * handle or boxed sp_RbVal) and value into rooted temps in Ruby
-         order, then emit the Hash_set calls once the run finishes so in-place key
-         mutations from later pairs are visible at insertion time while preserving
-         insertion order and last-wins key overwrite. */
-      TyKind kty = repr_as_ty(c, key);
-      int key_immut = repr_frozen_literal(c, key) ||
-                      (poly_poly && (kty == TY_INT || kty == TY_FLOAT || kty == TY_BIGINT ||
-                                     kty == TY_RATIONAL || kty == TY_COMPLEX ||
-                                     kty == TY_SYMBOL || kty == TY_BOOL || kty == TY_NIL));
-      if (!defer_active && ty_is_hash(ht) && (ty_hash_key(ht) == TY_STRING || poly_poly) && !key_immut) {
-        for (int m = j + 1; m < n; m++) {
-          if (nt_kind(nt, els[m]) == NK_AssocSplatNode) break;
-          if (kwh_elem_dropped(nt, id, m)) {
-            if (order_runs_code(c, nt_ref(nt, els[m], "value"))) { defer_active = 1; break; }
-            continue;
-          }
-          if (order_runs_code(c, nt_ref(nt, els[m], "key")) ||
-              order_runs_code(c, nt_ref(nt, els[m], "value"))) {
-            defer_active = 1;
-            break;
-          }
-        }
-      }
-      if (defer_active) {
-        int key_u = nt_paren_single(nt, key);
-        int tk = ++g_tmp;
-        int tk_is_handle = 0;
-        Buf kb = {0};
-        if (poly_poly) {
-          emit_boxed(c, key, &kb);
-          emit_indent(g_pre, g_indent);
-          buf_printf(g_pre, "sp_RbVal _t%d = %s; ", tk, kb.p ? kb.p : "sp_box_nil()");
-          emit_gc_root_tmp_h(c, TY_POLY, 0, tk, g_pre);
-          buf_puts(g_pre, "\n");
-        }
-        else if (ty_hash_key(ht) == TY_STRING && !view_head_held(c, key) && string_slot_read(c, key)) {
-          emit_strbuf_handle_of(c, key_u, &kb);
-          emit_indent(g_pre, g_indent);
-          buf_printf(g_pre, "sp_String *_t%d = %s; ", tk, kb.p ? kb.p : "NULL");
-          emit_gc_root_tmp_h(c, TY_STRING, 1, tk, g_pre);
-          buf_puts(g_pre, "\n");
-          tk_is_handle = 1;
-        }
-        else if (ty_hash_key(ht) == TY_STRING && repr_as_ty(c, key) == TY_STRING && repr_of(c, key).kind != RK_BOXED) {
-          emit_str_form_handle(c, key, &kb);
-          emit_indent(g_pre, g_indent);
-          buf_printf(g_pre, "sp_String *_t%d = %s; ", tk, kb.p ? kb.p : "NULL");
-          emit_gc_root_tmp_h(c, TY_STRING, 1, tk, g_pre);
-          buf_puts(g_pre, "\n");
-          tk_is_handle = 1;
-        }
-        else {
-          TyKind kt = ty_hash_key(ht);
-          emit_coerce(c, key, kt, CO_HOLD, "a Hash literal's key", &kb);
-          emit_indent(g_pre, g_indent);
-          buf_printf(g_pre, "%s _t%d = %s; ", c_bytes_type_name(kt), tk, kb.p ? kb.p : "");
-          if (needs_root(kt)) emit_gc_root_tmp(c, kt, tk, g_pre);
-          buf_puts(g_pre, "\n");
-        }
-        free(kb.p);
-
-        Buf vb = {0};
-        if (sym_poly || poly_poly) {
-          emit_boxed(c, val, &vb);
-        }
-        else if (typed_elem_is_handle(ht)) {
-          Buf ev = {0};
-          if (emit_typed_elem_coerce(c, val, ht, "a Hash literal's value", &ev)) buf_puts(&vb, ev.p ? ev.p : "");
-          else emit_typed_elem_hold(c, val, ht, ev.p ? ev.p : "", &vb);
-          free(ev.p);
-        }
-        else emit_coerce(c, val, ty_hash_val(ht), CO_HOLD, "a Hash literal's value", &vb);
-        int vheld = typed_elem_is_handle(ht);
-        TyKind vt = (sym_poly || poly_poly) ? TY_POLY : vheld ? TY_STRING : ty_hash_val(ht);
-        int vt_h = !(sym_poly || poly_poly) && vheld;
-        int tv = ++g_tmp;
-        emit_indent(g_pre, g_indent);
-        buf_printf(g_pre, "%s _t%d = %s; ",
-                   vt == TY_POLY ? "sp_RbVal" : c_repr_type_name(repr_rendered(c, vt, vt_h)),
-                   tv, vb.p ? vb.p : "");
-        emit_gc_root_tmp_h(c, vt, vt_h, tv, g_pre);
-        buf_puts(g_pre, "\n");
-        free(vb.p);
-
-        emit_indent(&deferred, g_indent);
-        emit_elem_entry(&deferred, 1, ht, hn, "set", typed_elem_store_sfx(ht));
-        buf_printf(&deferred, "(_t%d, ", t);
-        if (tk_is_handle) buf_printf(&deferred, "sp_strbuf_read(_t%d)", tk);
-        else buf_printf(&deferred, "_t%d", tk);
-        buf_printf(&deferred, ", _t%d);\n", tv);
-        continue;
-      }
+      if (emit_deferred_hash_pair(c, id, els, n, j, hr, t, &deferred)) continue;
       Buf kb; memset(&kb, 0, sizeof kb);
       if (poly_poly) emit_boxed(c, key, &kb);
       else if (ty_is_hash(ht)) emit_coerce(c, key, ty_hash_key(ht), CO_HOLD, "a Hash literal's key", &kb);
@@ -5782,7 +5863,7 @@ else {
       buf_puts(g_pre, (tk >= 0 || tv >= 0) ? "); }\n" : ");\n");
       free(kb.p); free(vb.p);
     }
-    if (deferred.p) { buf_puts(g_pre, deferred.p); free(deferred.p); }
+    emit_flush_hash_pairs(&deferred);
     if (block >= 0) view_hold(view_bind_temp(id, t));
     else buf_printf(b, "_t%d", t);
     return 1;
@@ -7337,6 +7418,18 @@ static void emit_masgn_value(Compiler *c, int id, Buf *b) {
        which the target and the value both take (masgn_el_lift_from) */
     TyKind lift = i >= 0 ? masgn_el_lift_from(c, id, i) : TY_UNKNOWN;
     Buf vb; memset(&vb, 0, sizeof vb);
+    /* an Integer or Float that can be nil is held with its nil (its
+       oint), which its reads take as they take the value itself: read
+       plain, a nil raised TypeError where the statement form stores it */
+    if (lift == TY_UNKNOWN && oint_kind(vt) && repr_has_opt(c, v)) {
+      emit_oint_expr(c, v, vt, &vb);
+      int t = ++g_tmp;
+      emit_indent(g_pre, g_indent);
+      buf_printf(g_pre, "%s _t%d = %s;\n", oint_ctype(vt), t, vb.p ? vb.p : "");
+      view_bind_temp_o(v, t);
+      free(vb.p);
+      continue;
+    }
     if (lift != TY_UNKNOWN) emit_array_lifted(c, v, lift, &vb);
     else emit_expr_face(c, v, vt, &vb);   /* (one representation: in the temp's face) */
     if (lift != TY_UNKNOWN) vt = TY_POLY_ARRAY;
@@ -7400,6 +7493,24 @@ static int emit_expr_class_freeze_guarded(Compiler *c, int id, Buf *b) {
   return 0;
 }
 
+static void emit_imaginary_lit(Compiler *c, int id, Buf *b) {
+  const NodeTable *nt = c->nt;
+  int num = nt_ref(nt, id, "numeric");
+  NodeKind numk = nt_kind(nt, num);
+  /* a Rational part (3ri) computes as a Float, as Rational#i's does; a
+     Bignum part is the double nearest it */
+  int rat = numk == NK_RationalNode;
+  Repr nr = num >= 0 ? repr_of(c, num) : (Repr){0};
+  buf_puts(b, "sp_complex_new(SP_FLT(0.0), ");
+  buf_puts(b, num >= 0 && nr.kind == RK_BOXED ? "sp_poly_to_f(" :
+              nr.as_ty == TY_RATIONAL ? "sp_rational_to_f(" :
+              nr.as_ty == TY_BIGINT ? "sp_bigint_to_double(" : "(sp_float)(");
+  if (num >= 0) emit_expr(c, num, b);
+  else buf_puts(b, "0");
+  /* 3.5i marks the imaginary component Float-classed; 4i stays Integer */
+  buf_printf(b, "), %d)", numk == NK_FloatNode || rat ? 2 : 0);
+}
+
 static void emit_expr_node(Compiler *c, int id, Buf *b) {
   const NodeTable *nt = c->nt;
   NodeKind ty_k = nt_kind(nt, id);
@@ -7434,16 +7545,7 @@ static void emit_expr_node(Compiler *c, int id, Buf *b) {
     else buf_puts(b, v);
     return;
   }
-  if (ty_k == NK_ImaginaryNode) {
-    int num = nt_ref(nt, id, "numeric");
-    NodeKind numk = nt_kind(nt, num);
-    buf_puts(b, "sp_complex_new(SP_FLT(0.0), (sp_float)(");
-    if (num >= 0) emit_expr(c, num, b);
-    else buf_puts(b, "0");
-    /* 3.5i marks the imaginary component Float-classed; 4i stays Integer */
-    buf_printf(b, "), %d)", numk == NK_FloatNode ? 2 : 0);
-    return;
-  }
+  if (ty_k == NK_ImaginaryNode) { emit_imaginary_lit(c, id, b); return; }
   if (ty_k == NK_RationalNode) {
     const char *rn = nt_str(nt, id, "rat_num");
     const char *rd = nt_str(nt, id, "rat_den");
@@ -8154,7 +8256,7 @@ static void emit_expr_node(Compiler *c, int id, Buf *b) {
     else if (ivar_class_body_slot(c, id, cs, ref, sizeof ref)) { cls_slot = 1; sc = g_cg.self.class_body_id; }
     else if (tl >= 0) {
       cls_slot = 1;
-      snprintf(ref, sizeof ref, "civ_Toplevel_%s", iv_c(nm + 1));
+      snprintf(ref, sizeof ref, "civ_toplevel_%s", iv_c(nm + 1));
       sc = tl;
     }
     else

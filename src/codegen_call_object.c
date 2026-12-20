@@ -1856,9 +1856,11 @@ int emit_call_freeze_dup_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
          a reopened builtin's super does not reach the builtin method yet. */
       !(!cplan_builtin_call(c, id) && ty_is_object(repr_as_ty(c, recv)) &&
         (call_answers(c, -1, ty_object_class(repr_as_ty(c, recv)), name, 0, &ml))) &&
-      !(!cplan_builtin_call(c, id) && repr_as_ty(c, recv) == TY_CLASS && nt_is_const_ref_kind(nt_kind(nt, recv)) &&
-        const_node_class_index(c, recv) >= 0 &&
-        call_target(c, id, const_node_class_index(c, recv), name, CT_CMETHOD, NULL) >= 0) &&
+      /* (a class known where the call is -- a constant, or self for freeze, dup and clone -- whose own class
+         method of the name answers; a class body's `itself` is still taken for the class) */
+      !(!cplan_builtin_call(c, id) && repr_as_ty(c, recv) == TY_CLASS &&
+        (!is_itself_name(name) || nt_is_const_ref_kind(nt_kind(nt, recv))) &&
+        class_recv_user_cmethod(c, id, recv, name) >= 0) &&
       !(!cplan_builtin_call(c, id) && argc == 0 && repr_of(c, recv).kind == RK_BOXED && user_defines_or_reads(c, name) &&
         (!is_itself_name(name) || !user_defines_calls_super(c, name))) &&
       /* main is an Object: a method Object's chain holds (a module
@@ -2087,9 +2089,13 @@ int emit_call_freeze_dup_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
         TyKind body_ty = repr_as_ty(c, then_bb[then_bn - 1]);
         int tr = ++g_tmp, tres = ++g_tmp;
         Buf rb; memset(&rb, 0, sizeof rb);
+        /* (a receiver with no type, one that raises before it has a value (`(p x.missing).then { }`),
+           is held boxed: its C type is no slot's) */
+        int recv_untyped = rtype == TY_UNKNOWN;
         if (recv_h) emit_strbuf_handle_of(c, recv, &rb);
+        else if (recv_untyped) emit_boxed(c, recv, &rb);
         else rb = expr_buf(c, recv);
-        emit_indent(g_pre, g_indent); emit_repr_ctype(c, repr_rendered(c, rtype, recv_h), g_pre);
+        emit_indent(g_pre, g_indent); emit_repr_ctype(c, repr_rendered(c, recv_untyped ? TY_POLY : rtype, recv_h), g_pre);
         buf_printf(g_pre, " _t%d = %s;", tr, rb.p ? rb.p : ""); free(rb.p);
         if (recv_h) buf_printf(g_pre, " SP_GC_ROOT(_t%d);", tr);
         buf_puts(g_pre, "\n");
@@ -2869,8 +2875,9 @@ int emit_call_object_override_arms(Compiler *c, int id, Buf *b, const NodeTable 
         int nval = repr_of(c, nr2).kind == RK_VOBJ;
         /* bound the general way, the arguments can allocate (a rest array)
            while a fresh receiver (`Box.new(a) != b`) is held by nothing:
-           root it first */
-        int nht = !plain && !nval && !expr_is_held_ref(c, nr2) ? ++g_tmp : 0;
+           root it first; so is a fresh one the method or its argument may
+           collect (`!(x; Neg.new(false))` whose #! allocates) */
+        int nht = (!plain || operand_may_allocate(c, nr2)) && !nval && !expr_is_held_ref(c, nr2) ? ++g_tmp : 0;
         if (nht) {
           buf_printf(b, "({ sp_%s *_t%d = (sp_%s *)(", c->classes[ml.def_class].c_name, nht, c->classes[ml.def_class].c_name);
           emit_expr(c, nr2, b);

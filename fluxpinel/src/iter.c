@@ -129,7 +129,7 @@ static int fx_seq_next(FxSeq *s, sp_RbVal *v) {
     return 1;
   }
   if (s->hash) {
-    if (s->i >= s->hash->len) return 0;
+    if (s->i >= SP_HLEN(s->hash)) return 0;
     sp_int slot = s->hash->order[s->i++];
     *v = fx_pair(s->hash->keys[slot], s->hash->vals[slot]);
     return 1;
@@ -410,10 +410,10 @@ static int fx_seq_collector(sp_RbVal r, const char *name, int argc, sp_RbVal *ar
     sp_Enumerator *e;
     if (g && (g->noend || (g->fe && g->fend == HUGE_VAL))) e = sp_range_endless_step(sp_box_int(g->first), sp_box_int(1));
     else if (hash_each && !FX_IS("each_pair")) {
-      const sp_PolyPolyHash *h = sp_poly_as_poly_poly_hash(r);
+      sp_PolyPolyHash *h = sp_poly_as_poly_poly_hash(r);
       sp_PolyArray *a = sp_PolyArray_new();
       SP_GC_ROOT(a);
-      for (sp_int i = 0; i < h->len; i++) sp_PolyArray_push(a, name[5] == 'k' ? h->keys[h->order[i]] : h->vals[h->order[i]]);
+      for (sp_int i = 0; i < SP_HLEN(h); i++) sp_PolyArray_push(a, name[5] == 'k' ? h->keys[h->order[i]] : h->vals[h->order[i]]);
       e = sp_Enumerator_new_from_items(a);
     } else e = sp_Enumerator_new_from_items(fx_seq_array(r));
     SP_GC_ROOT(e);
@@ -430,7 +430,12 @@ static int fx_seq_collector(sp_RbVal r, const char *name, int argc, sp_RbVal *ar
   if (seq && argc == 1 && (FX_IS("each_slice") || FX_IS("each_cons"))) {
     SP_GC_ROOT_RBVAL(r);
     sp_int n = sp_poly_arg_int_chk(argv[0]);
-    *out = sp_box_obj(sp_poly_regroup(r, n, FX_IS("each_cons")), SP_BUILTIN_ENUMERATOR);
+    int cons = FX_IS("each_cons");
+    sp_Enumerator *res = sp_poly_regroup(r, n, cons);
+    SP_GC_ROOT(res);
+    if (r.tag == SP_TAG_OBJ && r.cls_id == SP_BUILTIN_ENUMERATOR && r.v.p)
+      fx_regroup_size_attach(res, (sp_Enumerator *)r.v.p, n, cons);
+    *out = sp_box_obj(res, SP_BUILTIN_ENUMERATOR);
     return 1;
   }
   if (seq && FX_IS("cycle") && (argc == 0 || argc == 1)) {
@@ -2513,6 +2518,26 @@ static int fx_method_value_core(sp_RbVal r, const char *name, int argc, sp_RbVal
     sp_RbVal pr = sp_box_obj(fx_method_value_block(r)->proc, SP_BUILTIN_PROC);
     SP_GC_ROOT_RBVAL(pr);
     *out = fx_send(pr, name, argc, argv);
+    return 1;
+  }
+  /* dup and clone of a Method or UnboundMethod */
+  if (!blk && (FX_IS("dup") || FX_IS("clone"))) {
+    if (argc != 0) fx_arity_error(argc, 0, 0, 0);
+    SP_GC_ROOT_RBVAL(r);
+    FxMethodValue *cp = (FxMethodValue *)sp_gc_alloc(sizeof *cp, NULL, fx_method_value_scan);
+    *cp = *(const FxMethodValue *)r.v.p;
+    cp->proc = NULL;
+    if (FX_IS("clone")) {
+      FxClass *sg = fx_singleton_of(r, 0);
+      if (sg) {
+        sp_RbVal cv = sp_box_obj(cp, SP_BUILTIN_METHOD);
+        SP_GC_ROOT_RBVAL(cv);
+        fx_class_set_super(fx_singleton_of(cv, 1), sg);
+        fx_methods_gen++;
+      }
+      if (sp_gc_is_frozen(r.v.p)) sp_gc_freeze(cp);
+    }
+    *out = sp_box_obj(cp, SP_BUILTIN_METHOD);
     return 1;
   }
   if (blk || argc) return 0;

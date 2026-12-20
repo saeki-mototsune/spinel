@@ -65,6 +65,7 @@ class Date
     # Related: Date._strptime (returns a hash).
     def strptime(string = '-4712-01-01', format = '%F', start = ITALY)
       str = to_string_value(string)
+      start = validated_start(start)
       if format == '%F' || format == '%Y-%m-%d'
         result = internal_strptime_ymd_to_date(str, start)
         return result if result
@@ -446,7 +447,7 @@ class Date
       end
 
       # General path for signed years, non-standard lengths
-      m = /\A([+-]?\d+)-(\d{1,2})-(\d{1,2})\z/.match(str)
+      m = /\A([+-]?\d+)-(\d{1,2})-(\d{1,2})/.match(str)
       return nil unless m
       year = m[1].to_i
       mon  = m[2].to_i
@@ -499,7 +500,6 @@ class Date
     def internal_strptime_abdy_to_date(str, sg)
       m = /\A([A-Za-z]{3})([A-Za-z]*) +([A-Za-z]{3})([A-Za-z]*) +(\d{1,2}) +([+-]?\d+)/.match(str)
       return nil unless m
-      return nil unless m.post_match.empty?
 
       # Validate weekday via 3-byte key lookup
       key = compute_3key(m[1])
@@ -561,17 +561,17 @@ class Date
     # Convert a zone string to seconds offset from UTC.
     # Returns Integer (seconds) or Rational, or nil if unparseable.
     # Ported from the original C date_zone_to_diff().
-    def sp_zone_to_diff(zone_str)
+    def sp_zone_to_diff(zone_str, whole_seconds = false)
       # Fast path for common numeric zones
       len = zone_str.length
       c0 = zone_str[0]
       if c0 == '+' || c0 == '-'
         sc = StringScanner.new(zone_str.dup)
-        if sc.scan(/([+-])(\d{2}):?(\d{2})\z/)
+        if sc.scan(/([+-])(\d{2})(:?)(\d{2})\z/)
           sign = sc[1] == '-' ? -1 : 1
           h = sc[2].to_i
-          m = sc[3].to_i
-          return nil if h > 23 || m > 59
+          m = sc[4].to_i
+          return nil if sc[3] == ':' && (h > 23 || m > 59)
           return sign * (h * 3600 + m * 60)
         end
       elsif len == 1 && (c0 == 'Z' || c0 == 'z')
@@ -640,6 +640,7 @@ class Date
                 r     = Rational(sec, denom) + h * 3600
                 r.denominator == 1 ? r.numerator : r
               end
+        return nil if whole_seconds && !os.is_a?(Integer)
         sign == -1 ? -os : os
       elsif t =~ /\A(\d+)\z/
         digits = $1
@@ -739,6 +740,9 @@ class Date
           hash[:year] ||= (today ||= Date.today).year
           hash[:yday] ||= 1
         when :civil
+          if hash[:year] && !hash[:mon] && !hash[:mday] && hash[:wday]
+            hash[:mday] = hash[:wday]
+          end
           # (each field by name, as today.__send__(sym) answers it)
           a.each do |sym|
             break unless hash[sym].nil?
@@ -865,6 +869,7 @@ class Date
 
     # Create a Date object from parsed fragment hash.
     def internal_new_by_frags(hash, sg)
+      sg = validated_start(sg)
       raise Error, 'invalid date' if hash.nil?
       hash = sp_rewrite_frags(hash)
       hash = sp_complete_frags(hash, false)

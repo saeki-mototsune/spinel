@@ -4,7 +4,7 @@ class DateTime < Date
 
   # Sentinel marking an hour/minute/second argument that was not passed, so a
   # trailing fraction can be rejected only when a smaller unit was actually given.
-  UNSET = Object.new
+  UNSET = Object.new.freeze
   private_constant :UNSET
 
   # ---------------------------------------------------------------------------
@@ -47,6 +47,7 @@ class DateTime < Date
     raise Date::Error, "invalid fraction" if minute_f0 != 0 && second_given
 
     day = day_r.floor
+    start = self.class.__send__(:validated_start, start)
     jd = self.class.__send__(:internal_valid_civil?, year, month, day, start)
     raise Date::Error, "invalid date" unless jd
 
@@ -154,6 +155,11 @@ class DateTime < Date
     Rational(@jd) + day_fraction - offset - 0.5r
   end
 
+  private def utc_parts
+    days, seconds = (@hour * 3600 + @min * 60 + @sec - @of).divmod(86400)
+    [@jd + days, seconds, @sec_fraction]
+  end
+
   # ---------------------------------------------------------------------------
   # Arithmetic (override for fractional day support)
   # ---------------------------------------------------------------------------
@@ -192,6 +198,7 @@ class DateTime < Date
   #
   # See argument {start}[rdoc-ref:language/calendars.rdoc@Argument+start].
   def new_start(start = Date::ITALY)
+    start = self.class.__send__(:validated_start, start)
     self.class.__send__(:_new_dt_from_jd_time, @jd, @hour, @min, @sec, @sec_fraction, @of, start)
   end
 
@@ -405,14 +412,6 @@ class DateTime < Date
     "#<DateTime: #{to_s} ((#{utc_jd}j,#{utc_sec}s,#{nano_s}n),#{of_s}s,#{inspect_sg}j)>"
   end
 
-  def hash
-    if @hour == 0 && @min == 0 && @sec == 0
-      [@jd, @start].hash
-    else
-      [@jd, @hour, @min, @sec, @start].hash
-    end
-  end
-
   # ---------------------------------------------------------------------------
   # Serialization override
   # ---------------------------------------------------------------------------
@@ -425,7 +424,8 @@ class DateTime < Date
     jd_carry, df = (@hour * 3600 + @min * 60 + @sec - @of).divmod(86400)
     sf = @sec_fraction * 1_000_000_000
     sf = sf.numerator if sf.denominator == 1
-    [0, @jd + jd_carry, df, sf, @of, @start]
+    nth, jd = (@jd + jd_carry).divmod(CM_PERIOD)
+    [nth, jd, df, sf, @of, @start]
   end
 
   # :nodoc:
@@ -450,11 +450,15 @@ class DateTime < Date
       s_i, s_f = _split_second(s_r)
       _init_datetime(jd, h, m, s_i, s_f, of_sec, sg)
     when 6
-      _nth, jd, df, sf, of, sg = array
+      nth, jd, df, sf, of, sg = array
       sg = normalize_start(sg)
       # jd/df hold the UTC instant; shift by the offset to recover local time.
       jd_carry, local_df = (df + of).divmod(86400)
-      jd += jd_carry
+      jd = if nth < 0
+             (nth + 1) * CM_PERIOD + (jd - CM_PERIOD + jd_carry)
+           else
+             nth * CM_PERIOD + (jd + jd_carry)
+           end
       h  = local_df / 3600
       m  = (local_df % 3600) / 60
       s  = local_df % 60
@@ -505,11 +509,18 @@ class DateTime < Date
 
   class << self
     def new(*args)
+      args[7] = validated_start(args[7]) if args.size > 7
       instance = allocate
       instance.__send__(:initialize, *args)
       instance
     end
-    alias_method :civil, :new
+
+    def civil(*args)
+      args[7] = validated_start(args[7]) if args.size > 7
+      instance = allocate
+      instance.__send__(:initialize, *args)
+      instance
+    end
 
     undef_method :today
 
@@ -552,7 +563,7 @@ class DateTime < Date
     # See also strptime(3) and #strftime.
     def strptime(string = '-4712-01-01T00:00:00+00:00', format = '%FT%T%z', start = Date::ITALY)
       hash = _strptime(string, format)
-      _dt_new_by_frags(hash, start)
+      _dt_new_by_frags(hash, validated_start(start))
     end
 
     # call-seq:
@@ -579,7 +590,7 @@ class DateTime < Date
       jd_i = jd_r.floor
       _check_time_fractions(jd_r - jd_i, hour, minute, second,
                             hour_given, minute_given, second_given)
-      _build_dt_folded(jd_i, jd_r - jd_i, hour, minute, second, of_sec, start)
+      _build_dt_folded(jd_i, jd_r - jd_i, hour, minute, second, of_sec, validated_start(start))
     end
 
     # call-seq:
@@ -607,6 +618,7 @@ class DateTime < Date
       yday_i = yday_r.floor
       _check_time_fractions(yday_r - yday_i, hour, minute, second,
                             hour_given, minute_given, second_given)
+      start = validated_start(start)
       jd_v = internal_valid_ordinal?(Integer(year), yday_i, start)
       raise Date::Error, "invalid date" unless jd_v
       _build_dt_folded(jd_v, yday_r - yday_i, hour, minute, second, of_sec, start)
@@ -638,6 +650,7 @@ class DateTime < Date
       cwday_i = cwday_r.floor
       _check_time_fractions(cwday_r - cwday_i, hour, minute, second,
                             hour_given, minute_given, second_given)
+      start = validated_start(start)
       jd_v = internal_valid_commercial?(Integer(cwyear), Integer(cweek), cwday_i, start)
       raise Date::Error, "invalid date" unless jd_v
       _build_dt_folded(jd_v, cwday_r - cwday_i, hour, minute, second, of_sec, start)
@@ -741,7 +754,7 @@ class DateTime < Date
     # that it may take a long time to parse.
     def parse(string = '-4712-01-01T00:00:00+00:00', comp = true, start = Date::ITALY, limit: 128)
       hash = Date._parse(string, comp, limit: limit)
-      _dt_new_by_frags(hash, start)
+      _dt_new_by_frags(hash, validated_start(start))
     end
 
     # call-seq:
@@ -762,7 +775,7 @@ class DateTime < Date
     # that it may take a long time to parse.
     def iso8601(string = '-4712-01-01T00:00:00+00:00', start = Date::ITALY, limit: 128)
       hash = Date._iso8601(string, limit: limit)
-      _dt_new_by_frags(hash, start)
+      _dt_new_by_frags(hash, validated_start(start))
     end
 
     # call-seq:
@@ -779,7 +792,7 @@ class DateTime < Date
     # that it may take a long time to parse.
     def rfc3339(string = '-4712-01-01T00:00:00+00:00', start = Date::ITALY, limit: 128)
       hash = Date._rfc3339(string, limit: limit)
-      _dt_new_by_frags(hash, start)
+      _dt_new_by_frags(hash, validated_start(start))
     end
 
     # call-seq:
@@ -796,7 +809,7 @@ class DateTime < Date
     # that it may take a long time to parse.
     def xmlschema(string = '-4712-01-01T00:00:00+00:00', start = Date::ITALY, limit: 128)
       hash = Date._xmlschema(string, limit: limit)
-      _dt_new_by_frags(hash, start)
+      _dt_new_by_frags(hash, validated_start(start))
     end
 
     # call-seq:
@@ -814,9 +827,13 @@ class DateTime < Date
     # that it may take a long time to parse.
     def rfc2822(string = 'Mon, 1 Jan -4712 00:00:00 +0000', start = Date::ITALY, limit: 128)
       hash = Date._rfc2822(string, limit: limit)
-      _dt_new_by_frags(hash, start)
+      _dt_new_by_frags(hash, validated_start(start))
     end
-    alias rfc822 rfc2822
+
+    def rfc822(string = 'Mon, 1 Jan -4712 00:00:00 +0000', start = Date::ITALY, limit: 128)
+      hash = Date._rfc2822(string, limit: limit)
+      _dt_new_by_frags(hash, validated_start(start))
+    end
 
     # call-seq:
     #    DateTime.httpdate(string='Mon, 01 Jan -4712 00:00:00 GMT'[, start=Date::ITALY])  ->  datetime
@@ -832,7 +849,7 @@ class DateTime < Date
     # that it may take a long time to parse.
     def httpdate(string = 'Mon, 01 Jan -4712 00:00:00 GMT', start = Date::ITALY, limit: 128)
       hash = Date._httpdate(string, limit: limit)
-      _dt_new_by_frags(hash, start)
+      _dt_new_by_frags(hash, validated_start(start))
     end
 
     # call-seq:
@@ -854,7 +871,7 @@ class DateTime < Date
     # that it may take a long time to parse.
     def jisx0301(string = '-4712-01-01T00:00:00+00:00', start = Date::ITALY, limit: 128)
       hash = Date._jisx0301(string, limit: limit)
-      _dt_new_by_frags(hash, start)
+      _dt_new_by_frags(hash, validated_start(start))
     end
 
     private
@@ -863,6 +880,7 @@ class DateTime < Date
     # Uses the same fragment rewrite/complete/validate logic as Date._new_by_frags
     # but additionally extracts time components (hour, min, sec, offset, sec_fraction).
     def _dt_new_by_frags(hash, sg)
+      sg = validated_start(sg)
       raise Date::Error, 'invalid date' if hash.nil?
       hash = sp_rewrite_frags(hash)
       orig_sec = hash[:sec]
@@ -887,7 +905,10 @@ class DateTime < Date
     def _parse_of(offset)
       case offset
       when String
-        Date.__send__(:offset_str_to_sec, offset)
+        seconds = sp_zone_to_diff(offset, true)
+        return seconds if seconds && seconds >= -86400 && seconds <= 86400
+        warn("invalid offset is ignored", uplevel: 0) if $VERBOSE
+        0
       when Integer
         # Only whole-day offsets of -1, 0, or 1 are valid; anything else is
         # ignored (offset 0), matching the C extension.

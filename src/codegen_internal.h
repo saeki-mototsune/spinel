@@ -841,6 +841,8 @@ int yield_target_cur(void);
    the block is spliced (codegen_iter.c): enter when the splice makes the
    block current, leave with what enter answered when it is done. */
 typedef struct { const char *label, *var; TyKind rt; int rh, ro, exc, ens, rsc, set; } BlockRetHome;
+BlockRetHome current_return_home(void);
+void set_return_home(BlockRetHome home);
 BlockRetHome block_ret_home_enter(int block, int saved_block);
 /* The whole block context an inline runs its callee's body under: the block
    current and what its splice binds, the one level out, the forwarded proc
@@ -1029,13 +1031,9 @@ void emit_line_directive(Compiler *c, int id, Buf *b);
 typedef struct { int lid; int has_retval; int exc_base; TyKind retv_ty; int retv_h; int rescue_base; int catches;
                  int has_redo;
                  int retv_o;   /* the frame's slot holds its nil beside the value (sp_oint) */
-                 /* the return funnel a `return` written where the frame opens takes
-                    (g_method_pr_label then); a deferred return that takes another one
-                    (a block spliced into an inlined method returns from the method the
-                    block was written in) is flagged 2 and taken there after the
-                    ensure, through the funnel it was written under (#9511) */
-                 int pr_track; const char *pr_label;
-                 int oret; const char *oret_label, *oret_var; TyKind oret_ty; int oret_h; int oret_exc, oret_ens, oret_rsc; } EnsureCtx;
+                 const char *pr_label;
+                 size_t ret_pos;   /* where to declare slots for spliced blocks */
+                 struct EnsureTarget *targets; } EnsureCtx;
 void emit_redo_region_open(Buf *b, int label, int indent);
 void emit_redo_region_close(Buf *b, const EnsureCtx *region, int indent);
 
@@ -1059,9 +1057,8 @@ void emit_rescue_pops_to(Buf *b, int rescue_base);
 void emit_retry_unwind(Buf *b);
 /* The pops of a deferred return handed on to an enclosing ensure (codegen_stmt.c) */
 void emit_ensure_chain_pops(Buf *b, const EnsureCtx *outer);
-/* A deferred return leaving an ensure frame: handed to the method's enclosing ensure, else out through
-   the method's exit (codegen_stmt.c) */
-void emit_ensure_return(Compiler *c, const EnsureCtx *self, int eid, int has_retval, Buf *b, int indent);
+void emit_ensure_push(Compiler *c, int eid, int has_retval, Buf *b, int indent);
+void emit_ensure_exit(Compiler *c, const EnsureCtx *completed, Buf *b, int indent);
 void emit_loop_unwind(Buf *b);
 int emit_frame_unwind(Buf *b, int pop_base, const char *guard);
 int rescues_crossed(int pop_base);
@@ -1156,7 +1153,7 @@ typedef struct {
   enum { CG_FORMAT_NONE, CG_FORMAT_NO_FLOAT, CG_FORMAT_FULL } format;
   int needs_proc_poly_argslot, needs_at_exit, needs_class_machinery;
   int has_user_global_marks, has_user_cmp, has_user_binop, has_user_aset;
-  int has_user_coerce, has_user_to_io, has_user_write, has_user_init_copy, has_user_succ;
+  int has_user_coerce, has_user_to_io, has_user_write, has_user_init_copy, has_user_succ, has_user_infinite;
   int has_dyn_syms, obj_range_used, iter_collect_emitted, obj_deconstruct_pm_proto;
   int gen_obj_hash, gen_obj_to_json, gen_obj_to_h, gen_obj_struct_values;
   int gen_cls_answers, gen_obj_with, gen_obj_hashkey, gen_obj_valeq;
@@ -1234,6 +1231,7 @@ const char *rename_local(const char *nm);
 void emit_expr(Compiler *c, int id, Buf *b);
 void emit_expr_oint(Compiler *c, int id, Buf *b);
 void emit_expr_for_effect(Compiler *c, int node, Buf *b);
+int const_path_root_call(const NodeTable *nt, int n);
 /* Can evaluating `node` run none of the program's own code (codegen_call.c)?
    It may allocate, but writes no variable and calls no method of the
    program's, implicitly or explicitly. A constant that autoloads, or may be
@@ -1749,9 +1747,11 @@ void emit_hash_pairs_head_expr(Compiler *c, int recv, TyKind rt, const char *hn,
 void emit_hash_val_box_text(Compiler *c, TyKind rt, const char *h, const char *k, Buf *b);
 void emit_hash_entry_copy(TyKind rt, int vn, int to, int from, int tk, Buf *b);
 void emit_hash_new_with_default(Compiler *c, TyKind ht, int d, Buf *b);
-/* push the key of entry _t<ti> of hash _t<th> (key kind kt), boxed, onto
-   the PolyArray _t<dest> */
-void emit_push_hash_key(TyKind kt, int dest, int th, int ti, Buf *b);
+int emit_hash_walk_begin(TyKind rt, int th, int ti, Buf *b, int indent);
+void emit_hash_walk_end(int mark, Buf *b, int indent);
+void emit_hash_key_boxed(Compiler *c, TyKind kt, const char *key, Buf *b);
+/* Push the boxed key of entry _t<ti> of hash _t<th> onto _t<dest>. */
+void emit_push_hash_key(Compiler *c, TyKind rt, int dest, int th, int ti, Buf *b);
 int is_empty_array_lit(const NodeTable *nt, int id);
 int proc_slot_is_ptr(TyKind t);
 int proc_slot_via_poly(Compiler *c, TyKind t);
@@ -2421,8 +2421,6 @@ int  bsub_op_call(Compiler *c, int id, const char *name);
 /* pf, an op-assign's sp_poly_<op> for `op`, or its sp_poly_bsub_<op> where a
    subclass of String, Array or Hash defines op (bsub_op_call) */
 const char *bsub_op_fn(Compiler *c, const char *op, const char *pf);
-int  proc_form_source(Compiler *c, int s);
-int  ctor_site_on_cycle(Compiler *c, int id, int initm);
 int  ctor_init_proc_form(Compiler *c, int cid);
 /* codegen_call.c: a Struct's yielding initialize given a proc it splices (see there) */
 int  ctor_struct_proc_block(Compiler *c, int id, int ci);
@@ -2474,8 +2472,8 @@ int emit_sum_of_map_expr(Compiler *c, int id, Buf *b);
 int emit_slice_when_chunk_inspect_expr(Compiler *c, int id, Buf *b);
 int emit_product_inspect_expr(Compiler *c, int id, Buf *b);
 int emit_step_array_expr(Compiler *c, int id, Buf *b);
-int emit_num_step_poly(Compiler *c, int node, TyKind want, int nil_raises, Buf *b);
-void emit_boxed_step_head(Buf *b, int tc, int tl, int ts, const char *excl, const char *guard);
+int emit_num_step_poly(Compiler *c, int node, TyKind want, int block_call, Buf *b);
+void emit_boxed_step_head(Buf *b, int tc, int tl, int ts, const char *excl, const char *guard, int numeric_block);
 int emit_range_rat_step_for(Compiler *c, int recv, int step, int materialize, Buf *b);
 int emit_inject_expr(Compiler *c, int id, Buf *b);
 int emit_reduce_block_expr(Compiler *c, int id, Buf *b);
@@ -2603,6 +2601,9 @@ int slot_takes_subclass(Compiler *c, TyKind slot, TyKind val);
 /* Value node for keyword `name` inside a KeywordHashNode, the last when the
    key is written twice, or -1. */
 int kwh_lookup(const NodeTable *nt, int kwh, const char *kname);
+/* named_captures(kwh) with String keys: a literal false/nil symbolize_names:
+   and no ** splat beside it (codegen_fold.c) */
+int kwh_named_captures_string_keys(const NodeTable *nt, int kwh);
 const char *encode_opt_unread(const NodeTable *nt, const int *els, int en);   /* codegen_call_recv.c */
 int enc_const_path(const NodeTable *nt, int n);   /* Encoding::X (codegen_call_recv.c) */
 int callee_has_kwarg(Compiler *c, Scope *m, const char *name);
@@ -2624,6 +2625,11 @@ int kwh_sources_overlap(const NodeTable *nt, int kwh);
    effect alone (emit_dropped_value). With a `**` or another kind of key the
    hash is built at run time, and a key keeps its first place. */
 int kwh_elem_dropped(const NodeTable *nt, int kwh, int e);
+/* A mutable key can change during evaluation of later pairs. Share
+   the literal's capture and insertion order with merged keyword hashes.
+   Flush before a double splat and after the last pair. */
+int emit_deferred_hash_pair(Compiler *c, int id, const int *els, int n, int j, Repr hr, int t, Buf *deferred);
+void emit_flush_hash_pairs(Buf *deferred);
 /* The value `v` of such a pair, evaluated into `b` for its effect. */
 void emit_dropped_value(Compiler *c, int v, Buf *b);
 /* kwh_sources_overlap, for a call into `m`, which declares keyword params. */
@@ -2638,6 +2644,7 @@ int kwh_merged(Compiler *c, Scope *m, int kwh);
    as a Data or Struct construction and a `**kwrest` of any key
    (kwrest_any_key) need (TY_POLY_POLY_HASH). */
 int emit_ds_hash_merge(Compiler *c, int kwh, int any_key, TyKind *out_type);
+int emit_merged_keyword_hash(Compiler *c, int kwh);
 void emit_super_data_with(Compiler *c, int id, Scope *s, Buf *b);
 /* Shared Data#with emitters (codegen_call_recv.c): version-entry copy-update
    and plain-Data poly-hash copy-update; return the allocated result temp id. */
@@ -2748,10 +2755,8 @@ void emit_kw_splat_conv_check(Compiler *c, TyKind t, const char *val);
    stands, the temp then holding what binds: nil, a Hash, or the Hash a user
    object's #to_hash answered; anything else raises the TypeError. */
 void emit_kw_splat_conv_temp(Compiler *c, const char *tmp);
-/* Can a boxed `**` operand be a user object whose #to_hash converts it:
-   some class of the program defines one? Its answer is a new Hash, which
-   the temp holding the operand roots. */
-int kw_splat_user_may_convert(Compiler *c);   /* a class defines method_missing: a boxed object with no #to_hash may answer one anyway */
+/* Can method_missing handle a boxed object with no #to_hash? */
+int kw_splat_user_may_convert(Compiler *c);
 /* A `**` operand of a kind that is no Hash but can still be nil at run time
    -- a nilable Integer or Float slot's nil, a pointer-backed kind's
    NULL -- or that is true or false, which CRuby's TypeError names by value:
@@ -3307,6 +3312,7 @@ int emit_op_fiber_transfer(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_fiber_raise(Compiler *c, const BopCtx *x, Buf *b);
 /* Numeric row emitters (codegen_call_numeric.c) */
 int emit_round_precision_bind(Compiler *c, int node, int temp, Buf *b);
+void emit_round_precision_read(int how, int temp, Buf *b);
 int emit_op_rational_round(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_int_round(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_int_chr(Compiler *c, const BopCtx *x, Buf *b);
@@ -3353,7 +3359,7 @@ int emit_op_str_affix_any(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_pattern(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_pattern_all(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_default_proc(Compiler *c, const BopCtx *x, Buf *b);
-void ensure_hash_dproc_set_tramp(TyKind hrt);
+const char *hash_proc_callback(TyKind rt);
 int emit_op_hash_to_proc(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_aref(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_has_key(Compiler *c, const BopCtx *x, Buf *b);
@@ -3361,6 +3367,7 @@ int emit_op_hash_key(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_default(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_keys(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_dig(Compiler *c, const BopCtx *x, Buf *b);
+int emit_boxed_key_list_call(Compiler *c, int id, int recv, int argc, const int *argv, const char *op, Buf *b);
 int emit_op_env_values_at(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_values_at(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_subset(Compiler *c, const BopCtx *x, Buf *b);
@@ -3370,8 +3377,14 @@ int emit_op_hash_compact_bang(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_rehash(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_replace(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_set_default(Compiler *c, const BopCtx *x, Buf *b);
+int emit_op_hash_merge_sources(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_merge_bang_many(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_shift(Compiler *c, const BopCtx *x, Buf *b);
+/* Stage a fetch operand into g_pre, retaining a String key by its handle. */
+int fetch_hold_operand(Compiler *c, int node);
+int emit_hash_lookup_key_temp(Compiler *c, int key, TyKind kt, int tk, Buf *b);
+/* Open a delete expression, binding its key to tk. Return the held receiver. */
+int emit_hash_delete_operands(Compiler *c, int recv, int key, TyKind rt, int tk, int *boxed, Buf *b);
 int emit_op_hash_delete(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_invert(Compiler *c, const BopCtx *x, Buf *b);
 int emit_op_hash_flatten(Compiler *c, const BopCtx *x, Buf *b);
@@ -3530,10 +3543,19 @@ int str_each_recv_shares(Compiler *c, int recv);
 int str_each_enum_keeps(Compiler *c, int id);   /* a String iterator's Enumerator holds the handle */
 int str_enum_h_made(Compiler *c);                   /* ...does the program make one anywhere */
 int emit_unresolved_call(Compiler *c, int id, Buf *b);
+/* The raise of a receiverless call on an object self that an undef stops:
+   CRuby's NameError for a bare name, NoMethodError otherwise, naming self
+   as it runs, after the arguments. */
+int emit_self_undef_raise(Compiler *c, int id, Buf *b);
 int emit_array_call(Compiler *c, int id, Buf *b);
 int emit_array_splat_mutator(Compiler *c, int id, Buf *b);
 void emit_gather_call_args(Compiler *c, const int *argv, int argc, int ta, Buf *b);
 void emit_str_insert_text(Compiler *c, int arg, Buf *b);
+/* Shared source list for Hash#merge, merge! and update. A negative
+   receiver refers to the boxed self of a method on Hash. */
+void emit_hash_merge_held(Compiler *c, const char *name, TyKind rt, int tr, int count,
+                          int args, int tp, Buf *b);
+int emit_hash_merge_sources(Compiler *c, int id, int recv, TyKind rt, Buf *b);
 int emit_hash_call(Compiler *c, int id, Buf *b);
 int emit_scalar_call(Compiler *c, int id, Buf *b);
 int emit_object_call(Compiler *c, int id, Buf *b);
@@ -3589,6 +3611,7 @@ void emit_dsend_table(Compiler *c, Buf *b);
 void dsend_table_cells(Compiler *c, void (*keep)(Compiler *, const char *));
 int dsend_builtin_name(Compiler *c, const char *n);   /* a builtin answers the name, on some value or class value */
 int  emit_object_ivar_defined_computed(Compiler *c, int recv, int cid, int arg, Buf *b);
+int  emit_object_ivar_remove_computed(Compiler *c, int id, int recv, int cid, int arg, Buf *b);
 int  emit_object_ivar_set_computed(Compiler *c, int id, int recv, int cid, int arg, int value, Buf *b);
 int emit_object_ivar_call(Compiler *c, int id, const char *name, int recv, TyKind rt,
                           int cid, int argc, const int *argv, Buf *b);
@@ -3681,7 +3704,7 @@ void emit_block_kw_binds(Compiler *c, int blk, int ykw, Scope *bsc, Buf *b, int 
 void emit_block_binds(Compiler *c, int blk, const int *yargs, int yc,
                       Buf *b, int indent, int as_expr, BiRen *bi);
 int block_binds_gathered(Compiler *c, int blk);
-int emit_single_yield_binds(Compiler *c, int blk, int value, Buf *b);
+int emit_single_yield_binds(Compiler *c, int blk, int value, Buf *b, int indent, int as_expr);
 int emit_boxed_step_binds(Compiler *c, int blk, const char *vals, Buf *b, int indent, int as_expr);
 void emit_yield_proc_call(Compiler *c, int site, TyKind result_ty, Buf *b, int indent, int as_expr);
 void emit_yield_proc_call_h(Compiler *c, int site, TyKind result_ty, int result_h, Buf *b, int indent, int as_expr);
@@ -3794,8 +3817,7 @@ void emit_root_str_node(Compiler *c, int node, int path, int t, const char *term
 int emit_bv_root_h(Compiler *c, int body, TyKind t, int handle, int tmp, Buf *b);
 int emit_bv_root(Compiler *c, int body, TyKind t, int tmp, Buf *b);
 void emit_srange_marks(Compiler *c, const char *ref, Buf *b);
-void emit_srange_walk_open(Compiler *c, int recv, int stride, char *elem, size_t elemcap, Buf *b, int indent);
-void emit_srange_member_param(Compiler *c, int block, const char *p0_orig, const char *p0, const char *elem, Buf *b, int indent);
+int emit_srange_walk_open(Compiler *c, int recv, int stride, char *elem, size_t elemcap, Buf *b, int indent);
 int srange_member_hop(Compiler *c, int n);
 /* The receiver a blockless Enumerator maker boxes as its source: the Integer Range behind its to_a hop, else the receiver (codegen_call.c) */
 void emit_enum_maker_source(Compiler *c, int recv, Buf *b);

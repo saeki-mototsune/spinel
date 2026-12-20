@@ -119,14 +119,26 @@ int emit_op_rational_round(Compiler *c, const BopCtx *x, Buf *b) {
   return 0;
 }
 
-/* Keep Float digits unconverted until the keyword expressions have run. */
+/* Keep Float digits unconverted until the keyword expressions have run, and digits that are not an Integer
+   for sure (nil, a boxed value) too: CRuby raises their TypeError after it evaluates every argument.
+   1 for a Float, 2 for such a value, 0 for an Integer: emit_round_precision_read reads it */
 int emit_round_precision_bind(Compiler *c, int node, int temp, Buf *b) {
-  int is_float = repr_as_ty(c, node) == TY_FLOAT;
+  TyKind t = repr_as_ty(c, node);
+  int is_float = t == TY_FLOAT, boxed = !is_float && (t == TY_NIL || repr_of(c, node).kind == RK_BOXED);
+  if (boxed) {
+    buf_printf(b, "sp_RbVal _t%d = ", temp);
+    emit_boxed(c, node, b);
+    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); ", temp);
+    return 2;
+  }
   buf_printf(b, "%s _t%d = ", is_float ? "sp_float" : "sp_int", temp);
   if (is_float) emit_scalar_operand(c, node, "0", b);
   else emit_int_expr(c, node, b);
   buf_puts(b, "; ");
   return is_float;
+}
+void emit_round_precision_read(int how, int temp, Buf *b) {
+  buf_printf(b, how == 1 ? "sp_float_arg_i(_t%d)" : how == 2 ? "sp_poly_arg_int_chk(_t%d)" : "_t%d", temp);
 }
 
 /* Integer#div / #modulo given an operand with no number in it (a String,
@@ -165,8 +177,8 @@ int emit_op_int_round(Compiler *c, const BopCtx *x, Buf *b) {
       } else {
         int tm = emit_round_kw_binds(c, &kw, b);
         buf_printf(b, "sp_int_round_half_v(_t%d, ", tr);
-        if (nd_float) buf_printf(b, "sp_float_arg_i(_t%d), ", tn);
-        else buf_printf(b, "_t%d, ", tn);
+        emit_round_precision_read(nd_float, tn, b);
+        buf_puts(b, ", ");
         if (tm >= 0) buf_printf(b, "_t%d", tm); else buf_puts(b, "sp_box_nil()");
         buf_puts(b, repr_as_ty(c, id) == TY_POLY ? "); })" : ").v.i; })");
       }
@@ -1578,13 +1590,11 @@ int emit_op_float_rationalize(Compiler *c, const BopCtx *x, Buf *b) {
   int argc;
   const int *argv = call_args(c->nt, x->id, &argc);
   int arg = argv[0];
-  /* the receiver as a float: a Float, or a Rational's value (the Rational
-     row of the same name ends here too) */
+  /* the receiver: a Float, or a Rational (the Rational row of the same name
+     ends here too, and answers through sp_rational_rationalize) */
   Buf rf; memset(&rf, 0, sizeof rf);
-  if (x->rt == TY_RATIONAL) buf_puts(&rf, "sp_rational_to_f(");
   if (x->rtext) buf_puts(&rf, x->rtext);
   else emit_expr(c, x->recv, &rf);
-  if (x->rt == TY_RATIONAL) buf_puts(&rf, ")");
   const char *r = rf.p ? rf.p : "";
   TyKind et = repr_as_ty(c, arg);
   if (!rationalize_eps_is_number(et)) {
@@ -1592,10 +1602,20 @@ int emit_op_float_rationalize(Compiler *c, const BopCtx *x, Buf *b) {
     emit_rationalize_eps_raise(c, arg, b);
     buf_puts(b, " sp_float_rationalize0(SP_FLT(0.0)); })");
   }
-  else {
+  else if (x->rt != TY_RATIONAL) {
     buf_printf(b, "sp_float_rationalize(%s, ", r);
     emit_rationalize_eps_float(c, arg, et, b);
     buf_puts(b, ")");
+  }
+  else if (ty_is_untyped(et)) {
+    buf_printf(b, "sp_rational_rationalize_v(%s, ", r);
+    emit_boxed(c, arg, b);
+    buf_puts(b, ")");
+  }
+  else {
+    buf_printf(b, "sp_rational_rationalize(%s, ", r);
+    emit_rationalize_eps_float(c, arg, et, b);
+    buf_printf(b, ", %d)", et != TY_FLOAT && et != TY_COMPLEX);
   }
   free(rf.p);
   return 1;

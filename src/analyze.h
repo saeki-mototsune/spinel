@@ -12,6 +12,10 @@
 
 #define SP_RUBY_VERSION "4.0.10"
 
+/* Block forwarding and emission use the same constructor cycle marks. */
+int proc_form_source(Compiler *c, int s);
+int ctor_site_on_cycle(Compiler *c, int id, int initm);
+
 /* Resolve a literal Struct dig to its final member, or -1 for a runtime
    step. On success owner names the leaf's class. path, if supplied, takes
    the member index for each of the count keys. */
@@ -109,7 +113,8 @@ extern SpBuildModes g_mode;
 #define g_arm_check    (g_mode.arm_check)
 int an_rat_boxed(int id);
 int an_rat_value(Compiler *c, int n);
-int an_step_rat_bound(Compiler *c, int id, int infer);
+int an_float_step_dynamic_limit(Compiler *c, int id);
+int an_int_step_boxed(Compiler *c, int id, int infer);
 int an_range_step_rat(Compiler *c, int id, int infer);
 /* is a def's value (the Symbol it names) used? par: an_parent_map */
 int an_def_value_used(const NodeTable *nt, const int *par, int v);
@@ -209,6 +214,8 @@ int prog_is_root(const Compiler *c, int id);
 int prog_is_root_stmts(const Compiler *c, int st);
 int prog_root_stmts(const Compiler *c, int i);
 int prog_defines_only(const Compiler *c, int i);
+/* Per file: does it, or a file it loads, define a method, class or module (sp_require_search's `defines`)? The caller frees it. */
+unsigned char *prog_files_defining(const Compiler *c);
 void prog_file_tops(Compiler *c, unsigned char *has, void (*native)(void *ud, int load), void *ud);
 int prog_load_sets_flag(Compiler *c, int id);
 int prog_load_deferred(const Compiler *c, int f);
@@ -370,6 +377,7 @@ typedef struct {
                            reach: the word changes the names from that one on only where the names ahead of it are present, so it writes the
                            visibility cells as it passes each name, between the tests (elab_version_word), whatever condition holds the word */
   unsigned char multi;  /* a self-receiver definer in an inherited class method recorded on each class self may be: its cell write selects by self's class */
+  unsigned char inherited; /* LR_VIS repeating inherited visibility leaves no local forwarding entry */
   int undef_hook;       /* The method_undefined call for a later name of the same undef, or 0.
                            Earlier hooks run before this name's version is written. */
   int kept_source;      /* Unique later def copied by a kept singleton alias, node + 1. */
@@ -478,6 +486,8 @@ int elab_main_singleton_at(Compiler *c, const char *name, LoadPoint p, const LrD
    of the name runs under a condition or from a body that may not have run). */
 enum { EMC_NONE, EMC_STOP, EMC_MAIN, EMC_CORE, EMC_EXTEND, EMC_PREPEND, EMC_OWN, EMC_INCLUDE, EMC_KERNEL, EMC_UNSURE };
 int elab_main_chain_at(Compiler *c, const char *name, LoadPoint p, int from_object, const LrDef **out, int *step);
+/* Did a removal clear this exact instance table entry by p? */
+int elab_own_removed_at(Compiler *c, int cls, const char *name, LoadPoint p);
 /* The undef that stops instance lookup at p, including in a mixin.
    NULL if no stop is proven. The copied method table omits mixin undefs. */
 const LrDef *elab_instance_undef_at(Compiler *c, int cls, const char *name, LoadPoint p);
@@ -499,6 +509,15 @@ int elab_stmt_may_redefine(Compiler *c, const char *name, int stmt);   /* may st
 /* ...and whether the program gives cls's instance side a method `name` of its own at p, or through a prepend: what shadows the class's own core method (an ancestor's, a Numeric's or Object's, does not, nor an include's); ELAB_YES also for one removed, ELAB_UNKNOWN for one that may not have run (under a condition) */
 int elab_class_remove_builtin(Compiler *c, int node, int cls);
 int elab_own_method_at(Compiler *c, int cls, const char *name, LoadPoint p);
+/* Does this side have an entry that remove_method can take at p? */
+int elab_removable_at(Compiler *c, int cls, int sg, const char *name, LoadPoint p);
+/* The method_defined? family at p, as for a class-body guard. -1 where
+   the load record cannot decide the answer. */
+int elab_method_query_at(Compiler *c, int cls, const char *m, int mask, int inherit, LoadPoint p);
+/* Object's entry behind hoisted Kernel copies, at p or in the final table. */
+int elab_object_local_bits(Compiler *c, const char *name, LoadPoint p);
+/* Own method visibility bits at the query, 0 for absent, -1 if unknown. */
+int elab_own_method_bits_at(Compiler *c, int cls, const char *m, LoadPoint p);
 int elab_original_cmethod_at(Compiler *c, int cls, const char *name, LoadPoint p);
 /* Is the class's original singleton entry still unshadowed at p? */
 int elab_builtin_cmethod_at(Compiler *c, int cls, const char *name, LoadPoint p);
@@ -512,10 +531,10 @@ int elab_builtin_new_vis_cell(Compiler *c, int cls);
 /* A first capture of the record constructor, optionally replacing one
    prior scope. An optional terminal undef is recorded in stop.
    Through last_word the history holds only repeats of the
-   capture and certain visibility words. hidden is the one nonpublic
-   visibility, or SP_VIS_PUBLIC when the alias stays public. */
+   capture and certain visibility words. vis_mask holds one bit
+   (1 << SP_VIS_*) per visibility the alias takes. */
 typedef struct {
-  int prior, hidden;
+  int prior, vis_mask;
   const LrDef *capture, *last_word, *stop;
 } ElabRecordAlias;
 int elab_record_alias(Compiler *c, int cls, const char *name, int at, ElabRecordAlias *out);
@@ -538,6 +557,16 @@ int elab_history_open(Compiler *c, int cls, int sg, const char *name);
 /* ...does cls's own history of `name` hold a visibility word (`private :name`, a section), whose cell
    the run writes? */
 int elab_history_vis_word(Compiler *c, int cls, int sg, const char *name);
+/* A conditional forwarding entry and the inherited method its words
+   see. Iterate from after = -1 to place the writes of each history. */
+typedef struct {
+  const LrDef *words;
+  const char *name;
+  int n, vis, cls, owner;   /* cls for a generated member, < 0 for a builtin */
+} ElabForwarding;
+int elab_forwarding_cell(Compiler *c, int cls, const char *name, ElabForwarding *out);
+int elab_next_forwarding(Compiler *c, int after, ElabForwarding *out);
+int elab_only_inherited_words(Compiler *c, int cls, const char *name);
 /* Visibility of BasicObject#method_missing on cls's chain (side sg) before any
    open/body definition of method_missing runs: the nearest applied non-body
    visibility declaration on method_missing along the chain, defaulting to
@@ -1182,7 +1211,8 @@ int elab_main_history_marked(Compiler *c, const char *name, const char *mark);
    before node that follows the def, else the word the def was made under
    (kernel_vis); -1 for none, for more versions than the record's buffer
    holds, or where the record cannot place a word against node or one
-   after node may run before it again. */
+   after node may run before it again. With node < 0, only a single
+   stable Kernel definition can supply the table's visibility. */
 int elab_kernel_def_vis_at(Compiler *c, int node, const char *name);
 /* The state of the record and the node table an answer of elab_chain_versions
    was read from: a kept answer holds while the stamp does (the table's
@@ -2022,6 +2052,19 @@ int an_block_param_callers_callable(Compiler *c, const Scope *s);
 /* A `Hash.new { }` default block lowered to a real proc (analyze_util.c);
    codegen emits it that way. */
 int hash_new_block_is_proc(Compiler *c, int id);
+int an_hash_merge_source_list(const NodeTable *nt, int id);
+/* A conflict block must be captured when the update uses the runtime
+   loop. A typed source can widen inline if the destination can store
+   both its keys and its boxed values. A to_hash conversion is separate. */
+typedef enum { HASH_UPDATE_DIRECT, HASH_UPDATE_WIDEN, HASH_UPDATE_RUNTIME } HashUpdateLayout;
+static inline HashUpdateLayout hash_update_layout(TyKind dst, TyKind src) {
+  if (src == dst) return HASH_UPDATE_DIRECT;
+  if (src == TY_POLY) return HASH_UPDATE_RUNTIME;
+  if (!ty_is_hash(src)) return HASH_UPDATE_DIRECT;
+  if (src != TY_POLY_POLY_HASH && ty_hash_val(dst) == TY_POLY &&
+      (dst == TY_POLY_POLY_HASH || ty_hash_key(dst) == ty_hash_key(src))) return HASH_UPDATE_WIDEN;
+  return HASH_UPDATE_RUNTIME;
+}
 
 /* Element type an `each_with_object([])` accumulator is filled with, inferred
    from how the memo param is pushed to (following a forwarded callable's body).
@@ -2043,7 +2086,7 @@ int an_block_in_collector_arm(Compiler *c, int id); /* its block also runs as a 
 int an_block_value_dropped(Compiler *c, int id); /* Ruby throws away every answer of call id's literal block */
 int an_blockless_chunk_raises(Compiler *c, int id);   /* a blockless chunk_while / slice_when: ArgumentError */
 int an_blockless_bang_enum_name(const char *nm);   /* map!, select!, ... whose blockless Enumerator holds its receiver */
-int an_bang_enum_consumed(Compiler *c, int id);   /* ... the receiver of `.with_index { }`, `.each { }` or `.size` */
+int an_boxed_bang_enum(Compiler *c, int id);   /* boxed receiver uses the builtin Enumerator */
 int an_program_makes_io(Compiler *c);   /* a boxed value may be an IO (a syntactic test) */
 int an_program_makes_complex(Compiler *c, const NodeTable *nt);   /* the program builds a Complex */
 int an_range_lit_may_open(Compiler *c, int rn);   /* a Range literal with a side that may be absent, nil or an infinite Float */

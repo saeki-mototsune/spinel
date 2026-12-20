@@ -662,7 +662,7 @@ static void fx_bind_keywords(FxFrame *f, const pm_parameters_node_t *ps, sp_RbVa
                                              fx_key_list(missing)));
   sp_PolyPolyHash *rest = sp_PolyPolyHash_new();
   SP_GC_ROOT(rest);
-  for (sp_int i = 0; h && i < h->len; i++) {
+  for (sp_int i = 0; h && i < SP_HLEN(h); i++) {
     sp_RbVal k = h->keys[h->order[i]];
     if (!sp_PolyArray_include(used, k)) sp_PolyPolyHash_set(rest, k, h->vals[h->order[i]]);
   }
@@ -1726,6 +1726,19 @@ static int fx_refined_call(FxCallCache *cc, const pm_node_t *n, sp_RbVal recv, s
   return 0;
 }
 
+/* `self.private`, `self.public` and `self.protected` with no arguments in a
+   class body set the default visibility of the scope, as the bare call does */
+static int fx_self_vis_call(const pm_call_node_t *c, const FxFrame *f, const char *name, int argc) {
+  if (argc != 0 || !PM_NODE_TYPE_P(c->receiver, PM_SELF_NODE) || f->self.tag != SP_TAG_CLASS ||
+      (strcmp(name, "private") && strcmp(name, "public") && strcmp(name, "protected")))
+    return 0;
+  /* not in a method, whose self is a class for a class method: the scope that holds the default is a class
+     body, or a block with a scope of its own that is not a method's (Class.new) */
+  const FxFrame *vf = f;
+  while (vf->parent && !vf->vis_scope) vf = vf->parent;
+  return !vf->method || (vf->parent && vf->method == vf->parent->method);
+}
+
 static sp_RbVal fx_call(FxFrame *f, const pm_call_node_t *c) {
   SP_GC_SAVE();
   const sp_sym sym = fx_sym(c->name);
@@ -1775,7 +1788,7 @@ static sp_RbVal fx_call(FxFrame *f, const pm_call_node_t *c) {
     L.vcall = PM_NODE_FLAG_P((const pm_node_t *)c, PM_CALL_NODE_FLAGS_VARIABLE_CALL);
     /* a receiver other than `self.` sees the public methods, and the
        protected ones of a class of self */
-    if (!c->receiver) v = fx_call_self(f, name, argc, argv, blk);
+    if (!c->receiver || fx_self_vis_call(c, f, name, argc)) v = fx_call_self(f, name, argc, argv, blk);
     else v = fx_send_v(recv, name, argc, argv, blk, !PM_NODE_TYPE_P(c->receiver, PM_SELF_NODE), &f->self);
   }
   L.kwhash = NULL;
@@ -2174,7 +2187,7 @@ static const void *fx_zsuper_args(FxFrame *f, const pm_node_t *n, sp_PolyArray *
     kwrest = rn ? *fx_local(f, n, rn, 0) : f->anon[1];
   }
   sp_PolyPolyHash *r = kwrest.tag == SP_TAG_NIL ? NULL : sp_poly_as_poly_poly_hash(kwrest);
-  for (sp_int i = 0; r && i < r->len; i++) sp_PolyPolyHash_set(h, r->keys[r->order[i]], r->vals[r->order[i]]);
+  for (sp_int i = 0; r && i < SP_HLEN(r); i++) sp_PolyPolyHash_set(h, r->keys[r->order[i]], r->vals[r->order[i]]);
   if (h->len == 0) return NULL;
   sp_PolyArray_push(out, sp_box_obj(h, SP_BUILTIN_POLY_POLY_HASH));
   return h;
@@ -2280,7 +2293,8 @@ static sp_RbVal fx_super_call(FxFrame *f, const pm_node_t *n, const pm_arguments
     SP_GC_ROOT_RBVAL(plain[0]);
     SP_GC_ROOT_RBVAL(plain[1]);
     plain[0] = sp_poly_dup(f->self, 0);
-    if (fx_bsub_tail(argv[0])) plain[1] = sp_poly_dup(argv[0], 0);
+    if (argv[0].tag == SP_TAG_OBJ && argv[0].v.p == f->self.v.p) plain[1] = plain[0];
+    else if (fx_bsub_tail(argv[0])) plain[1] = sp_poly_dup(argv[0], 0);
     if (fx_builtin_call(plain[0], name, 1, plain + 1, NULL, &out)) return out;
   } else if (fx_builtin_call(f->self, name, argc, argv, blk, &out)) {
     return out;
@@ -3274,7 +3288,7 @@ static sp_RbVal fx_hash_lit(FxFrame *f, const pm_node_list_t *elts) {
       if (fx_is_fx_object(v)) v = fx_send(v, "to_hash", 0, NULL);
       sp_PolyPolyHash *o = sp_poly_as_poly_poly_hash(v);
       if (!o) sp_raise_cls("TypeError", sp_sprintf("no implicit conversion of %s into Hash", sp_poly_class_name(v)));
-      for (sp_int j = 0; j < o->len; j++) sp_PolyPolyHash_set(h, o->keys[o->order[j]], o->vals[o->order[j]]);
+      for (sp_int j = 0; j < SP_HLEN(o); j++) sp_PolyPolyHash_set(h, o->keys[o->order[j]], o->vals[o->order[j]]);
       continue;
     }
     const pm_assoc_node_t *a = (const pm_assoc_node_t *)e;
@@ -4298,8 +4312,11 @@ static const char *fx_defined(FxFrame *f, const pm_node_t *n) {
     if (scope == L.object) return fx_const_scoped_peek(L.object, name, &v) ? "constant" : NULL;
     /* A::X looks in A and its ancestors, but not in Object, as CRuby's
        rb_const_defined_from; a builtin class also has its nested ones */
-    for (const FxEntry *e = fx_anc_first(scope); e; e = fx_anc_next(e))
-      if (e->mod != L.object && fx_const_find(e->mod, name, 0)) return "constant";
+    for (const FxEntry *e = fx_anc_first(scope); e; e = fx_anc_next(e)) {
+      if (e->mod == L.object) continue;
+      if (fx_const_autoload_dead(e->mod, name)) return NULL;
+      if (fx_const_find(e->mod, name, 0)) return "constant";
+    }
     if ((scope->cls_id < 0 || fx_kernel_cls(scope->cls_id)) && fx_const_scoped_peek(scope, name, &v)) return "constant";
     return NULL;
   }
