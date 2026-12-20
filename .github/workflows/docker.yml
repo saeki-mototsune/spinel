@@ -1,0 +1,286 @@
+name: Docker image
+
+# Builds the image the Dockerfile describes (the compiler, spin and the
+# tools, plus the C toolchain a compiled program needs) for linux/amd64 and
+# linux/arm64, each on a native runner, and publishes the manifest list as
+# this repository's package on GitHub Container Registry:
+# ghcr.io/<owner>/spinel. Two kinds of build, tagged differently:
+#
+#   a push to master
+#     latest          the newest master build
+#     sha-<rev>       the commit, for pinning
+#   a pushed release tag (YYYY.MM.DD or YYYY.MM.DD.N, release.yml's patterns)
+#     <the tag>       e.g. 2026.12.14.16721
+#
+# A master build never takes a release-shaped tag. Its commit is usually
+# pushed before the release tag is, so its `spinel --version` names the
+# previous release plus a commit count ("2026.12.11.16719+2"): an image
+# tagged with the new release's name from that build would claim a version
+# it does not carry. Only the tag's own build, which sees the tag, publishes
+# under the release name, and it checks first that `spinel --version` in the
+# image on each platform says exactly that release.
+#
+# `spinel --version` inside the image says what a `make` of the same commit
+# says: the release and revision come from the Makefile's own stamp rule here
+# and reach the Dockerfile as build args (the build context carries no .git).
+#
+# Each platform is built and pushed by digest, then one manifest list carrying
+# both digests gets the tags: the two builds never race for a tag.
+#
+# Re-runnable by hand (workflow_dispatch). With the `tag` input it rebuilds
+# that release tag and overwrites its image (for a tag pushed before this
+# workflow built tags, or whose image came from the wrong build); the
+# workflow file used is the one on the branch dispatched from, so this works
+# for old tags too. Without it, it builds the branch dispatched on, as a push
+# would; only a default-branch build moves `latest`.
+
+on:
+  push:
+    branches: [master, main]
+    tags:
+      - "[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]"
+      - "[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to (re)build the image for; empty builds the branch"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+# One publish at a time per branch or tag, in push order and never cancelled
+# midway, so `latest` ends on the newest commit even when pushes land back to
+# back.
+concurrency:
+  group: docker-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  # The names this build goes by, computed once so the two platform builds
+  # and the manifest list agree.
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.stamp.outputs.image }}
+      sha: ${{ steps.stamp.outputs.sha }}
+      shatag: ${{ steps.stamp.outputs.shatag }}
+      release: ${{ steps.stamp.outputs.release }}
+      rev: ${{ steps.stamp.outputs.rev }}
+      tag: ${{ steps.stamp.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0   # the release stamp (git describe) needs the history and the tags
+
+      - name: Compute the release stamp and the image's names
+        id: stamp
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          # The package is named after the repository; ghcr.io wants it in lower case.
+          image="$REGISTRY/${GITHUB_REPOSITORY,,}"
+          # The release tag this build is for, if it is one: the dispatch
+          # input, or the pushed tag.
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ] && [ "$GITHUB_REF_TYPE" = tag ]; then tag="$GITHUB_REF_NAME"; fi
+          if [ -n "$tag" ]; then
+            # The release tag patterns are release.yml's and the Makefile's.
+            case "$tag" in
+              [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9]) ;;
+              [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9]*) ;;
+              *) echo "::error::$tag is not a release tag (YYYY.MM.DD or YYYY.MM.DD.N)"; exit 1 ;;
+            esac
+            if [ "$(git rev-parse HEAD)" != "$(git rev-parse "refs/tags/$tag^{commit}")" ]; then
+              echo "::error::the checkout is not at tag $tag"; exit 1
+            fi
+          fi
+          # The Makefile's rule, not a copy of it: the image's `spinel --version`
+          # is then exactly what a build of this commit from the tree prints.
+          make build/csrc/spinel_rev.h NO_CCACHE=1 >/dev/null
+          release=$(sed -n 's/^#define SPINEL_RELEASE "\(.*\)"/\1/p' build/csrc/spinel_rev.h)
+          rev=$(sed -n 's/^#define SPINEL_BUILD_REV "\(.*\)"/\1/p' build/csrc/spinel_rev.h)
+          sha=$(git rev-parse HEAD)
+          # The pinning tag a master build gets (docker/metadata-action's
+          # type=sha form), from the commit built rather than github.sha,
+          # which a tag dispatched from master does not share.
+          shatag="sha-${sha:0:7}"
+          if [ -n "$tag" ] && [ "$release" != "$tag" ]; then
+            # Another release tag on the same commit would make git describe
+            # name that one: the image would not say it is $tag.
+            echo "::error::a build of tag $tag would say it is release $release"; exit 1
+          fi
+          {
+            echo "image=$image"
+            echo "sha=$sha"
+            echo "shatag=$shatag"
+            echo "release=$release"
+            echo "rev=$rev"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+          echo "spinel $release ($rev): $image${tag:+:$tag}"
+
+  build:
+    name: build (${{ matrix.platform }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          # Native arm64 (free on public repositories), so the compiler and the
+          # dogfooded tools are built and smoke-tested by a real arm64 gcc
+          # rather than under QEMU.
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+
+      - name: Name the platform for the artifact (linux/amd64 -> linux-amd64)
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Labels only (source, revision, version, licence, ...): the tags go on
+      # the manifest list in the publish job.
+      - name: Image labels
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ needs.version.outputs.image }}
+          tags: type=raw,value=${{ needs.version.outputs.tag || needs.version.outputs.shatag }}
+          labels: org.opencontainers.image.revision=${{ needs.version.outputs.sha }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            SPINEL_RELEASE=${{ needs.version.outputs.release }}
+            SPINEL_BUILD_REV=${{ needs.version.outputs.rev }}
+          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ needs.version.outputs.image }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          # No attestation manifests: they show up as an "unknown/unknown"
+          # platform on the package page next to the two real ones.
+          provenance: false
+          cache-from: type=gha,scope=${{ env.PLATFORM_PAIR }}
+          cache-to: type=gha,mode=max,scope=${{ env.PLATFORM_PAIR }}
+
+      # The image just pushed, run on its own platform before any tag points
+      # at it: `spinel --version` must name the release and revision this
+      # build is for. For a release tag that is the tag itself.
+      - name: Check the image's spinel --version
+        env:
+          IMAGE: ${{ needs.version.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          PLATFORM: ${{ matrix.platform }}
+          RELEASE: ${{ needs.version.outputs.release }}
+          REV: ${{ needs.version.outputs.rev }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          out=$(docker run --rm --platform "$PLATFORM" "$IMAGE@$DIGEST" spinel --version)
+          echo "$out"
+          case "$out" in
+            "spinel $RELEASE ($REV)"*) ;;
+            *) echo "::error::expected spinel $RELEASE ($REV), got: $out"; exit 1 ;;
+          esac
+          if [ -n "$TAG" ] && [ "$RELEASE" != "$TAG" ]; then
+            echo "::error::the image for tag $TAG says it is $RELEASE"; exit 1
+          fi
+
+      - name: Export the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v6
+        env:
+          # Annotations for the manifest list itself (the labels are on the
+          # per-platform images): the package page reads its source and
+          # description from there.
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+        with:
+          images: ${{ needs.version.outputs.image }}
+          # A release tag's build gets the tag's name and nothing else; a
+          # branch build gets sha-<rev>, and `latest` too when the branch is
+          # the default one. Priorities order the list; the first entry is
+          # what the version annotation names. The release line's fallback
+          # value is there only because a raw tag needs one.
+          tags: |
+            type=raw,value=${{ needs.version.outputs.tag || 'unreleased' }},enable=${{ needs.version.outputs.tag != '' }},priority=1000
+            type=raw,value=${{ needs.version.outputs.shatag }},enable=${{ needs.version.outputs.tag == '' }},priority=800
+            type=raw,value=latest,enable=${{ needs.version.outputs.tag == '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }},priority=700
+          annotations: org.opencontainers.image.revision=${{ needs.version.outputs.sha }}
+
+      - name: Create the manifest list and push it
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ needs.version.outputs.image }}
+          META_JSON: ${{ steps.meta.outputs.json }}
+        run: |
+          args=()
+          while IFS= read -r tag; do args+=(-t "$tag"); done < <(jq -r '.tags[]' <<< "$META_JSON")
+          while IFS= read -r ann; do args+=(--annotation "$ann"); done < <(jq -r '.annotations[]' <<< "$META_JSON")
+          for digest in *; do args+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${args[@]}"
+
+      - name: Inspect the published image
+        env:
+          IMAGE: ${{ needs.version.outputs.image }}
+          NAME: ${{ needs.version.outputs.tag || needs.version.outputs.shatag }}
+        run: docker buildx imagetools inspect "$IMAGE:$NAME"
