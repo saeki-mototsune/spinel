@@ -1,0 +1,1 @@
+Compile sp_poly_length and the string buffer growth once, in the runtime archive

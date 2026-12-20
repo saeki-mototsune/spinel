@@ -1,0 +1,1 @@
+Keep the frozen-string table and the Symbol name cache in the runtime archive
