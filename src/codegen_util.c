@@ -613,32 +613,6 @@ int hold_recv_open(Compiler *c, int recv, TyKind type, Buf *b, Buf *rb) {
   return 1;
 }
 
-void emit_yielder_yield(Compiler *c, int id, const char *cn, Buf *b) {
-  const NodeTable *nt = c->nt;
-  int ac; const int *av = nt_call_args(nt, id, &ac);
-  buf_puts(b, "sp_Fiber_yield(");
-  /* y.yield(*xs) yields as many values as xs holds */
-  if (ac == 1 && nt_kind(nt, av[0]) == NK_SplatNode) {
-    buf_puts(b, "sp_yield_splat_pack(");
-    emit_boxed(c, nt_ref(nt, av[0], "expression"), b);
-    buf_puts(b, ")");
-  }
-  else if (ac == 1) { buf_puts(b, "sp_yield_one("); emit_boxed(c, av[0], b); buf_puts(b, ")"); }
-  else if (ac > 1) {
-    /* y.yield(a, b, ...) yields an array of the values */
-    int t = ++g_tmp;
-    emit_indent(g_pre, g_indent);
-    emit_root_ptr(g_pre, "sp_PolyArray", t, "sp_PolyArray_new_pack()", "\n");
-    for (int k = 0; k < ac; k++) {
-      emit_indent(g_pre, g_indent);
-      buf_printf(g_pre, "sp_PolyArray_push(_t%d, ", t); emit_boxed(c, av[k], g_pre); buf_puts(g_pre, ");\n");
-    }
-    buf_printf(b, "sp_box_poly_array(_t%d)", t);
-  }
-  else buf_puts(b, sp_streq(cn, "yield") ? "sp_box_empty_step()" : "sp_box_nil()");
-  buf_puts(b, ")");
-}
-
 static void buf_grow(Buf *b, size_t need) {
   size_t nc = b->cap ? b->cap * 2 : 256;
   while (nc < need) nc *= 2;
@@ -1569,6 +1543,9 @@ int sp_yield_site_type(const Compiler *c, int id, TyKind *out) {
   if (ty_k == NK_CallNode && yield_builtin_method_site_type(c, id, out)) return 1;
   if (ty_k != NK_YieldNode &&
       !(ty_k == NK_CallNode && (blk_param_call(c, id) || ie_forwards_block_tail((Compiler *)c, id)))) return 0;
+  /* (a call of the block parameter whose own block breaks out of it answers
+     the break wrapper's box, emit_brk_wrapped_call: its node's own type) */
+  if (ty_k == NK_CallNode && call_breaks((Compiler *)c, id)) return 0;
   /* a yield pinned to one face kind (emit_face_arm) is read as that kind:
      answering the block's tail here, poly beside another site's block, kept
      the re-entered call on a boxed receiver, and it re-entered the face
@@ -2563,6 +2540,20 @@ const char *nil_value(TyKind t) {
   return tr ? tr->nil : NULL;
 }
 
+/* Conditional and operator writes read the slot. A previous assignment
+   may not have run or its frozen check may have raised. */
+static int cvar_has_read_modify_write(Compiler *c, const char *nm) {
+  const NodeTable *nt = c->nt;
+  if (!nm) return 0;
+  NT_FOREACH_KIND(nt, NK_ClassVariableOperatorWriteNode, id)
+    if (sp_streq(nt_str(nt, id, "name"), nm)) return 1;
+  NT_FOREACH_KIND(nt, NK_ClassVariableAndWriteNode, id)
+    if (sp_streq(nt_str(nt, id, "name"), nm)) return 1;
+  NT_FOREACH_KIND(nt, NK_ClassVariableOrWriteNode, id)
+    if (sp_streq(nt_str(nt, id, "name"), nm)) return 1;
+  return 0;
+}
+
 /* Does the program ask whether class variable `nm` ("@@x") is set yet --
    `defined?(@@x)`, `class_variable_defined?(:@@x)`, or
    `class_variable_get(:@@x)`, which raises while it is not? Only such a
@@ -2571,6 +2562,7 @@ const char *nil_value(TyKind t) {
 int cvar_defined_probed(Compiler *c, const char *nm) {
   const NodeTable *nt = c->nt;
   if (!nm) return 0;
+  if (cvar_has_read_modify_write(c, nm)) return 1;
   for (int k = 0; k < nt->count; k++) {
     NodeKind kk = nt_kind(nt, k);
     if (kk == NK_NONE) continue;
@@ -2595,10 +2587,9 @@ int cvar_defined_probed(Compiler *c, const char *nm) {
   return 0;
 }
 
-/* Does the program remove class variable `nm` ("@@x") anywhere
-   (`remove_class_variable(:@@x)`)? A read of it then asks its __set flag
-   and raises CRuby's NameError where it is unset. */
-int cvar_removed_somewhere(Compiler *c, const char *nm) {
+/* An unassigned or removed variable raises NameError on read. */
+int cvar_may_be_unset(Compiler *c, const char *nm) {
+  if (cvar_has_read_modify_write(c, nm)) return 1;
   const NodeTable *nt = c->nt;
   if (!nm) return 0;
   for (int k = an_calls_named_first(c, "remove_class_variable"); k >= 0; k = an_calls_named_next(k)) {
@@ -3528,6 +3519,7 @@ void one_face_mark(int t, int node) {
   g_one_face_node[t] = node + 1;
 }
 int one_face_is(int t, int node) { return t >= 0 && t < g_one_face_cap && g_one_face_node[t] == node + 1; }
+void one_face_clear(int t) { if (t >= 0 && t < g_one_face_cap) g_one_face_node[t] = 0; }
 static int strbuf_slot_into(Compiler *c, int recv, Buf *b) {
   HolderRef h;
   /* an element of a String Array of handles is a slot of the Array */
@@ -3595,11 +3587,11 @@ static int strbuf_slot_into(Compiler *c, int recv, Buf *b) {
   NodeKind k = nt_kind(c->nt, recv);
   if (!repr_var_read_kind(k) || (repr_static_read_kind(k) && sb_shadowed_reader(c, recv))) return 0;
   if (!holder_of_node(c, recv, &h) || !h.r.handle) return 0;
-  if (h.kind == HK_CVAR && cvar_removed_somewhere(c, h.name)) {
+  if (h.kind == HK_CVAR && cvar_may_be_unset(c, h.name)) {
     if (h.cid < 0) return 0;
     if (!b) return 1;
     buf_printf(b, "((cvar_%s_%s__set ? (void)0 : ", c->classes[h.cid].name, h.name + 2);
-    emit_cvar_name_error(c, h.cid, h.name, b);
+    emit_cvar_name_error(c, holder_cvar_class(c, recv, g_cg.self.class_body_id), h.name, b);
     buf_puts(b, "), ");
     holder_slot_buf(c, &h, b);
     buf_puts(b, ")");
@@ -3785,6 +3777,14 @@ int unsup_message(Compiler *c, int id, const char *what, int self_ci, char *msg,
         }
       }
     }
+    /* a class_eval of a String the graft did not take (analyze_desugar_sce.c), on a receiver that has the
+       method */
+    if (is_class_eval_text_name(mname) && ac >= 1 && ac <= 3 && nt_ref(c->nt, id, "block") < 0 &&
+        (nt_kind(c->nt, av[0]) == NK_StringNode || nt_kind(c->nt, av[0]) == NK_InterpolatedStringNode)) {
+      snprintf(msg, cap, "%s of a String is supported only where the text and the body it runs in are known at "
+                         "compile time (see docs/limitations.md)", mname);
+      return CR_FEATURE;
+    }
     int n = snprintf(msg, cap, "unsupported %s: node %d (%s `%s`) recv=%s/ty%d argc=%d",
                      what, id, ty, mname,
                      recv >= 0 ? nt_type(c->nt, recv) : "-",
@@ -3910,7 +3910,7 @@ void emit_const_flag_set(const LocalVar *lv, const char *key, Buf *b, int indent
 /* The name CRuby shows for the constant node id reads: a path as written, a
    bare name qualified by the class it is written in. A collision-qualified
    key (Outer__Inner) shows its leaf. */
-static void const_read_name(Compiler *c, int id, char *out, size_t cap) {
+void const_read_name(Compiler *c, int id, char *out, size_t cap) {
   const NodeTable *nt = c->nt;
   const char *segs[16]; int n = 0;
   for (int k = id; k >= 0 && n < 16; k = nt_kind(nt, k) == NK_ConstantPathNode ? nt_ref(nt, k, "parent") : -1) {
@@ -4165,8 +4165,7 @@ static int const_recv_hold(Compiler *c, int id, Buf *b, int *holds_slot, int stm
    reached (a boxed constructor or a folded expression). */
 int emit_const_class_call_wrap(Compiler *c, int id, Buf *b, void (*emit)(Compiler *, int, Buf *)) {
   if (nt_kind(c->nt, id) != NK_CallNode) return 0;
-  for (int i = g_argov.n - 1; i >= 0; i--)
-    if (g_argov.node[i] == id) return 0;
+  if (view_slot_for(id) >= 0) return 0;
   int r = nt_ref(c->nt, id, "receiver");
   /* a private constant read through its scope, as a call's receiver: the
      read's NameError runs ahead of the call, which is emitted behind it for
@@ -4289,6 +4288,18 @@ static int const_lit_read(Compiler *c, const LocalVar *lv) {
   return s.kind == RK_SCALAR && l.kind == RK_SCALAR && !s.big && !l.big && s.as_ty == l.as_ty ? lit : -1;
 }
 static void emit_const_slot_read_at(Compiler *c, int id, const LocalVar *lv, const char *key, int slot, int own, Buf *b);
+/* Either branch of a constant read must supply the same stored form. */
+static int const_fallback_matches(Compiler *c, const LocalVar *lv, const LocalVar *other) {
+  if (lv == other || lv->type != other->type) return 0;
+  Repr a = repr_of_slot(c, lv), b = repr_of_slot(c, other);
+  return a.kind == b.kind && a.as_ty == b.as_ty && a.handle == b.handle && a.big == b.big;
+}
+static const LocalVar *const_resolved_value_slot(Compiler *c, int owner, const char *nm) {
+  int cls;
+  const char *key = const_get_resolve(c, owner, nm, &cls);
+  HolderRef h;
+  return cls < 0 && holder_const_slot(c, -1, key, &h) ? h.lv : NULL;
+}
 /* The top level's constant a bare read `id` of a class's own slot lv goes on to while the class has not assigned
    it yet (a lambda the class body runs before its `V = 2`), held as lv is; NULL for none */
 static const LocalVar *const_read_unset_fallback(Compiler *c, int id, const LocalVar *lv) {
@@ -4297,10 +4308,42 @@ static const LocalVar *const_read_unset_fallback(Compiler *c, int id, const Loca
   /* (only a top-level class's own, `D__V`: a class nested in a module would go on to the module's) */
   const char *sep = strstr(lv->name, "__");
   if (!sep || strstr(sep + 2, "__")) return NULL;
-  const LocalVar *tv = leaf && !sp_streq(lv->name, leaf) ? comp_const(c, leaf) : NULL;
-  if (!tv || tv == lv || tv->type != lv->type) return NULL;
-  Repr a = repr_of_slot(c, lv), t = repr_of_slot(c, tv);
-  return a.kind == t.kind && a.as_ty == t.as_ty && a.handle == t.handle && a.big == t.big ? tv : NULL;
+  HolderRef top;
+  if (!leaf || sp_streq(lv->name, leaf) || !holder_const_slot(c, id, leaf, &top)) return NULL;
+  return const_fallback_matches(c, lv, top.lv) ? top.lv : NULL;
+}
+/* `K::NM` where a module an include of K's (or of an ancestor's) brings ahead of the class that holds NM for sure
+   assigns NM under a condition the run decides (`module A; NM = 1 if c; end`): A's NM where it has been assigned.
+   A's slot, with the sure holder's in *sure, or NULL where k's ancestry is no such one or the two slots are held
+   differently. */
+const LocalVar *const_flagged_mixin_pair(Compiler *c, int k, const char *nm, const LocalVar **sure) {
+  *sure = NULL;
+  if (k < 0 || k >= c->nclasses || !nm || strstr(nm, "::")) return NULL;
+  const LocalVar *cand = NULL;
+  for (int j = k, n = 0; j >= 0 && j < c->nclasses && n < 64; j = c->classes[j].parent, n++) {
+    const ClassInfo *ji = &c->classes[j];
+    if (ji->is_builtin_const || ji->is_native_class || ji->nprepended_mods) return NULL;
+    if (const_owned_by_class(c, j, nm)) {
+      if (!cand) return NULL;
+      const LocalVar *jv = const_resolved_value_slot(c, j, nm);
+      if (!jv || const_has_flag(jv) || !const_fallback_matches(c, jv, cand)) return NULL;
+      *sure = jv;
+      return cand;
+    }
+    /* (the modules j includes, the last included first, as CRuby looks them up) */
+    for (int i = ji->nincluded_mods - 1; i >= 0; i--) {
+      int m = ji->included_mods[i];
+      if (m < 0 || m >= c->nclasses || !const_owned_by_class(c, m, nm)) continue;
+      const LocalVar *mv = const_resolved_value_slot(c, m, nm);
+      if (!mv || !const_has_flag(mv) || cand) return NULL;
+      cand = mv;
+    }
+  }
+  return NULL;
+}
+static const LocalVar *const_flagged_mixin_ahead_slot(Compiler *c, int k, const char *nm, const LocalVar *lv) {
+  const LocalVar *sure = NULL, *fv = lv ? const_flagged_mixin_pair(c, k, nm, &sure) : NULL;
+  return fv && sure == lv ? fv : NULL;
 }
 /* `K::NM` where a superclass of K's holds NM and an include that may not run (`include M if c`) brings an NM of
    its module's ahead of it: the module's where the run says the include ran. The module's slot, or NULL where
@@ -4335,10 +4378,9 @@ static const LocalVar *const_read_may_mixin_ahead(Compiler *c, int id, const Loc
 /* See compiler.h. */
 const LocalVar *const_may_mixin_ahead_slot(Compiler *c, int k, const char *nm, const LocalVar *lv, int *mm, const char **mk) {
   *mm = k >= 0 && lv ? class_const_by_may_mixin_ahead(c, k, nm, mk) : -1;
-  const LocalVar *mv = *mm >= 0 && *mk ? comp_const(c, *mk) : NULL;
-  if (!mv || mv == lv || const_has_flag(mv) || mv->type != lv->type) return NULL;
-  Repr a = repr_of_slot(c, lv), m = repr_of_slot(c, mv);
-  return a.kind == m.kind && a.as_ty == m.as_ty && a.handle == m.handle && a.big == m.big ? mv : NULL;
+  HolderRef mixin;
+  if (*mm < 0 || !holder_const_slot(c, -1, *mk, &mixin)) return NULL;
+  return !const_has_flag(mixin.lv) && const_fallback_matches(c, lv, mixin.lv) ? mixin.lv : NULL;
 }
 void emit_const_slot_read(Compiler *c, int id, const LocalVar *lv, const char *key, int slot, int own, Buf *b) {
   int pk = -1, mm = -1;
@@ -4351,6 +4393,21 @@ void emit_const_slot_read(Compiler *c, int id, const LocalVar *lv, const char *k
     emit_const_slot_read_at(c, id, lv, key, 0, own, b);
     buf_puts(b, " : ");
     emit_const_slot_read_at(c, id, tv, tv->name, 0, own, b);
+    buf_puts(b, ")");
+    return;
+  }
+  const LocalVar *fv = NULL;
+  if (!slot && lv && nt_kind(c->nt, id) == NK_ConstantPathNode && !view_const_read_done(c, id)) {
+    int par = nt_ref(c->nt, id, "parent");
+    const char *leaf = nt_str(c->nt, id, "qc_orig_name") ? nt_str(c->nt, id, "qc_orig_name") : nt_str(c->nt, id, "name");
+    fv = par >= 0 && nt_kind_is_constant(nt_kind(c->nt, par))
+         ? const_flagged_mixin_ahead_slot(c, const_node_class_index(c, par), leaf, lv) : NULL;
+  }
+  if (fv) {
+    buf_printf(b, "(cst_%s__set ? ", fv->name);
+    emit_const_slot_read_at(c, id, fv, fv->name, 0, own, b);
+    buf_puts(b, " : ");
+    emit_const_slot_read_at(c, id, lv, key, slot, own, b);
     buf_puts(b, ")");
     return;
   }
@@ -5982,25 +6039,9 @@ void emit_str_literal_n(Buf *b, const char *content, size_t len, int frozen) {
     return;
   }
   if (!content || len == 0) { buf_printf(b, "(&(\"%s\")[1])", mk); return; }
-  /* NUL-containing strings: use sp_str_from_bytes with explicit byte count.
-     The heap string it builds is writable (0xfe), so a frozen literal is
-     sealed with sp_str_freeze_val (flips the heap marker to 0xf1 in place). */
-  if (len > strlen(content)) {
-    /* A frozen NUL-containing literal is pinned. Build it once at this
-       call site and reuse it.
-       This avoids re-allocating it on every evaluation -- which, besides the
-       churn, made the literal a GC-triggering sibling that could sweep an
-       unrooted operand mid-expression (e.g. the receiver in
-       `data[8, 8].delete("\0")`, a use-after-free in doom's WAD name parse). */
-    if (frozen) {
-      static int g_binlit_ctr = 0;
-      int id = g_binlit_ctr++;
-      buf_printf(b, "({ static const char *_binlit_%d; _binlit_%d ? _binlit_%d : "
-                    "(_binlit_%d = sp_str_freeze_val(sp_str_from_bytes(\"", id, id, id, id);
-      emit_c_escaped_n(b, content, len);
-      buf_printf(b, "\", %zu))); })", len);
-      return;
-    }
+  /* A call-site frame can be a slice of a longer record. Only examine
+     its bytes. Frozen literals, including binary ones, were interned above. */
+  if (memchr(content, '\0', len)) {
     buf_puts(b, "sp_str_from_bytes(\"");
     emit_c_escaped_n(b, content, len);
     buf_printf(b, "\", %zu)", len);
@@ -6025,7 +6066,7 @@ void emit_str_literal(Buf *b, const char *content) {
    one is built by sp_str_from_bytes. */
 void emit_str_literal_src(Buf *b, const char *content, size_t len, int frozen) {
   static int g_slit_ctr = 0;
-  if (frozen || (content && len > strlen(content))) {
+  if (frozen || (content && memchr(content, '\0', len))) {
     emit_str_literal_n(b, content, len, frozen);
     return;
   }
@@ -8773,17 +8814,13 @@ int node_may_be_nil(Compiler *c, int node) {
   if (node < 0) return 0;
   /* a node bound to a hoisted temp is that temp: a plain one holds no nil
      (a strict parameter's argument, checked at the call: emit_strict_args) */
-  for (int i = g_argov.n - 1; i >= 0; i--)
-    if (g_argov.node[i] == node) {
-      if (!(g_argov.flag[i] & ARGOV_OINT)) return 0;
-      break;
-    }
+  int slot = view_slot_for(node);
+  if (slot >= 0 && !(g_argov.flag[slot] & ARGOV_OINT)) return 0;
   if (nt_kind(c->nt, node) == NK_NilNode) return 1;
   TyKind t = repr_as_ty(c, node);
   if (t == TY_NIL) return 1;
   if (!oint_kind(t)) return 0;
-  for (int i = g_argov.n - 1; i >= 0; i--)
-    if (g_argov.node[i] == node) return (g_argov.flag[i] & ARGOV_OINT) && nullable_int_value(c, node);
+  if (slot >= 0) return nullable_int_value(c, node);
   /* an oint producer the analysis proved never nil (`[a].first`: the
      runtime function's form, not a nil) is unwrapped at the store, which
      keeps the proof honest at run time (sp_oint_arg) */
@@ -8812,30 +8849,66 @@ const char *res_zero(Compiler *c, TyKind res, int res_o) {
 
 /* `@x ||= v` / `&&=` at write node `id` (ivar type t, slot text ref): the
    field's nil bit or the oint static decides the test and keeps the bit */
-void emit_ivar_orw_value(Compiler *c, int id, Repr slot, const char *ref, int v, int is_or,
-                         const char *mark, const char *frozen, Buf *b) {
+static void emit_ivar_orw_value(Compiler *c, int id, Repr slot, const char *ref, int v, int is_or,
+                                int value_form, const char *mark, const char *frozen, Buf *b) {
   TyKind t = slot.as_ty;
   /* The nil bit may belong to an inherited instance_eval field. */
   int cid, iv, k = oint_kind(t) ? ivar_node_slot(c, id, &cid, &iv) : 0;
   char pfx[128], nt[300];
   /* the expression's form (node_is_oint): the field beside its bit, or the
      oint static, where the value can be nil; the value otherwise */
-  int want_o = oint_kind(t) && repr_opt_producer(c, id);
+  int want_o = value_form && oint_kind(t) && repr_opt_producer(c, id);
   if (k == 1 && ivar_has_nilbit(c, cid, iv)) {
     snprintf(pfx, sizeof pfx, "%s%s", g_cg.self.self, g_cg.self.self_deref);
     ivar_nilbit_test(c, cid, iv, pfx, nt, sizeof nt);
     if (want_o) buf_puts(b, "({ (void)(");
-    emit_slot_orw_value(c, slot, ref, v, is_or, nt, cid, iv, pfx, mark, frozen, b);
+    emit_slot_orw_value(c, slot, ref, v, is_or, value_form, nt, cid, iv, pfx, mark, frozen, 0, b);
     if (want_o) buf_printf(b, "); ((%s){ %s, %s != 0 }); })", oint_ctype(t), ref, nt);
   }
   else if (k == 2 && civ_is_oint(c, cid, iv)) {
     snprintf(nt, sizeof nt, "%s.nil", ref);
-    if (!want_o) buf_puts(b, "(");
-    emit_slot_orw_value(c, slot, ref, v, is_or, nt, -1, -1, NULL, mark, frozen, b);
-    if (!want_o) buf_puts(b, ").v");
+    if (value_form && !want_o) buf_puts(b, "(");
+    emit_slot_orw_value(c, slot, ref, v, is_or, value_form, nt, -1, -1, NULL, mark, frozen, 0, b);
+    if (value_form && !want_o) buf_puts(b, ").v");
   }
-  else emit_slot_orw_value(c, slot, ref, v, is_or, NULL, -1, -1, NULL, mark, frozen, b);
+  else emit_slot_orw_value(c, slot, ref, v, is_or, value_form, NULL, -1, -1, NULL, mark, frozen, 0, b);
 }
+/* Both forms use the same holder and take the frozen check only on a
+   write. A statement records its assigned mark in emit_ivar_write_marks. */
+void emit_ivar_orw(Compiler *c, int id, int value_form, Buf *b) {
+  HolderRef h;
+  if (!holder_of_node(c, id, &h)) { unsupported(c, id, "conditional ivar write without a slot"); return; }
+  int v = nt_ref(c->nt, id, "value"), is_or = nt_kind(c->nt, id) == NK_InstanceVariableOrWriteNode;
+  Buf guard = {0};
+  if (!h.cls_slot) emit_frozen_obj_guard(c, h.cid, g_cg.self.self ? g_cg.self.self : "self", &guard);
+  else if (h.cid != c->toplevel_class) emit_class_write_guard(c, h.cid, &guard);
+
+  /* A nil-only field can have no storage. Its or-write still evaluates
+     the RHS and attempts the store. Its and-write reads nil. */
+  if (h.idx < 0 && !h.cls_slot && repr_as_ty(c, v) == TY_NIL && !ivar_slot_below(c, h.cid, h.name)) {
+    if (!is_or) {
+      if (value_form) emit_slot_nil_read(c, repr_as_ty(c, id), b);
+      else buf_puts(b, "0");
+    }
+    else if (!guard.len) emit_expr(c, v, b);
+    else {
+      int t = ++g_tmp;
+      buf_printf(b, "({ __auto_type _t%d = ", t);
+      emit_expr(c, v, b);
+      buf_printf(b, "; %s_t%d; })", guard.p, t);
+    }
+  }
+  else {
+    char mk[300];
+    const char *mark = value_form && is_or ? ivar_write_mark(c, id, mk, sizeof mk) : NULL;
+    Buf ref = {0};
+    holder_slot_buf(c, &h, &ref);
+    emit_ivar_orw_value(c, id, h.r, ref.p, v, is_or, value_form, mark, guard.p, b);
+    free(ref.p);
+  }
+  free(guard.p);
+}
+
 /* `obj.x ||= v` through the attribute's field (class cid, ivar iv, receiver
    temp recv such as "_t3", prefix pfx such as "_t3->"). The store is the
    writer's `@x = v`: a frozen receiver refuses it, where the store runs. */
@@ -8848,24 +8921,11 @@ void emit_attr_orw_value(Compiler *c, const HolderRef *h, const char *recv, cons
   emit_frozen_obj_guard(c, cid, recv, &fz);
   if (oint_kind(t) && iv >= 0 && ivar_has_nilbit(c, cid, iv)) {
     ivar_nilbit_test(c, cid, iv, pfx, nt, sizeof nt);
-    emit_slot_orw_value(c, h->r, ref, v, is_or, nt, cid, iv, pfx, mark, fz.p, b);
+    emit_slot_orw_value(c, h->r, ref, v, is_or, 1, nt, cid, iv, pfx, mark, fz.p, 0, b);
   }
-  else emit_slot_orw_value(c, h->r, ref, v, is_or, NULL, -1, -1, NULL, mark, fz.p, b);
+  else emit_slot_orw_value(c, h->r, ref, v, is_or, 1, NULL, -1, -1, NULL, mark, fz.p, 0, b);
   free(fz.p);
 }
-/* The nil test of ivar iv of class cid behind `ref` ("self->iv_x", the
-   field) for an or-write statement: the bit, the oint's flag, or NULL */
-int ivar_orw_niltest(Compiler *c, int id, const char *ref, char *out, size_t cap, int *cid, int *iv, char *pfx, size_t pcap) {
-  int k = ivar_node_slot(c, id, cid, iv);
-  if (k == 1 && ivar_has_nilbit(c, *cid, *iv)) {
-    snprintf(pfx, pcap, "%s%s", g_cg.self.self, g_cg.self.self_deref);
-    ivar_nilbit_test(c, *cid, *iv, pfx, out, cap);
-    return 1;
-  }
-  if (k == 2 && civ_is_oint(c, *cid, *iv)) { snprintf(out, cap, "%s.nil", ref); return 2; }
-  return 0;
-}
-
 /* set while a value is emitted only for its effects (`p` of a nil-typed
    call): a nil read there is no unwrap */
 void emit_slot_nil_read(Compiler *c, TyKind t, Buf *b) {
@@ -9698,6 +9758,16 @@ static void cp_process_read_node(Compiler *c, const int *par, int id, CpLeafInde
   const char *amk = NULL;
   const LocalVar *amv = ci2 >= 0 ? const_read_may_mixin_ahead(c, id, ch.lv, &apk, &amm, &amk) : NULL;
   if (amv) cp_mark_const_live(cp_const_index(c, amv), pruned, wl, wl_tail);
+  /* (and the one later in the lookup, where a conditional include did not run: cmx_alt, emit_constant_expr) */
+  int alt = (int)nt_int(nt, id, "cmx_alt", 0) - 1;
+  if (alt >= 0) {
+    int own = nt_const_id(nt, id);
+    nt_const_id_set((NodeTable *)nt, id, alt);
+    const LocalVar *lb = comp_const_at(c, id);
+    nt_const_id_set((NodeTable *)nt, id, own);
+    int cb = lb ? cp_const_index(c, lb) : -1;
+    if (cb >= 0) { hit = 1; cp_mark_const_live(cb, pruned, wl, wl_tail); }
+  }
   /* (and the top level's the read goes on to while the class's is unset) */
   const LocalVar *ufv = ci2 >= 0 ? const_read_unset_fallback(c, id, ch.lv) : NULL;
   if (ufv && cp_const_index(c, ufv) >= 0) cp_mark_const_live(cp_const_index(c, ufv), pruned, wl, wl_tail);

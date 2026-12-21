@@ -1003,6 +1003,20 @@ ext-test: $(SPINEL) $(SP_RT_LIB) $(SP_RT_MT_LIB) $(SP_RT_PIC_LIB) $(SP_RT_MT_PIC
 	  fi; \
 	fi; \
 	if [ $$ok -eq 1 ]; then \
+	  for t in int:ExtSPI:3:4 float:ExtSPF:0.75:0.25 bool:ExtSPB:1:0; do \
+	    set -- $$(echo "$$t" | tr : ' '); f=$$1; m=$$2; a=$$3; b=$$4; \
+	    if ! $(SPINEL) test/ext/scalar_param_$$f.rb -c --no-line-map --ext-init Init_ext_scalar_param \
+	        --ext-entry $$m.fit,$$m.sum -o "$$tmp/s.c" >/dev/null 2>&1; then \
+	      echo "ext-test: FAIL (scalar_param_$$f emission)"; ok=0; \
+	    elif ! awk '/^struct sp_Holder_s \{/,/^\}/' "$$tmp/s.c" | grep -Fq 'sp_Base * iv_model;'; then \
+	      echo "ext-test: FAIL (an --ext-entry's $$f parameter was seeded as any value and boxed @model)"; ok=0; \
+	    elif $(CC) -O1 -w $(PLATFORM_FLAGS) -Ilib -I"$$tmp" -DSP_LIB=$$m -DSP_A=$$a -DSP_B=$$b test/ext/scalar_param_host.c "$$tmp/s.c" $(SP_RT_LIB) $(LDFLAGS) $(PLATFORM_LIBS) -lm -o "$$tmp/shost" 2>"$$tmp/cc.err"; then \
+	      "$$tmp/shost" > "$$tmp/out" 2>&1; rc=$$?; \
+	      if [ $$f = bool ]; then e='1 1\n0 2\n'; else e='1 1\n1 2\n'; fi; \
+	      printf "$$e" | cmp -s - "$$tmp/out" && [ $$rc -eq 0 ] || \
+	        { echo "ext-test: FAIL (scalar_param_$$f host output mismatch, or status $$rc)"; cat "$$tmp/out"; ok=0; }; \
+	    else echo "ext-test: FAIL (scalar_param_$$f host C did not compile)"; sed -n 1,6p "$$tmp/cc.err"; ok=0; fi; \
+	  done; \
 	  if ! $(SPINEL) test/ext/const_recv_waits.rb -c --no-line-map --ext-init Init_ext_crw \
 	      --ext-entry ExtCRW.fit,ExtCRW.kind -o "$$tmp/c.c" >/dev/null 2>&1; then \
 	    echo "ext-test: FAIL (const_recv_waits emission)"; ok=0; \
@@ -1705,7 +1719,7 @@ reject-test: string-minus-reject-test $(SPINEL)
 	for t in test/reject/macro_*.rb; do \
 	if $(SPINEL) "$$t" -c --no-line-map -o "$$tmp/mc.c" >"$$tmp/mc.out" 2>&1; then \
 	  echo "reject-test: FAIL ($$t: a macro over state or a name it cannot compute was expanded)"; ok=0; \
-	else pat="unsupported send with a runtime method name|unsupported .*CallNode .(module_eval|class_eval|const_set).|no class in the program defines"; \
+	else pat="unsupported send with a runtime method name|unsupported .*CallNode .(module_eval|class_eval|const_set).|(module_eval|class_eval) of a String is supported only|no class in the program defines"; \
 	  grep -q '^# spinel: reject-define-method-name$$' "$$t" && pat="define_method with a non-literal name|define_method in a method body is supported only"; \
 	  grep -qE "$$pat" "$$tmp/mc.out" || \
 	  { echo "reject-test: FAIL ($$t: refused without saying why)"; sed -n 1,5p "$$tmp/mc.out"; ok=0; }; fi; \
@@ -1713,7 +1727,7 @@ reject-test: string-minus-reject-test $(SPINEL)
 	for t in test/reject/class_eval_static_*.rb; do \
 	if $(SPINEL) "$$t" -c --no-line-map -o "$$tmp/ce.c" >"$$tmp/ce.out" 2>&1; then \
 	  echo "reject-test: FAIL ($$t: a class_eval string that reads differently spliced was grafted)"; ok=0; \
-	else grep -qE "unsupported .*CallNode .class_eval." "$$tmp/ce.out" || \
+	else grep -qE "unsupported .*CallNode .class_eval.|class_eval of a String is supported only" "$$tmp/ce.out" || \
 	  { echo "reject-test: FAIL ($$t: refused without saying why)"; sed -n 1,5p "$$tmp/ce.out"; ok=0; }; fi; \
 	done; \
 	t=test/reject/def_delegators_splat.rb; \
@@ -2580,6 +2594,10 @@ build/rbs-seed-results/%.res: FORCE | rbs-seed-extractor $(SP_RT_LIB) $(SPINEL_T
 	dyn_send_arm_seed_contradiction) \
 	$(SPINEL) test/rbs-seed/dyn_send_arm_seed_contradiction.rb --rbs test/rbs-seed/sig -o "$$tmp/dasc" >/dev/null 2>&1 && \
 	  "$$tmp/dasc" > "$$tmp/dasc.out" 2>/dev/null && cmp -s "$$tmp/dasc.out" test/rbs-seed/dyn_send_arm_seed_contradiction.expected || { echo "rbs-seed-test: FAIL (#6672 a runtime-name send arm contradicting a seeded parameter: refused, or did not raise TypeError when chosen)"; ok=0; }; \
+	;; \
+	dyn_send_attr_writer_seed_contradiction) \
+	$(SPINEL) test/rbs-seed/dyn_send_attr_writer_seed_contradiction.rb --rbs test/rbs-seed/sig -o "$$tmp/dawc" >/dev/null 2>&1 && \
+	  "$$tmp/dawc" > "$$tmp/dawc.out" 2>/dev/null && cmp -s "$$tmp/dawc.out" test/rbs-seed/dyn_send_attr_writer_seed_contradiction.expected || { echo "rbs-seed-test: FAIL (a runtime-name send arm of an attr writer contradicting the seeded ivar: did not build, or did not raise TypeError when chosen)"; ok=0; }; \
 	;; \
 	sym_hash_seed_boxed_values) \
 	$(SPINEL) test/rbs-seed/sym_hash_seed_boxed_values.rb --rbs test/rbs-seed/sig --emit-types -o "$$tmp/shsb.json" >/dev/null 2>&1 || { echo "rbs-seed-test: FAIL (--emit-types on sym_hash_seed_boxed_values)"; ok=0; }; \
@@ -4031,9 +4049,13 @@ benchmark/%.rb.expected: benchmark/%.rb | $(SPINEL_TIMEOUT)
 
 # Regenerate $@ from the reference Ruby (falling back to a system ruby); $1 is
 # the redirection selecting which stream to capture into $@.tmp. A failing
-# oracle is skipped so a stale snapshot is kept rather than clobbered.
+# oracle is skipped so a stale snapshot is kept rather than clobbered, and so
+# is a test whose first five lines say `# spinel: not-cruby` (tools/gate.rb).
 define regen-snapshot
-@args=""; \
+@if head -n 5 $< | grep -q '^# spinel: not-cruby'; then \
+  echo "regen-expected: $< is not-cruby; keeping $@" >&2; exit 0; \
+fi; \
+args=""; \
 if [ -f "$<.args" ]; then args=$$(cat "$<.args"); fi; \
 stdinf=/dev/null; \
 if [ -f "$<.stdin" ]; then stdinf="$<.stdin"; fi; \

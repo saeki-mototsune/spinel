@@ -820,10 +820,13 @@ SP_NORETURN void sp_raise_remove_absent(sp_int cls, int sg, const char *name, co
   const char *msg = sp_sprintf(sg ? "method '%s' not defined in #<Class:%s>" : "method '%s' not defined in %s", name, owner);
   sp_raise_method_name_error(sp_box_class((sp_Class){sg ? sp_sclass_id(cls) : cls}), name, string_name, msg);
 }
+SP_NORETURN void sp_raise_lookup_absent(sp_RbVal recv, const char *name, int string_name, const char *kind, const char *owner) {
+  const char *msg = sp_sprintf("undefined method '%s' for %s '%s'", name, kind, owner);
+  sp_raise_method_name_error(recv, name, string_name, msg);
+}
 /* Unlike a failed call, undef reports a frozen String as its name. */
 SP_NORETURN void sp_raise_undef_absent(sp_RbVal recv, const char *name, const char *kind, const char *owner) {
-  const char *msg = sp_sprintf("undefined method '%s' for %s '%s'", name, kind, owner);
-  sp_raise_method_name_error(recv, name, 1, msg);
+  sp_raise_lookup_absent(recv, name, 1, kind, owner);
 }
 /* Write the staged introspection values (receiver/key/value) into the carried
    exception, creating one when the raise had none (see sp_raise_cls). */
@@ -2225,21 +2228,22 @@ static void sp_handler_stacks_unwind(void) {
 /* Build the carried NameError/NoMethodError with #name recovered from the
    message's first quoted token (see sp_raise_cls, #2758). */
 static void *sp_exc_recover_named(const char *cls, const char *msg) {
-  char nb[128];
+  /* the name as a span of the message, of whatever length it has: a name
+     past a fixed buffer's size is still the name #name answers */
+  const char *np = NULL;
+  size_t n = 0;
   const char *q1 = strchr(msg, '\'');
   const char *q2 = q1 ? strchr(q1 + 1, '\'') : NULL;
-  if (q2 && q2 > q1 + 1 && (size_t)(q2 - q1) <= 128) {
-    size_t n = (size_t)(q2 - q1 - 1);
-    memcpy(nb, q1 + 1, n); nb[n] = 0;
+  if (q2 && q2 > q1 + 1) {
+    np = q1 + 1;
+    n = (size_t)(q2 - q1 - 1);
   }
   else if (strncmp(msg, "instance variable ", 18) == 0) {
     /* "instance variable @v not defined": the name is the unquoted token
        after the prefix, the ivar remove_instance_variable could not find */
-    const char *p = msg + 18;
-    size_t n = 0;
-    while (p[n] && p[n] != ' ' && n < 127) n++;
+    np = msg + 18;
+    while (np[n] && np[n] != ' ') n++;
     if (n == 0) return NULL;
-    memcpy(nb, p, n); nb[n] = 0;
   }
   else {
     /* "uninitialized constant NAME": the name is the unquoted trailing token,
@@ -2250,20 +2254,28 @@ static void *sp_exc_recover_named(const char *cls, const char *msg) {
     if (strncmp(msg, pfx, 23) == 0) p = msg + 23;
     else if (strncmp(msg, "private constant ", 17) == 0) p = msg + 17;
     else return NULL;
-    size_t n = 0;
     while (p[n] && (isalnum((unsigned char)p[n]) || p[n] == '_' || p[n] == ':')) n++;
     /* (of `Q::NAME` the last segment: the message names the scope too) */
     for (size_t i = n; i > 0; i--)
       if (p[i - 1] == ':') { p += i; n -= i; break; }
-    if (n > 127) n = 127;
     if (n == 0) return NULL;
-    memcpy(nb, p, n); nb[n] = 0;
+    np = p;
   }
   sp_Exception *e = sp_exc_new_impl(cls, msg, NULL, 1);   /* msg already heapified by sp_raise_cls */
   SP_GC_ROOT(e);
   /* (the program's interner, which its TU installs; one with no Symbol has
      none, and nothing there reads the name) */
-  if (sp_json_sym_intern_fn) e->xname = sp_box_sym(sp_json_sym_intern_fn(nb));
+  if (sp_json_sym_intern_fn) {
+    char stack_nb[128];
+    char *nb = stack_nb;
+    if (n >= sizeof stack_nb) {
+      nb = (char *)malloc(n + 1);
+      if (!nb) return e;
+    }
+    memcpy(nb, np, n); nb[n] = 0;
+    e->xname = sp_box_sym(sp_json_sym_intern_fn(nb));
+    if (nb != stack_nb) free(nb);
+  }
   return e;
 }
 /* CRuby's tail format "<message> (<ClassName>)", prefixed by the raising frame

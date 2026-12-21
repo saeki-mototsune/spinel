@@ -604,6 +604,9 @@ typedef struct {
      (register_attr_versions), whose calls the slot stands in for
      (cplan_sg_accessor) */
   unsigned char versioned, replaced, attr_version;
+  /* A visible accessor declaration keeps the attr call's own location
+     and parameters. Only aliases need the original declaration below. */
+  unsigned char accessor_decl;
   /* the method made of an accessor an alias names
      (alias_accessor_method): 1 + the node of the attr_* call that declares
      it, 0 for none */
@@ -931,7 +934,7 @@ static inline int scope_by_name_hidden(const Scope *s) {
    replaces: CRuby's Method of it has the accessor's parameter list (`_`
    for a writer's one), not the synthesized def's */
 static inline int scope_of_accessor(const Scope *s) {
-  return s->attr_version || s->accessor_of;
+  return s->attr_version || s->accessor_decl || s->accessor_of;
 }
 
 static inline TyKind scope_set_ret(Scope *s, TyKind t) {
@@ -1386,7 +1389,10 @@ typedef struct { char *mod; char *name; int offset; char *kind; } FfiReader; /* 
    method(:sym) / non-capturing lambda passed to an arg of this type becomes a
    compile-time trampoline that boxes the C args, calls the compiled method, and
    converts the result back. */
-typedef struct { char *mod; char *name; char **arg_specs; int nargs; char *ret_spec; int in_package; } FfiCallback;
+typedef struct { char *mod; char *name; char **arg_specs; int nargs; char *ret_spec; int in_package;
+                 int package_only;  /* `package_only: true` in a bundled package: C calls it back only inside the package's
+                                       own calls, so it does not refuse an offload declared outside the packages */
+} FfiCallback;
 typedef struct { char *name; char *spec; } FfiField;                 /* one ffi_struct member */
 typedef struct { char *mod; char *name; FfiField *fields; int nfields; } FfiStruct; /* ffi_struct */
 /* ffi_struct method dispatch (see ffi_struct_method, declared below Compiler). */
@@ -2520,6 +2526,7 @@ int comp_ternary_arms(const NodeTable *nt, int id, int *then_node, int *else_nod
    (`a = b = nil` seen from a's value)? Returns the terminal NilNode id or -1.
    Shared by analyze (write-type collection) and codegen (chain lowering). */
 int comp_nil_chain_bottom(const NodeTable *nt, int v);
+int comp_ivar_write_value(const NodeTable *nt, int id);
 int comp_scalar_literal_chain_bottom(const NodeTable *nt, int v);
 
 /* Scopes. */
@@ -2827,6 +2834,9 @@ int class_const_by_may_mixin_ahead(Compiler *c, int k, const char *nm, const cha
 /* ...that module's slot (its class in *mm, its key in *mk) where it is held as lv, the one the lookup without it
    finds, is: a read chooses between the two by the run (codegen_util.c); NULL for none */
 const LocalVar *const_may_mixin_ahead_slot(Compiler *c, int k, const char *nm, const LocalVar *lv, int *mm, const char **mk);
+/* K::NM where an included module ahead of NM's sure holder assigns NM under a condition: that module's slot, the
+   sure holder's in *sure (NULL for none such) */
+const LocalVar *const_flagged_mixin_pair(Compiler *c, int k, const char *nm, const LocalVar **sure);
 /* analyze_util.c: does class k or one above it reach the runtime's exception class nm (a module that includes
    Errno reaches Errno::ENOENT), its qualified name in out (when not NULL) */
 int class_reaches_runtime_exc_named(Compiler *c, int k, const char *nm, char *out, size_t on);
@@ -3593,6 +3603,7 @@ int comp_scope_may_run(Compiler *c, int s);
 int comp_scope_only_miscalled(const Compiler *c, int s);
 int comp_name_is_shadow_copy(Compiler *c, const char *name, int kind);
 const char *comp_super_name(Compiler *c, int parent, const Scope *s);
+const char *comp_def_ruby_name(const Compiler *c, int def_node);
 const char *comp_scope_def_name(Compiler *c, const Scope *s);
 int comp_scope_pf_clone(Compiler *c, const Scope *s);   /* the proc-form clone s runs, or -1 */
 int scope_written(Compiler *c, const Scope *s);   /* the C writes s out: reached, or a live proc-form clone (codegen_util.c) */
