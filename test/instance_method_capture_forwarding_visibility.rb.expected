@@ -1,0 +1,10 @@
+"bind argument must be an instance of B"
+:parent
+B
+:parent
+A
+B
+:child
+B
+B
+:parent

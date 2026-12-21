@@ -817,6 +817,13 @@ static sp_RbVal fx_yield_at(const FxBlock *b, int argc, sp_RbVal *argv, int stri
 static sp_RbVal fx_invoke_at(const FxMethod *m, const FxEntry *at, sp_RbVal self, int argc, sp_RbVal *argv,
                                const FxBlock *blk);
 
+/* Whether the builtin entry m answers to_h of a Data as Enumerable's: the choice
+   that its alias made, or else the one the class has now. */
+static int fx_alias_data_enum_to_h(const FxMethod *m, sp_RbVal self, const char *name) {
+  if (m->data_to_h) return m->data_to_h == FX_DATA_TO_H_ENUM;
+  return fx_data_enum_to_h(self, name);
+}
+
 static sp_RbVal fx_invoke(const FxMethod *m, sp_RbVal self, int argc, sp_RbVal *argv) {
   return fx_invoke_at(m, NULL, self, argc, argv, NULL);
 }
@@ -854,7 +861,7 @@ static sp_RbVal fx_invoke_at(const FxMethod *m, const FxEntry *at, sp_RbVal self
     if (self.tag == SP_TAG_CLASS && fx_class_core(NULL, self, name, argc, argv, blk, &out)) return out;
     /* after the methods of a Struct, a method of Enumerable under an
        alias, over the each of the object */
-    if (fx_is_fx_object(self) ? fx_record_core(self, name, argc, argv, blk, &out) ||
+    if (fx_is_fx_object(self) ? (!fx_alias_data_enum_to_h(m, self, name) && fx_record_core(self, name, argc, argv, blk, &out)) ||
                                     fx_enum_core(self, name, argc, argv, blk, &out) ||
                                     fx_object_core(self, name, argc, argv, &out)
                               : fx_builtin_call(self, name, argc, argv, blk, &out))
@@ -2275,7 +2282,7 @@ static sp_RbVal fx_super_call(FxFrame *f, const pm_node_t *n, const pm_arguments
        go over the each of the object */
     /* (a Data that includes Enumerable answers to_h from Enumerable, which comes before Data's own) */
     const FxClass *rk = fx_record_of(fx_class_of(f->self));
-    int data_enum_to_h = rk && rk->record == FX_REC_DATA && !strcmp(name, "to_h") && fx_is_a(f->self, fx_builtin("Enumerable"));
+    int data_enum_to_h = fx_data_enum_to_h(f->self, name);
     if (rk && !data_enum_to_h && (!fx_record_enum(name) || !strcmp(name, "select") || !strcmp(name, "filter")) &&
         fx_record_core(f->self, name, argc, argv, blk, &out))
       return out;
@@ -3189,26 +3196,14 @@ static int fx_str_interned(sp_RbVal v) {
   return hit == s;
 }
 
-/* Each part of the literal is a plain String: adjacent literals ("a" "b"),
-   with no `#{}`. */
-static int fx_lit_parts_plain(const pm_node_list_t *parts) {
-  for (size_t i = 0; i < parts->size; i++) {
-    const pm_node_t *p = parts->nodes[i];
-    if (PM_NODE_TYPE_P(p, PM_STRING_NODE)) continue;
-    if (!PM_NODE_TYPE_P(p, PM_INTERPOLATED_STRING_NODE)) return 0;
-    if (!fx_lit_parts_plain(&((const pm_interpolated_string_node_t *)p)->parts)) return 0;
-  }
-  return 1;
-}
-
-/* prism marks each plain literal: frozen by default or with
-   `# frozen_string_literal: true` at the top of the file, mutable with
-   `false` there. spinel freezes a literal of a file that says `false` too,
-   so the default does the same. --disable=frozen-string-literal leaves the
-   comment of the file to decide, as ruby does. A literal with a `#{}`
-   part has no mark, and is a new mutable String at each run. */
-static inline int fx_lit_frozen_p(const pm_node_t *n, pm_node_flags_t frozen, pm_node_flags_t mutable) {
-  return PM_NODE_FLAG_P(n, frozen) || (fx_frozen_literals && PM_NODE_FLAG_P(n, mutable));
+/* prism marks each plain literal frozen: by default (the option is on, and
+   a file with no comment gets the mark), or with `# frozen_string_literal:
+   true` at the top of the file. A file that says `false` leaves its
+   literals mutable, as CRuby does. --disable=frozen-string-literal leaves
+   the comment of the file to decide. A literal with a `#{}` part has no
+   mark, and is a new mutable String at each run. */
+static inline int fx_lit_frozen_p(const pm_node_t *n, pm_node_flags_t frozen) {
+  return PM_NODE_FLAG_P(n, frozen);
 }
 
 /* As CRuby does, a part that is not a String converts with to_s when it
@@ -4432,20 +4427,19 @@ static sp_RbVal fx_eval(FxFrame *f, const pm_node_t *n) {
     return sp_box_float(((const pm_float_node_t *)n)->value);
   case PM_STRING_NODE: {
     const pm_string_t *s = &((const pm_string_node_t *)n)->unescaped;
-    if (fx_lit_frozen_p(n, PM_STRING_FLAGS_FROZEN, PM_STRING_FLAGS_MUTABLE))
+    if (fx_lit_frozen_p(n, PM_STRING_FLAGS_FROZEN))
       return fx_frozen_literal(pm_string_source(s), pm_string_length(s));
     return fx_new_string(pm_string_source(s), pm_string_length(s));
   }
   case PM_INTERPOLATED_STRING_NODE: {
     const pm_node_list_t *parts = &((const pm_interpolated_string_node_t *)n)->parts;
     sp_RbVal v = fx_interpolate(f, parts);
-    /* adjacent plain literals ("a" "b") are one literal: the frozen
-       String of the joined text. A literal with a `#{}` is mutable, as in
-       the code of spinel, also when each `#{}` holds a plain literal
-       ("#{'a'}"): prism marks that one MUTABLE too, and CRuby freezes
-       "a" "#{'b'}", so the parts decide here. */
-    if (fx_lit_frozen_p(n, PM_INTERPOLATED_STRING_NODE_FLAGS_FROZEN, PM_INTERPOLATED_STRING_NODE_FLAGS_MUTABLE) &&
-        fx_lit_parts_plain(parts) && L.ctl == FX_CTL_NONE && fx_is_string(v)) {
+    /* adjacent literals ("a" "b") and "a" "#{'b'}" are one frozen String of
+       the joined text: prism sets the mark only when every part is a static
+       string. A `#{}` of another kind, or the mark of a file that says
+       `false`, leaves the literal mutable. */
+    if (fx_lit_frozen_p(n, PM_INTERPOLATED_STRING_NODE_FLAGS_FROZEN) &&
+        L.ctl == FX_CTL_NONE && fx_is_string(v)) {
       SP_GC_ROOT_RBVAL(v);
       const char *s = sp_rbval_string_bytes(v);
       return fx_frozen_literal((const uint8_t *)s, sp_str_byte_len(s));
@@ -4820,7 +4814,7 @@ static sp_RbVal fx_eval(FxFrame *f, const pm_node_t *n) {
     return fx_re_literal(f, n);
   case PM_SOURCE_FILE_NODE: {
     const pm_string_t *s = &((const pm_source_file_node_t *)n)->filepath;
-    if (fx_lit_frozen_p(n, PM_STRING_FLAGS_FROZEN, PM_STRING_FLAGS_MUTABLE))
+    if (fx_lit_frozen_p(n, PM_STRING_FLAGS_FROZEN))
       return fx_frozen_literal(pm_string_source(s), pm_string_length(s));
     return fx_new_string(pm_string_source(s), pm_string_length(s));
   }

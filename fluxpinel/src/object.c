@@ -134,6 +134,24 @@ static int fx_object_method_name(const char *name);
    keeps it private. */
 static int fx_builtin_module_has(const FxClass *k, sp_sym name);
 static FxEntry *fx_entry_up(const FxEntry *e);
+static FxClass *fx_builtin(const char *name);
+
+/* Whether mod is among the ancestors of k, and not only by a bare entry. */
+static int fx_class_includes_mod(const FxClass *k, const FxClass *mod) {
+  for (const FxEntry *e = k->chain; e; e = fx_entry_up(e))
+    if (e->mod == mod && !e->bare) return 1;
+  return 0;
+}
+
+/* The to_h that a builtin entry of name in k answers, as data_to_h records
+   it: Enumerable's when k is a Data that includes Enumerable now, Data's
+   when it does not yet; 0 for any other method. */
+static unsigned char fx_data_to_h_choice(const FxClass *k, int singleton, const char *name) {
+  const FxClass *rk = singleton ? NULL : fx_record_of(k);
+  if (!rk || rk->record != FX_REC_DATA || strcmp(name, "to_h")) return 0;
+  return fx_class_includes_mod(k, fx_builtin("Enumerable")) ? FX_DATA_TO_H_ENUM : FX_DATA_TO_H_DATA;
+}
+
 static void fx_alias(FxClass *k, int singleton, sp_sym to, sp_sym from) {
   FxMethod *m = singleton ? fx_find_smethod(k, from) : fx_find_method(k, from);
   FxMethod *c;
@@ -151,6 +169,9 @@ static void fx_alias(FxClass *k, int singleton, sp_sym to, sp_sym from) {
        private one of Kernel */
     for (const FxEntry *e = singleton ? NULL : k->chain; e && c->vis == FX_VIS_PRIVATE; e = fx_entry_up(e))
       if (!e->bare && fx_builtin_module_has(e->mod, from)) c->vis = FX_VIS_PUBLIC;
+    /* to_h of a Data answers Enumerable's when the class includes Enumerable
+       now, and Data's when it did not include it yet; the alias keeps that */
+    c->data_to_h = fx_data_to_h_choice(k, singleton, n);
   }
   c->name = to;
   c->orig = m && m->orig ? m->orig : from;
@@ -733,6 +754,87 @@ static FxClass *fx_class_value(sp_RbVal v) {
 
 static int fx_is_fx_object(sp_RbVal v) {
   return v.tag == SP_TAG_OBJ && v.cls_id >= FX_CLS_BASE && v.v.p;
+}
+
+/* X.try_convert(v), as CRuby's rb_check_convert_type makes it: v itself when
+   is holds it, else the answer of v's meth (to_hash, to_ary, to_regexp or
+   to_io), private ones included. A converter that the class lacks is asked
+   of a method_missing as CRuby's rb_check_funcall asks it: a
+   respond_to_missing? that answers false leaves it absent, and a
+   NoMethodError from the method_missing is absent too. nil for an absent
+   converter, and nil stays nil. Another answer is TypeError, which names
+   the class and the answer's class. */
+static FxMethod *fx_find_hook(sp_RbVal r, const char *hook);
+/* the IO that IO.try_convert takes: a File::Stat is an IO handle too */
+static int fx_is_io_conv(sp_RbVal v) {
+  return fx_is_io(v) && !sp_poly_io_is_stat(v);
+}
+
+static int fx_params_arity(const pm_parameters_node_t *ps, int lambda);
+/* respond_to?(name, include_all) gets both arguments, unless the method of the
+   program takes exactly one, as rb_check_funcall passes them. */
+static int fx_respond_to_two_args(const FxMethod *m) {
+  if (m->kind != FX_M_DEF || !m->def->parameters) return 1;
+  return fx_params_arity(m->def->parameters, 1) != 1;
+}
+
+static int fx_try_convert_missing(sp_RbVal v, const char *meth, sp_RbVal *out) {
+  if (!fx_find_hook(v, "method_missing")) return 0;
+  int explicit = 0;
+  FxMethod *rtm = fx_find_hook(v, "respond_to_missing?");
+  if (rtm) {
+    SP_GC_SAVE();
+    sp_RbVal args[2] = { sp_box_sym(sp_sym_intern(meth)), sp_box_bool(1) };
+    if (!sp_poly_truthy(fx_invoke(rtm, v, fx_respond_to_two_args(rtm) ? 2 : 1, args))) return 0;
+    explicit = 1;
+  }
+  SP_GC_ROOT_RBVAL(v);
+  if (explicit) {
+    *out = fx_send(v, meth, 0, NULL);
+    return 1;
+  }
+  const int depth = fx_fs()->depth;
+  FX_TRY_PUSH();
+  if (setjmp(sp_exc_stack[sp_exc_top - 1]) == 0) {
+    *out = fx_send(v, meth, 0, NULL);
+    sp_exc_top--;
+    return 1;
+  } else {
+    FX_TRY_LANDED(depth);
+    FxCaught c = fx_caught();
+    if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();
+    if (!sp_exc_cls_matches(c.cls, "NoMethodError")) fx_reraise(c);
+    return 0;
+  }
+}
+
+static sp_RbVal fx_try_convert_by(sp_RbVal v, const char *meth, const char *cls, int (*is)(sp_RbVal)) {
+  if (is(v)) return v;
+  SP_GC_ROOT_RBVAL(v);
+  sp_RbVal r;
+  FxMethod *rt = fx_find_hook(v, "respond_to?");
+  if (rt) {
+    SP_GC_SAVE();
+    sp_RbVal args[2] = { sp_box_sym(sp_sym_intern(meth)), sp_box_bool(1) };
+    if (!sp_poly_truthy(fx_invoke(rt, v, fx_respond_to_two_args(rt) ? 2 : 1, args))) return sp_box_nil();
+  }
+  if (fx_find_hook(v, meth)) {
+    r = fx_send(v, meth, 0, NULL);
+  } else if (!fx_try_convert_missing(v, meth, &r)) {
+    return sp_box_nil();
+  }
+  if (r.tag == SP_TAG_NIL || is(r)) return r;
+  sp_raise_cls("TypeError", sp_sprintf("can't convert %s to %s (%s#%s gives %s)", fx_class_of(v)->name, cls,
+                                       fx_class_of(v)->name, meth, sp_poly_class_name(r)));
+  return r;
+}
+
+/* X.try_convert(v): one argument, as CRuby checks it. */
+static int fx_try_convert_call(int argc, sp_RbVal *argv, const char *meth, const char *cls, int (*is)(sp_RbVal),
+                               sp_RbVal *out) {
+  if (argc != 1) sp_raise_cls("ArgumentError", sp_sprintf("wrong number of arguments (given %d, expected 1)", argc));
+  *out = fx_try_convert_by(argv[0], meth, cls, is);
+  return 1;
 }
 
 /* An object of the kernel of the host build: its class is a FxClass with
@@ -3309,6 +3411,16 @@ static int fx_vis_mask(const char *name) {
   return 0;
 }
 
+/* Whether Kernel is among the ancestors of k: a class has it through
+   Object, and a class of BasicObject has not. */
+static int fx_has_kernel(const FxClass *k) {
+  for (const FxClass *c = k; c; c = c->super)
+    if (c == L.object) return 1;
+  for (const FxEntry *e = fx_anc_first(k); e; e = fx_anc_next(e))
+    if (!strcmp(e->mod->name, "Kernel")) return 1;
+  return 0;
+}
+
 /* method_defined?(name, inherit = true) and its kin. A method of the
    program answers by its visibility. With no such method, a class of the
    program has the methods of Object and Kernel only; any other builtin
@@ -3333,13 +3445,20 @@ static int fx_method_defined(FxClass *k, int mask, sp_sym name, int inherit) {
        protected builtin methods */
     int d = k->native ? -1 : fx_rs_defined(k, n, inherit);
     if (d == 1) return (mask >> FX_VIS_PUBLIC) & 1;
-    if (d < 0 || (mask >> FX_VIS_PRIVATE) & 1)
-      fx_gap(sp_sprintf("%s.method_defined? of a builtin method", k->name));
+    if (d < 0) fx_gap(sp_sprintf("%s.method_defined? of a builtin method", k->name));
+    /* the private builtin methods of the class and its ancestors, which
+       the table has apart from the public ones, and those of Kernel and
+       BasicObject that a class inherits */
+    if (fx_rs_private_defined(k, n, inherit) || (inherit && !k->is_module && ((fx_kernel_private(n) && fx_has_kernel(k)) || fx_basic_private(n))))
+      return (mask >> FX_VIS_PRIVATE) & 1;
     return 0;
   }
   /* a method of Object or Kernel, which a class inherits and a module
      does not */
-  if (!inherit || k->is_module || !(fx_object_method_name(n) || fx_kernel_private(n))) return 0;
+  if (!inherit || k->is_module) return 0;
+  if (fx_basic_private(n)) return (mask >> FX_VIS_PRIVATE) & 1;
+  if (fx_rs_instance("BasicObject", n)) return (mask >> FX_VIS_PUBLIC) & 1;
+  if (!fx_has_kernel(k) || !(fx_object_method_name(n) || fx_kernel_private(n))) return 0;
   return (mask >> (fx_kernel_private(n) ? FX_VIS_PRIVATE : FX_VIS_PUBLIC)) & 1;
 }
 
@@ -3401,6 +3520,7 @@ static sp_RbVal fx_define_from_method(FxClass *k, int singleton, int vis, sp_sym
       sp_raise_cls("TypeError", sp_sprintf("bind argument must be a subclass of %s", bo->name));
     c = fx_method_new(FX_M_BUILTIN, name, NULL, 0, k);
     c->builtin = mv->name;
+    c->data_to_h = fx_data_to_h_choice(k, singleton, sp_sym_to_s(mv->name));
     c->vis = FX_VIS_PUBLIC;
   }
   c->name = name;
@@ -3448,11 +3568,16 @@ static const char *fx_not_module_msg(sp_RbVal v, const FxClass *m) {
    metaclass. */
 static FxClass *fx_extend_target(sp_RbVal obj) {
   FxClass *c = fx_class_value(obj);
-  if (c) return fx_meta_of(c);
+  if (c) {
+    if (c->frozen) fx_raise_frozen(obj);
+    return fx_meta_of(c);
+  }
   /* nil, true and false extend their own classes; an Integer, a Float and a
      Symbol have no singleton class */
   if (obj.tag == SP_TAG_NIL || obj.tag == SP_TAG_BOOL) return fx_class_of(obj);
   if (obj.tag != SP_TAG_OBJ || !obj.v.p) sp_raise_cls("TypeError", "can't define singleton");
+  if (fx_str_interned(obj)) sp_raise_cls("TypeError", "can't define singleton");
+  if (obj.cls_id == SP_BUILTIN_REGEX || sp_poly_frozen(obj)) fx_raise_frozen(obj);
   return fx_singleton_of(obj, 1);
 }
 
@@ -3492,6 +3617,25 @@ static int fx_singleton_core(sp_RbVal r, const char *name, int argc, sp_RbVal *a
     *out = fx_class_box(fx_singleton_of(r, 1));
     return 1;
   }
+  /* extend(M, ...): M among the ancestors of the singleton class, as an
+     include there, and the hook extended(obj) of M */
+  if (!strcmp(name, "extend")) {
+    if (argc == 0) fx_arity_error(0, 1, 0, 1);
+    SP_GC_ROOT_RBVAL(r);
+    for (int i = 0; i < argc; i++) {
+      FxClass *m = fx_class_value(argv[i]);
+      if (!m || !m->is_module)
+        sp_raise_cls("TypeError", fx_not_module_msg(argv[i], m));
+    }
+    for (int i = argc - 1; i >= 0; i--) {
+      FxClass *m = fx_class_value(argv[i]);
+      fx_extend_object(r, argv[i]);
+      FxMethod *hook = fx_table_get(&m->smethods, sp_sym_intern("extended"));
+      if (hook) fx_invoke(hook, argv[i], 1, &r);
+    }
+    *out = r;
+    return 1;
+  }
   if (r.tag != SP_TAG_OBJ || !r.v.p) return 0;
   if (argc <= 1 && !blk && !strcmp(name, "singleton_methods")) {
     int all = argc == 0 || sp_poly_truthy(argv[0]);
@@ -3514,25 +3658,6 @@ static int fx_singleton_core(sp_RbVal r, const char *name, int argc, sp_RbVal *a
   if (!strcmp(name, "define_singleton_method") && (argc == 1 || argc == 2)) {
     SP_GC_ROOT_RBVAL(r);
     *out = fx_define_proc_method(fx_singleton_of(r, 1), 0, FX_VIS_PUBLIC, argc, argv, blk);
-    return 1;
-  }
-  /* extend(M, ...): M among the ancestors of the singleton class, as an
-     include there, and the hook extended(obj) of M */
-  if (!strcmp(name, "extend") && argc >= 1 && !blk) {
-    SP_GC_ROOT_RBVAL(r);
-    FxClass *k = fx_singleton_of(r, 1);
-    for (int i = 0; i < argc; i++) {
-      FxClass *m = fx_class_value(argv[i]);
-      if (!m || !m->is_module)
-        sp_raise_cls("TypeError", fx_not_module_msg(argv[i], m));
-    }
-    for (int i = argc - 1; i >= 0; i--) {
-      FxClass *m = fx_class_value(argv[i]);
-      fx_extend_object(r, argv[i]);
-      FxMethod *hook = fx_table_get(&m->smethods, sp_sym_intern("extended"));
-      if (hook) fx_invoke(hook, argv[i], 1, &r);
-    }
-    *out = r;
     return 1;
   }
   return 0;
@@ -3827,6 +3952,7 @@ static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_
     return 1;
   }
   if (!strcmp(name, "include") || !strcmp(name, "extend") || !strcmp(name, "prepend")) {
+    if (argc == 0) fx_arity_error(0, 1, 0, 1);
     /* each argument is checked before the first hook runs */
     for (int i = 0; i < argc; i++) {
       FxClass *m = fx_class_value(argv[i]);
@@ -3993,7 +4119,7 @@ static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_
   int mask = fx_vis_mask(name);
   if (mask && name[strlen(name) - 1] == '?' && (argc == 1 || argc == 2)) {
     int inherit = argc == 1 || sp_poly_truthy(argv[1]);
-    *out = sp_box_bool(fx_method_defined(k, mask, sp_sym_intern(fx_name_arg(argv[0])), inherit));
+    *out = sp_box_bool(fx_method_defined(k, mask, fx_method_name_arg(argv[0], name), inherit));
     return 1;
   }
   if (mask && name[strlen(name) - 1] == 's' && argc <= 1) {
@@ -4153,8 +4279,10 @@ static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_
     if (m && name[0] == 'p' && m->vis != FX_VIS_PUBLIC)
       sp_raise_cls("NameError", sp_sprintf("method '%s' for %s '%s' is %s", mn, what, k->name,
                                            m->vis == FX_VIS_PRIVATE ? "private" : "protected"));
-    int kernel = k == L.object || !strcmp(k->name, "Kernel");
-    if (!m && fx_rs_defined(k, mn, 1) != 1 && !(kernel && name[0] != 'p' && fx_kernel_private(mn)))
+    int priv_ok = name[0] != 'p' &&
+                  ((!k->is_module && fx_basic_private(mn)) ||
+                   ((fx_class_inherits(k, L.object) || !strcmp(k->name, "Kernel")) && fx_kernel_private(mn)));
+    if (!m && (fx_undef_in(k, s, meta ? 1 : 0) || (fx_rs_defined(k, mn, 1) != 1 && !priv_ok)))
       sp_raise_cls("NameError", sp_sprintf("undefined method '%s' for %s '%s'", mn, what, k->name));
     *out = fx_method_value_make(sp_box_nil(), m, s, k, 1);
     return 1;

@@ -324,6 +324,10 @@ int ty_is_hash(TyKind t) {
     if (hash_tbl[i].kind == t) return 1;
   return 0;
 }
+int nil_logic_recv_lacks(TyKind t, const char *name) {
+  int op = name && (strcmp(name, "&") == 0 || strcmp(name, "|") == 0 || strcmp(name, "^") == 0);
+  return op && (t == TY_STRING || ty_is_hash(t) || (ty_is_array(t) && strcmp(name, "^") == 0));
+}
 TyKind ty_hash_of(TyKind key, TyKind val) {
   /* Select the Hash by Ruby type. The runtime keeps frozen String
      keys as bytes and stores String values as handles. */
@@ -835,6 +839,13 @@ int ty_recv_builtin_result(const char *name, int argc, TyKind arg0, TyKind arg1,
      confirmed empirically (--emit-types on a direct sample(random: r)):
      a KeywordHashNode literal's inferred type is a Hash kind, not TY_INT,
      so no AST-shape inspection is needed, unlike it first looked. */
+  /* String#<< answers its receiver, a String whatever it appends (an
+     Integer appends a codepoint): `x = (yield.instance_variable_get(:@s)
+     << "?")` on a site whose receiver is a String read out of a box */
+  if (!strcmp(name, "<<") && argc == 1 && recv == TY_STRING) {
+    *out = TY_STRING;
+    return 1;
+  }
   if (!strcmp(name, "sample") && argc == 1 && ty_recv_is_plain_array(recv)) {
     *out = ty_is_hash(arg0) ? ty_array_elem(recv) : recv; return 1;
   }
