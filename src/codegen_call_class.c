@@ -2065,39 +2065,17 @@ static int emit_const_get_call(Compiler *c, int id, Buf *b, int recv, int argc, 
           buf_puts(b, "))");
           return 1;
         }
-        /* (one an included module assigns under a condition, ahead of a holder up the ancestry that has it for sure:
-           the holder's where the module's is not assigned) */
-        const LocalVar *cg_sure = NULL, *cg_fl = cg_inherit && cgv && const_has_flag(cgv) && cg_mm < 0
-                                                ? const_flagged_mixin_pair(c, cg_rk, cg_qm, &cg_sure) : NULL;
-        if (cg_fl == cgv && cg_sure && !cgh.r.handle) {
-          buf_printf(b, "(cst_%s__set ? cst_%s : cst_%s)", cgv->name, cgv->name, cg_sure->name);
-          if (cg_guard) buf_puts(b, ")");
-          return 1;
+        if (!(cg_inherit && cgv && cg_mm < 0 && emit_const_get_mixin(c, id, cg_rk, cg_qm, cgv, b))) {
+          int flagged = const_has_flag(cgv);
+          if (flagged) {
+            const char *cgq = cg_rk >= 0 && !is_object_root(c->classes[cg_rk].name) ? class_ruby_name(c, cg_rk) : NULL;
+            buf_printf(b, "((cst_%s__set ? (void)0 : sp_raise_cls(\"NameError\", \"uninitialized constant %s%s%s\")), ",
+                       cg_key, cgq ? cgq : "", cgq ? "::" : "", cg_qm);
+          }
+          if (cgv && cgh.r.handle && !native_handle_wanted(c, id)) str_read_named_handle(b, "cst_", cg_key);
+          else buf_printf(b, "cst_%s", cg_key);
+          if (flagged) buf_puts(b, ")");
         }
-        if (const_has_flag(cgv)) {
-          /* a constant not assigned yet is a NameError, qualified by a named receiver as below */
-          const char *cgq = cg_rk >= 0 && !is_object_root(c->classes[cg_rk].name) ? class_ruby_name(c, cg_rk) : NULL;
-          buf_printf(b, "((cst_%s__set ? (void)0 : sp_raise_cls(\"NameError\", \"uninitialized constant %s%s%s\")), ",
-                     cg_key, cgq ? cgq : "", cgq ? "::" : "", cg_qm);
-        }
-        /* a constant holding the shared handle reads as a ConstantReadNode
-           of it does (emit_constant_expr): the String, or the handle where
-           the read is marked for it */
-        /* (an NM a superclass holds, behind an include that may not run whose module holds one too: the
-           module's where the run says the include ran) */
-        int amm = -1;
-        const char *amk = NULL;
-        if (cg_mm < 0 && cg_inherit && cgv && !const_has_flag(cgv) && const_may_mixin_ahead_slot(c, cg_rk, cg_qm, cgv, &amm, &amk)) {
-          Buf cref = {0};
-          buf_printf(&cref, "(sp_class_le((sp_Class){%d}, (sp_Class){%d}) ? cst_%s : cst_%s)", cg_rk, amm, amk, cg_key);
-          if (cgh.r.handle) emit_strbuf_node_read(c, id, cref.p, b);
-          else buf_puts(b, cref.p);
-          free(cref.p);
-        }
-        else if (cgv && cgh.r.handle && !native_handle_wanted(c, id))
-          str_read_named_handle(b, "cst_", cg_key);
-        else buf_printf(b, "cst_%s", cg_key);
-        if (const_has_flag(cgv)) buf_puts(b, ")");
         if (cg_guard) buf_puts(b, ")");
         if (cg_mg) buf_puts(b, ")");
         return 1;
@@ -3223,7 +3201,15 @@ int emit_call_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
             continue;
           }
           if (ffi_spec_is_str(spec)) {
-            if (at == TY_POLY) {
+            const char *bad = ty_is_array(at) || ty_is_hash(at) || ty_is_int_or_float(at) ? builtin_class_of_type(at) : NULL;
+            if (bad) {
+              /* An Array or a number is no C string: the ffi gem raises
+                 TypeError (in a branch the types say is dead, the value
+                 still has to be well-typed C) */
+              buf_puts(&call_buf, "((void)("); emit_expr_for_effect(c, argv[ai], &call_buf);
+              buf_printf(&call_buf, "), sp_raise_cls(\"TypeError\", \"no implicit conversion of %s into String\"), (const char *)0)", bad);
+            }
+            else if (at == TY_POLY) {
               /* a boxed String may be a shared handle (a mutable String boxed
                  as SP_BUILTIN_STRBUF), whose .v.s is the handle, not the
                  bytes; nil is FFI's NULL, anything else a TypeError (#5679) */
@@ -3750,7 +3736,7 @@ void struct_nil_fill_stmts(Compiler *c, int ci, int given, const char *obj, Buf 
   ClassInfo *k = &c->classes[ci];
   if (!k->is_struct) return;
   for (int m = given < 0 ? 0 : given; m < k->nmembers; m++) {
-    char mvn[300]; snprintf(mvn, sizeof mvn, "@%s", k->readers[m]);
+    char mvn[300]; snprintf(mvn, sizeof mvn, "%s", k->ivars[m]);   /* (a subclass of a Struct class has no readers of its own) */
     HolderRef mh;
     if (!holder_ivar_named(c, ci, mvn, IVS_INST | IVS_CLASS, &mh) || mh.r.kind != RK_OPT) continue;
     char set[160]; ivar_nilbit_set(c, ci, mh.idx, obj, set, sizeof set);
@@ -3872,7 +3858,7 @@ static void emit_ctor_dyn_arm_body(Compiler *c, int id, int ci, int initm, int n
     int mvi = -1;
     /* a generated member constructor takes the member's own slot type */
     if (gen_ctor || c->classes[ci].is_struct) {
-      char mvn[300]; snprintf(mvn, sizeof mvn, "@%s", c->classes[ci].readers[j]);
+      char mvn[300]; snprintf(mvn, sizeof mvn, "%s", c->classes[ci].ivars[j]);
       HolderRef mh;
       mvi = holder_ivar_named(c, ci, mvn, IVS_INST | IVS_CLASS, &mh) ? mh.idx : -1;
       if (mvi >= 0 && mh.r.as_ty != TY_UNKNOWN) {
@@ -3884,7 +3870,7 @@ static void emit_ctor_dyn_arm_body(Compiler *c, int id, int ci, int initm, int n
       char probe[420];
       snprintf(probe, sizeof probe,
                "sp_poly_hash_probe(_t%d, sp_box_sym(sp_sym_intern(\"%s\")), &_kwf)",
-               atmp[0], c->classes[ci].readers[j]);
+               atmp[0], c->classes[ci].ivars[j] + 1);
       buf_puts(&ab, "({ sp_bool _kwf; sp_RbVal _kwv = ");
       buf_puts(&ab, probe);
       buf_puts(&ab, "; (void)_kwf; ");
@@ -5243,8 +5229,13 @@ static int emit_cvar_reflection(Compiler *c, int id, Buf *b, const NodeTable *nt
                   : (aty2_k == NK_StringNode) ? nt_str(nt, argv[0], "content") : NULL;
   NodeKind rty2_k = nt_kind(nt, recv);
   int ccid = nt_is_const_ref_kind(rty2_k) ? const_node_class_index(c, recv) : -1;
+  /* (a class-tag arm's: a set, a get or a defined? reads what the run
+     declared before only where an ancestor's tables hold the name, below; a
+     variable no ancestor can hold is the class's own, set in it, and read
+     through the flag the run sets with it) */
+  int arm_set = (is_cvar_set_name(name) && argc == 2) || ((is_cvar_get_name(name) || is_cvar_defined_name(name)) && argc == 1);
   if (cvn && cvn[0] == '@' && cvn[1] == '@' && ccid < 0)
-    ccid = view_class_is(c, recv, ELAB_GAIN_CVARS);   /* a class-tag arm's */
+    ccid = view_class_is(c, recv, arm_set ? ELAB_READ_SETTLED : ELAB_GAIN_CVARS);
   /* a name written out that is no class variable name (`:"@@x-y"`, `:x`):
      CRuby's NameError when the call runs, its receiver the class and its
      name the text, valued as the call's dead tail (the name's C identifier
@@ -5263,6 +5254,7 @@ static int emit_cvar_reflection(Compiler *c, int id, Buf *b, const NodeTable *nt
   if (cvn && ccid >= 0) {
     int rcid = ccid;   /* the receiver, which the NameError names */
     ccid = comp_cvar_owner(c, ccid, cvn);
+    if (arm_set && ccid != rcid) view_class_is(c, recv, ELAB_GAIN_CVARS);
     HolderRef ch;
     int cvi = holder_cvar(c, ccid, cvn, &ch) ? ch.idx : -1;
     /* (a module the class only extends lends its variables to the copies of
@@ -7090,7 +7082,7 @@ int emit_call_class_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
                not the defining class: every arm makes the same call otherwise,
                and an inherited body would answer `name` as the wrong class for
                all but one of them (#4217). */
-            const char *lead9 = rarm9 ? (buf_puts(&cb9, rcls9), ", ") : emit_cmethod_self_cls_arg(c, kmi, k, rcls9, &cb9);
+            const char *lead9 = rarm9 ? emit_cmethod_class_value_arg(c, kmi, rcls9, &cb9) : emit_cmethod_self_cls_arg(c, kmi, k, rcls9, &cb9);
             /* Every candidate is a separate C function with its own parameter
                list, so the arm fills THAT list, by the binder a direct call
                to it uses. What the binding puts ahead of the call (a splat's
@@ -7965,27 +7957,42 @@ int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
      receiving class rides in (cmethod_takes_self_cls) resolve the name at run
      time rather than folding the defining class's. */
   /* bare `name` inside a class method body -> the class name */
-  if (argc == 0 && (recv < 0 ? is_class_name_name(name) :
-      (is_name_reader(name) &&
-       nt_kind(nt, recv) == NK_SelfNode &&
-       !nt_pass_flag(nt, recv, NT_PF_SCLASS_VALUE)))) {   /* a singleton class's is its own */
+  if (argc == 0 && call_is_cmethod_class_name(c, id)) {
     Scope *encl = comp_scope_of(c, id);
-    if (encl && encl->is_cmethod && encl->class_id >= 0 &&
-        cplan_cmethod_target(c, id, encl->class_id, name, 0) < 0) {
-      if (cmethod_takes_self_cls(c, encl))
-        buf_printf(b, "%s(%s)", comp_class_reader_fn(c, name, cplan_pinned_builtin(c, id)), cmethod_self_cls(c, encl));
-      else if (comp_class_anonymous(c, encl->class_id))
-        buf_printf(b, "%s((sp_Class){%d})", comp_class_reader_fn(c, name, cplan_pinned_builtin(c, id)), encl->class_id);
-      else {
-        /* the Ruby-visible name: the enclosing path, with any collision
-           qualification undone (`Brainfuck__Array` is `Brainfuck::Array`) */
-        const char *qn9 = class_ruby_name(c, encl->class_id);
-        buf_printf(b, "SPL(\"%s%s\")", qn9 ? qn9 : c->classes[encl->class_id].name, comp_class_inspect_suffix(c, encl->class_id, name));
-      }
-      return 1;
+    if (cmethod_takes_self_cls(c, encl))
+      buf_printf(b, "%s(%s)", comp_class_reader_fn(c, name, cplan_pinned_builtin(c, id)), cmethod_self_cls(c, encl));
+    else if (comp_class_anonymous(c, encl->class_id))
+      buf_printf(b, "%s((sp_Class){%d})", comp_class_reader_fn(c, name, cplan_pinned_builtin(c, id)), encl->class_id);
+    else {
+      /* the Ruby-visible name: the enclosing path, with any collision
+         qualification undone (`Brainfuck__Array` is `Brainfuck::Array`) */
+      const char *qn9 = class_ruby_name(c, encl->class_id);
+      buf_printf(b, "SPL(\"%s%s\")", qn9 ? qn9 : c->classes[encl->class_id].name, comp_class_inspect_suffix(c, encl->class_id, name));
     }
+    return 1;
   }
   return 0;
+}
+
+/* `name`, or self.name / self.to_s / self.inspect, in a class method body
+   with no class method of that name: codegen answers the class's name as
+   bytes (sp_class_name_or_nil, or a literal), never a String handle, even
+   where the plan took the call for a dispatch over the program's own
+   instance methods of that name (an implicit self typed as a boxed value). */
+int call_is_cmethod_class_name(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  if (id < 0 || nt_kind(nt, id) != NK_CallNode) return 0;
+  const char *name = nt_str(nt, id, "name");
+  int recv = nt_ref(nt, id, "receiver"), argc = 0;
+  call_args(nt, id, &argc);
+  if (!name || argc != 0) return 0;
+  if (recv < 0 ? !is_class_name_name(name) :
+      !(is_name_reader(name) && nt_kind(nt, recv) == NK_SelfNode &&
+        !nt_pass_flag(nt, recv, NT_PF_SCLASS_VALUE)))   /* a singleton class's is its own */
+    return 0;
+  Scope *encl = comp_scope_of(c, id);
+  return encl && encl->is_cmethod && encl->class_id >= 0 &&
+         cplan_cmethod_target(c, id, encl->class_id, name, 0) < 0;
 }
 
 static int emit_root_reopen_call_plain(Compiler *c, int id, Buf *b, const NodeTable *nt, int recv, int ci, int mi);

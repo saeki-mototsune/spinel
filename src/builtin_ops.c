@@ -401,7 +401,7 @@ static const BuiltinOp bop_rows[] = {
   { BOP_KERNEL, "__singleton_alias_missing", 3, 3, BF_NONE, TY_VOID, BOPE_TEMPLATE,
     "sp_raise_singleton_alias_absent($i0, $s1, $s2)", 0, 0, BOPF_INTERNAL | BOPF_DIVERGES },
   { BOP_KERNEL, "__remove_missing", 5, 5, BF_NONE, TY_VOID, BOPE_TEMPLATE,
-    "sp_raise_remove_absent($i0, $i1, $s2, $s3, $i4)", 0, 0, BOPF_INTERNAL | BOPF_DIVERGES },
+    "sp_raise_remove_absent($i0, $i1, $s2, $s3, !$i4)", 0, 0, BOPF_INTERNAL | BOPF_DIVERGES },
   { BOP_KERNEL, "__undef_missing", 4, 4, BF_NONE, TY_VOID, BOPE_TEMPLATE,
     "sp_raise_undef_absent($b0, $s1, $s2, $s3)", 0, 0, BOPF_INTERNAL | BOPF_DIVERGES },
   { BOP_KERNEL, "__env_to_h",  0, 0, BF_NONE, TY_STR_STR_HASH, BOPE_TEMPLATE, "sp_env_to_h()", 0, 0, BOPF_INTERNAL },  /* the desugared ENV snapshot (#2742) */
@@ -1528,8 +1528,8 @@ static const BuiltinOp bop_rows[] = {
   { TY_FLOAT_RANGE, "eql?",         1,   1, BF_ANY,  TY_BOOL,        BOPE_TEMPLATE, "((void)($e0), 0)", 0 },
   { TY_FLOAT_RANGE, "to_s",         0,   0, BF_ANY,  TY_STRING,      BOPE_TEMPLATE, "({ sp_FloatRange _t$T = $r; sp_frange_inspect(_t$T); })", 0 },
   { TY_FLOAT_RANGE, "inspect",      0,   0, BF_ANY,  TY_STRING,      BOPE_TEMPLATE, "({ sp_FloatRange _t$T = $r; sp_frange_inspect(_t$T); })", 0 },
-  { TY_FLOAT_RANGE, "step",         1,   1, BF_NONE, TY_FLOAT_ARRAY, BOPE_TEMPLATE, "({ sp_FloatRange _t$T = $r; sp_FloatArray_from_step(_t$T.first, _t$T.last, $f0, _t$T.excl); })", 0 },
-  { TY_FLOAT_RANGE, "step",         0,   0, BF_NONE, TY_FLOAT_ARRAY, BOPE_TEMPLATE, "({ sp_FloatRange _t$T = $r; sp_FloatArray_from_step(_t$T.first, _t$T.last, SP_FLT(1.0), _t$T.excl); })", 0 },  /* no argument: a step of 1 */
+  { TY_FLOAT_RANGE, "step",         1,   1, BF_NONE, TY_FLOAT_ARRAY, BOPE_TEMPLATE, "({ sp_FloatRange _t$T = $r; sp_float _st$T = $f0; sp_range_step_beg_chk(_t$T.omitted & SP_FRANGE_NO_BEGIN, 1); sp_FloatArray_from_step(_t$T.first, _t$T.last, _st$T, _t$T.excl); })", 0 },
+  { TY_FLOAT_RANGE, "step",         0,   0, BF_NONE, TY_FLOAT_ARRAY, BOPE_TEMPLATE, "({ sp_FloatRange _t$T = $r; sp_float _st$T = SP_FLT(1.0); sp_range_step_beg_chk(_t$T.omitted & SP_FRANGE_NO_BEGIN, 1); sp_FloatArray_from_step(_t$T.first, _t$T.last, _st$T, _t$T.excl); })", 0 },  /* no argument: a step of 1 */
   { TY_FLOAT_RANGE, "class",        0,   0, BF_ANY,  TY_CLASS,       BOPE_CLASS_VALUE, "Range" },
   { TY_FLOAT_RANGE, "frozen?",      0,   0, BF_ANY,  TY_BOOL,        BOPE_TEMPLATE, "!($r).unfrozen", 0, 0, 0, 1 },
   { TY_FLOAT_RANGE, "freeze",       0,   0, BF_ANY,  TY_FLOAT_RANGE, BOPE_RANGE_FREEZE, NULL, 0, 0, 0, 1 },
@@ -2749,8 +2749,8 @@ static const BuiltinOp bop_rows[] = {
   { TY_STRING, "to_c",            0,   0, BF_ANY,      TY_COMPLEX,    BOPE_TEMPLATE, "sp_str_to_c($r)", 0 },
   /* intern and to_sym: sp_sym_intern_n reads a NULL name, so a nil receiver
      raises ahead of it under the name as written (sp_nil_recv_named) */
-  { TY_STRING, "intern",          1, 127, BF_ANY,      TY_UNKNOWN,    BOPE_TEMPLATE, "({ const char *_t$t = sp_nil_recv_named($r, \"intern\"); sp_sym_intern_n(_t$t, sp_str_byte_len(_t$t)); })", 0, 0, BOPF_WALKS_RECV },
-  { TY_STRING, "intern",          0,   0, BF_ANY,      TY_SYMBOL,     BOPE_TEMPLATE, "({ const char *_t$t = sp_nil_recv_named($r, \"intern\"); sp_sym_intern_n(_t$t, sp_str_byte_len(_t$t)); })", 0, 0, BOPF_WALKS_RECV },
+  { TY_STRING, "intern",          1, 127, BF_ANY,      TY_UNKNOWN,    BOPE_TEMPLATE, "({ const char *_t$t = sp_str_sym_name_chk(sp_nil_recv_named($r, \"intern\")); sp_sym_intern_n(_t$t, sp_str_byte_len(_t$t)); })", 0, 0, BOPF_WALKS_RECV },
+  { TY_STRING, "intern",          0,   0, BF_ANY,      TY_SYMBOL,     BOPE_TEMPLATE, "({ const char *_t$t = sp_str_sym_name_chk(sp_nil_recv_named($r, \"intern\")); sp_sym_intern_n(_t$t, sp_str_byte_len(_t$t)); })", 0, 0, BOPF_WALKS_RECV },
   /* the iterators: blockless with no argument an Enumerator; with a block
      they iterate and answer the receiver */
   { TY_STRING, "each_char",       0,   0, BF_NONE,     TY_ENUMERATOR, BOPE_NONE, NULL, 0, 0, BOPF_WALKS_RECV },
@@ -2776,7 +2776,7 @@ static const BuiltinOp bop_rows[] = {
   { TY_STRING, "sub",             2,   2, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "sp_str_replace_hash_values($r, $e0, sp_box_obj($e1, SP_BUILTIN_STR_POLY_HASH), 0)", 0, BOP_K(TY_STR_POLY_HASH), BOPF_WALKS_RECV },
   { TY_STRING, "sub",             2,   2, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "sp_str_replace_hash_values($r, $e0, sp_box_obj($e1, SP_BUILTIN_STR_INT_HASH), 0)", 0, BOP_K(TY_STR_INT_HASH), BOPF_WALKS_RECV },
   /* (a replacement only the run types: a Hash's value for the match, or a String, sp_str_sub_v) */
-  { TY_STRING, "sub",             2,   2, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "sp_str_sub_v($r, $s0, $b1, 1)", BOP_K(TY_STRING), BOP_K(TY_POLY), BOPF_WALKS_RECV },
+  { TY_STRING, "sub",             2,   2, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "sp_str_sub_v($r, $s0, $b1, 1)", BOP_K(TY_STRING), BOP_K(TY_POLY) | BOP_K(TY_SYM_POLY_HASH) | BOP_K(TY_INT_INT_HASH) | BOP_K(TY_INT_STR_HASH) | BOP_K(TY_POLY_POLY_HASH), BOPF_WALKS_RECV },
   { TY_STRING, "sub",             2,   2, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "sp_str_sub($r, $s0, $s1)", 0, 0, BOPF_WALKS_RECV },
   { TY_STRING, "sub",             0, 127, BF_ANY,      TY_STRING,     BOPE_NONE, NULL, 0, 0, BOPF_WALKS_RECV },
   { TY_STRING, "center",          1,   1, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "sp_str_center($r, $i0)", 0 },
@@ -2789,7 +2789,7 @@ static const BuiltinOp bop_rows[] = {
   { TY_STRING, "rjust",           2,   2, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "sp_str_rjust2($r, $i0, $s1)", 0 },
   { TY_STRING, "rjust",           0, 127, BF_ANY,      TY_STRING,     BOPE_NONE },
   { TY_STRING, "*",               0, 127, BF_ANY,      TY_STRING,     BOPE_NONE },
-  { TY_STRING, "to_sym",          0, 127, BF_ANY,      TY_SYMBOL,     BOPE_TEMPLATE, "({ const char *_t$t = sp_nil_recv_named($r, \"to_sym\"); sp_sym_intern_n(_t$t, sp_str_byte_len(_t$t)); })", 0, 0, BOPF_WALKS_RECV },  /* as intern */
+  { TY_STRING, "to_sym",          0, 127, BF_ANY,      TY_SYMBOL,     BOPE_TEMPLATE, "({ const char *_t$t = sp_str_sym_name_chk(sp_nil_recv_named($r, \"to_sym\")); sp_sym_intern_n(_t$t, sp_str_byte_len(_t$t)); })", 0, 0, BOPF_WALKS_RECV },  /* as intern */
   { TY_STRING, "to_s",            0, 127, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "({ const char *_t$t = $r; _t$t ? _t$t : sp_str_frozen_empty; })", 0, 0, BOPF_SELF_EXACT | BOPF_BOXED },
   { TY_STRING, "to_str",          0, 127, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "({ const char *_t$t = $r; if (!_t$t) sp_nil_recv(\"to_str\"); _t$t; })", 0, 0, BOPF_SELF_EXACT },
   { TY_STRING, "empty?",          0, 127, BF_ANY,      TY_BOOL,       BOPE_TEMPLATE, "sp_str_empty_p($r)", 0, 0, BOPF_NO_RAISE },
@@ -2812,7 +2812,7 @@ static const BuiltinOp bop_rows[] = {
   { TY_STRING, "gsub",            2,   2, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "sp_str_gsub_str_str_hash($r, $e0, $e1)", 0, BOP_K(TY_STR_STR_HASH), BOPF_WALKS_RECV },
   { TY_STRING, "gsub",            2,   2, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "sp_str_replace_hash_values($r, $e0, sp_box_obj($e1, SP_BUILTIN_STR_POLY_HASH), 1)", 0, BOP_K(TY_STR_POLY_HASH), BOPF_WALKS_RECV },
   { TY_STRING, "gsub",            2,   2, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "sp_str_replace_hash_values($r, $e0, sp_box_obj($e1, SP_BUILTIN_STR_INT_HASH), 1)", 0, BOP_K(TY_STR_INT_HASH), BOPF_WALKS_RECV },
-  { TY_STRING, "gsub",            2,   2, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "sp_str_sub_v($r, $s0, $b1, 0)", BOP_K(TY_STRING), BOP_K(TY_POLY), BOPF_WALKS_RECV },
+  { TY_STRING, "gsub",            2,   2, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "sp_str_sub_v($r, $s0, $b1, 0)", BOP_K(TY_STRING), BOP_K(TY_POLY) | BOP_K(TY_SYM_POLY_HASH) | BOP_K(TY_INT_INT_HASH) | BOP_K(TY_INT_STR_HASH) | BOP_K(TY_POLY_POLY_HASH), BOPF_WALKS_RECV },
   { TY_STRING, "gsub",            2,   2, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "sp_str_gsub($r, $s0, $s1)", 0, 0, BOPF_WALKS_RECV },
   { TY_STRING, "inspect",         0, 127, BF_ANY,      TY_STRING,     BOPE_TEMPLATE, "({ const char *_t$t = $r; _t$t ? sp_str_inspect(_t$t) : SPL(\"nil\"); })", 0, 0, BOPF_BOXED | BOPF_WALKS_RECV },
   /* String: the methods no row above has, so that each has a row with its
@@ -2850,7 +2850,7 @@ static const BuiltinOp bop_rows[] = {
   { TY_STRING, "unicode_normalized?", 0,   1, BF_ANY,      TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_WALKS_RECV },
   { TY_STRING, "each_line",           0,   2, BF_REQUIRED, TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_SELF | BOPF_KEYWORDS | BOPF_WALKS_RECV },  /* the walks answer the receiver */
   { TY_STRING, "each_grapheme_cluster", 0,   0, BF_REQUIRED, TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_SELF | BOPF_WALKS_RECV },
-  { TY_STRING, "each_codepoint",      0,   0, BF_REQUIRED, TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_SELF | BOPF_WALKS_RECV },
+  { TY_STRING, "each_codepoint",      0,   0, BF_REQUIRED, TY_STRING,     BOPE_NONE, NULL, 0, 0, BOPF_SELF | BOPF_WALKS_RECV },
   { TY_STRING, "grapheme_clusters",   0,   0, BF_REQUIRED, TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_SELF | BOPF_WALKS_RECV },
   { TY_STRING, "each_line",           0,   1, BF_NONE,     TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_KEYWORDS | BOPF_WALKS_RECV },  /* blockless: an Enumerator */
   { TY_STRING, "each_grapheme_cluster", 0,   0, BF_NONE,     TY_UNKNOWN,    BOPE_NONE, NULL, 0, 0, BOPF_WALKS_RECV },
@@ -3539,6 +3539,21 @@ static int bop_sort_cmp(const void *a, const void *b) {
   return i - j;
 }
 
+int bop_is_zero_template(const BuiltinOp *row, int *uses_handle_out) {
+  if (!row || row->emit != BOPE_TEMPLATE || !row->arg || row->argc_min != 0) return 0;
+  int uses_r = 0, uses_S = 0;
+  for (const char *p = row->arg; *p; p++) {
+    if (*p != '$') continue;
+    if (p[1] == 'r') { uses_r++; p++; }
+    else if (p[1] == 'S') { uses_S++; p++; }
+    else return 0;
+  }
+  if ((uses_r == 0) == (uses_S == 0)) return 0;
+  if (uses_S && (row->recv != TY_STRING || uses_S > 1)) return 0;
+  if (uses_handle_out) *uses_handle_out = (uses_S > 0);
+  return 1;
+}
+
 #ifndef NDEBUG
 /* Two emitting rows of one name in different stages must never both fit a
    call: each would emit it at its own place in the chain, and which one ran
@@ -3561,6 +3576,31 @@ static void bop_check_stages(void) {
     }
   }
 }
+
+/* Verify every BOPE_TEMPLATE row has non-NULL text, uses only placeholders
+   implemented by emit_op_template(), never mixes $r and $S, and restricts $S
+   to TY_STRING rows. */
+static void bop_check_templates(void) {
+  for (int i = 0; i < BOP_NROWS; i++) {
+    const BuiltinOp *r = &bop_rows[i];
+    if (r->emit != BOPE_TEMPLATE) continue;
+    assert(r->arg != NULL);
+    int uses_r = 0, uses_S = 0;
+    for (const char *p = r->arg; *p; p++) {
+      if (*p != '$') continue;
+      char c1 = p[1];
+      assert(c1 != '\0');
+      if (c1 == 'r') { uses_r++; p++; }
+      else if (c1 == 'S') { uses_S++; p++; }
+      else if (strchr("NhgCHAYO<>[]KTRtuvwxyz", c1)) { p++; }
+      else if (strchr("ebfFikcoqsj", c1) && p[2] >= '0' && p[2] <= '9') { p += 2; }
+      else { assert(!"unknown BOPE_TEMPLATE placeholder"); }
+    }
+    assert(!(uses_r && uses_S));
+    assert(!uses_S || r->recv == TY_STRING);
+    (void)uses_r; (void)uses_S;
+  }
+}
 #endif
 
 static void bop_build_index(void) {
@@ -3568,6 +3608,7 @@ static void bop_build_index(void) {
   qsort(bop_index, BOP_NROWS, sizeof bop_index[0], bop_sort_cmp);
 #ifndef NDEBUG
   bop_check_stages();
+  bop_check_templates();
 #endif
   size_t cap = 16;
   while (cap < (size_t)BOP_NROWS * 4) cap <<= 1;
@@ -4205,7 +4246,7 @@ int bop_covers(TyKind rt) {
   return lo < BOP_NROWS && bop_rows[bop_index[lo]].recv == rt;
 }
 
-/* ---- What a builtin call does with the Strings it is handed (#6765) ---- */
+/* ---- Which values a builtin call answers and keeps (#6765) ---- */
 
 typedef struct { TyKind fam; const char *name; unsigned char share, generated; } BopShareRow;
 

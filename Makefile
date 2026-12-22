@@ -1326,6 +1326,8 @@ infer-test-1: $(SPINEL) $(SP_RT_LIB)
 	  awk "/^struct sp_$${cls}_s \\{/,/^\\}/" "$$tmp/gpr.c" | grep -Fq 'sp_StrStrHash * iv_headers;' || { echo "infer-test: FAIL (a pending getter receiver widened $$cls headers)"; ok=0; }; \
 	done; \
 	else echo "infer-test: getter_pending_receiver skipped (no rbs parser)"; fi; \
+	$(SPINEL) test/proc_form_unrun_block_param_read_in_place.rb -c --no-line-map -o "$$tmp/pfu.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (proc_form_unrun_block_param_read_in_place: -c)"; ok=0; }; \
+	! grep -q '_pf(' "$$tmp/pfu.c" || { echo "infer-test: FAIL (a yielding method whose &blk only a block run in place reads got a proc form no call runs, its parameters boxed)"; ok=0; }; \
 	$(SPINEL) test/getter_pending_receiver_fallback.rb -c --no-line-map -o "$$tmp/gpf.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (getter_pending_receiver_fallback: -c)"; ok=0; }; \
 	awk '/^struct sp_Ring_s \{/,/^\}/' "$$tmp/gpf.c" | grep -Fq 'sp_PolyPolyHash * iv_data;' || { echo "infer-test: FAIL (an unknown getter receiver lost its conservative write)"; ok=0; }; \
 	$(SPINEL) test/getter_boxed_receiver_owners.rb -c --no-line-map -o "$$tmp/gbo.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (getter_boxed_receiver_owners: -c)"; ok=0; }; \
@@ -1334,6 +1336,10 @@ infer-test-1: $(SPINEL) $(SP_RT_LIB)
 	[ "$$(awk '/^struct sp_Bag_s \{/,/^\}/' "$$tmp/afs.c" | grep -c 'sp_IntArray \* iv_[a-g];')" = 7 ] || { echo "infer-test: FAIL (an empty [] a helper only pushes into lost the helper's element kind)"; ok=0; }; \
 	$(SPINEL) test/obj_array_reduce_narrows.rb -c --no-line-map -o "$$tmp/oar.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (compile obj_array_reduce_narrows)"; exit 1; }; \
 	awk '/^struct sp_Bin_s \{/,/^\}/' "$$tmp/oar.c" | grep -Fq 'sp_PtrArray * iv_cells;' || { echo "infer-test: FAIL (a reduce or an inject over an Array of one class kept it boxed)"; ok=0; }; \
+	$(SPINEL) test/dynamic_new_unreached_initialize.rb -c --no-line-map -o "$$tmp/dnu.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (dynamic_new_unreached_initialize: -c)"; ok=0; }; \
+	awk '/^struct sp_Holder_s \{/,/^\}/' "$$tmp/dnu.c" | grep -Fq 'sp_Base * iv_model;' || { echo "infer-test: FAIL (a new on an unpinned receiver bound the initialize of a class it cannot reach)"; ok=0; }; \
+	$(SPINEL) test/dynamic_new_unreached_initialize_any.rb -c --no-line-map -o "$$tmp/dna.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (dynamic_new_unreached_initialize_any: -c)"; ok=0; }; \
+	awk '/^struct sp_Holder_s \{/,/^\}/' "$$tmp/dna.c" | grep -Fq 'sp_Base * iv_model;' || { echo "infer-test: FAIL (a new on a receiver the walk knows nothing of bound the initialize of a class it cannot reach)"; ok=0; }; \
 	$(SPINEL) test/obj_array_concat_operands.rb -c --no-line-map -o "$$tmp/oacat.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (obj_array_concat_operands: -c)"; ok=0; }; \
 	[ "$$(grep -E -o -w 'sp_PtrArray \*( ?volatile)? *lv_c[a-z]' "$$tmp/oacat.c" | sed 's/.*[ *]//' | LC_ALL=C sort -u | tr '\n' ' ')" = "lv_ca lv_cl " ] && grep -Fq 'sp_int sp_total(sp_PtrArray * lv_a)' "$$tmp/oacat.c" && awk '/^struct sp_Bag_s \{/,/^\}/' "$$tmp/oacat.c" | grep -Fq 'sp_PolyArray * iv_items;' || { echo "infer-test: FAIL (a concat whose value is thrown away kept the receiver boxed for a returned Array or a literal of one class, or one of another class, an empty [] or a concat whose value is read was narrowed)"; ok=0; }; \
 	$(SPINEL) test/obj_array_tail_dropped.rb -c --no-line-map -o "$$tmp/oatd.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (obj_array_tail_dropped: -c)"; ok=0; }; \
@@ -2431,6 +2437,17 @@ infer-test-3: $(SPINEL) $(SP_RT_LIB)
 	$(SPINEL) test/inline_rbs_table_row_moved.rb -c --no-line-map -o "$$tmp/trm.c" 2> "$$tmp/trm.err" >/dev/null || { echo "infer-test: FAIL (compile inline_rbs_table_row_moved)"; cat "$$tmp/trm.err"; ok=0; }; \
 	! grep -q 'not applied' "$$tmp/trm.err" && grep -q 'sp_PtrArray \* iv_cols;' "$$tmp/trm.c" && grep -q 'sp_PtrArray \* iv_rows;' "$$tmp/trm.c" || { echo "infer-test: FAIL (a row moved within its declared table, or an insert or unshift into it, boxed the table)"; cat "$$tmp/trm.err"; ok=0; }; \
 	else echo "infer-test: inline_rbs_table_row_moved skipped (no rbs parser)"; fi; \
+	if [ -f "$(RBS_INC)/rbs/parser.h" ]; then \
+	$(SPINEL) test/inline_rbs_class_union_join.rb -c --no-line-map -o "$$tmp/cuj.c" 2> "$$tmp/cuj.err" >/dev/null || { echo "infer-test: FAIL (compile inline_rbs_class_union_join)"; cat "$$tmp/cuj.err"; ok=0; }; \
+	for cls in Holder Keeper Aliased; do \
+	  awk "/^struct sp_$${cls}_s \\{/,/^\\}/" "$$tmp/cuj.c" | grep -Fq 'sp_Base * iv_model;' || { echo "infer-test: FAIL (a field declared as a union of classes under one base stayed boxed in $$cls)"; ok=0; }; \
+	done; \
+	grep -Fq 'sp_int sp_score(sp_Base * lv_m)' "$$tmp/cuj.c" && grep -Fq 'sp_Base * sp_pick(sp_int lv_i)' "$$tmp/cuj.c" || { echo "infer-test: FAIL (a parameter or a return declared as a union of classes under one base stayed boxed)"; ok=0; }; \
+	for cls in Pair Mixed; do \
+	  awk "/^struct sp_$${cls}_s \\{/,/^\\}/" "$$tmp/cuj.c" | grep -Fq 'sp_RbVal iv_x;' || { echo "infer-test: FAIL (a field declared as a union of unrelated classes or with a builtin was not boxed in $$cls)"; ok=0; }; \
+	done; \
+	! grep -q 'not applied' "$$tmp/cuj.err" || { echo "infer-test: FAIL (a union of classes was reported as not applied)"; cat "$$tmp/cuj.err"; ok=0; }; \
+	else echo "infer-test: inline_rbs_class_union_join skipped (no rbs parser)"; fi; \
 	$(SPINEL) test/nested_table_insert_unshift.rb -c --no-line-map -o "$$tmp/tiu.c" >/dev/null 2>"$$tmp/tiu.err" || { echo "infer-test: FAIL (compile nested_table_insert_unshift)"; ok=0; }; \
 	! grep -q 'did not converge' "$$tmp/tiu.err" || { echo "infer-test: FAIL (a block parameter the first round narrowed as a plain local kept its pin, and the walk's boxed element unpinned it every round: the fixpoint ran to its cap)"; ok=0; }; \
 	[ "$$(grep -c 'sp_PtrArray_insert_n(' "$$tmp/tiu.c")" -ge 6 ] && ! grep -q 'sp_PolyArray_insert' "$$tmp/tiu.c" || { echo "infer-test: FAIL (insert or unshift boxed a table of rows or an object array)"; ok=0; }; \
