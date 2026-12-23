@@ -33,3 +33,17 @@ Sym.instrument({ other: 2.5 })
 Str.publish({ "a" => 1, b: "x" })
 Str.instrument
 Str.instrument({ "other" => nil })
+
+# the same between methods of the top level, called bare
+def record(payload = {})
+  payload[:a] = 1
+  payload[:b] = "s"
+  sink(payload)
+end
+
+def sink(h)
+  puts h.size, h[:a].inspect, h[:b].inspect
+end
+
+record
+sink({ "k" => 1, :z => "z" })
