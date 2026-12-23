@@ -31,8 +31,10 @@ name: Docker image
 # that release tag and overwrites its image (for a tag pushed before this
 # workflow built tags, or whose image came from the wrong build); the
 # workflow file used is the one on the branch dispatched from, so this works
-# for old tags too. Without it, it builds the branch dispatched on, as a push
-# would; only a default-branch build moves `latest`.
+# for old tags too, and for a tag brought over from upstream, which has no
+# Dockerfile (nor this workflow, so pushing it starts nothing). Without the
+# input, it builds the branch dispatched on, as a push would; only a
+# default-branch build moves `latest`.
 
 on:
   push:
@@ -147,6 +149,18 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ needs.version.outputs.sha }}
+
+      # A tag brought over from upstream has no Dockerfile or .dockerignore:
+      # both exist only in this repository. Take the ones it lacks from the
+      # commit this workflow runs from; a tag that has its own keeps them.
+      - name: Supply the Dockerfile to a tag without one
+        run: |
+          for f in Dockerfile .dockerignore; do
+            [ -e "$f" ] && continue
+            git fetch --quiet --depth=1 origin "$GITHUB_SHA"
+            git checkout "$GITHUB_SHA" -- "$f"
+            echo "$f: taken from $GITHUB_SHA"
+          done
 
       - name: Name the platform for the artifact (linux/amd64 -> linux-amd64)
         env:
