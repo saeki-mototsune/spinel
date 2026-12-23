@@ -1506,6 +1506,20 @@ case "$OUT" in *"(up to date)"*) ;; *) fail "testedit: a test edit rebuilt the e
 sleep 1.1; touch bin/testedit.rb
 OUT=$("$TE_BIN/spin" build 2>&1 | tail -1)
 case "$OUT" in *"(up to date)"*) fail "testedit: a bin edit did not rebuild" ;; esac
+# (a source the program does not load, as one the executable itself writes, is
+# no input of it; one it does load is, new or old)
+mkdir -p gen && printf 'puts "generated"\n' > gen/out.rb
+OUT=$("$TE_BIN/spin" build 2>&1 | tail -1)
+case "$OUT" in *"(up to date)"*) ;; *) fail "testedit: a file nothing loads rebuilt the executable: $OUT" ;; esac
+printf 'puts "part"\n' > gen/part.rb
+printf 'require_relative "../gen/part"\n' > bin/testedit.rb
+sleep 1.1; "$TE_BIN/spin" build >/dev/null 2>&1 || fail "testedit: build with a part"
+sleep 1.1; touch gen/part.rb
+OUT=$("$TE_BIN/spin" build 2>&1 | tail -1)
+case "$OUT" in *"(up to date)"*) fail "testedit: an edit of a loaded file did not rebuild" ;; esac
+sleep 1.1; touch spin.toml
+OUT=$("$TE_BIN/spin" build 2>&1 | tail -1)
+case "$OUT" in *"(up to date)"*) fail "testedit: a manifest edit did not rebuild" ;; esac
 
 # --- a locked commit is fetched alone, whichever object format it has ----------
 # `git fetch --depth 1` of a pinned commit needs a repository in the commit's
