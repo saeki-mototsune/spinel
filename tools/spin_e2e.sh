@@ -1504,6 +1504,8 @@ sleep 1.1; touch test/testedit_test.rb
 OUT=$("$TE_BIN/spin" build 2>&1 | tail -1)
 case "$OUT" in *"(up to date)"*) ;; *) fail "testedit: a test edit rebuilt the executable: $OUT" ;; esac
 sleep 1.1; touch bin/testedit.rb
+# (a binary built in the second of the touch is stale for the next check)
+sleep 1.1
 OUT=$("$TE_BIN/spin" build 2>&1 | tail -1)
 case "$OUT" in *"(up to date)"*) fail "testedit: a bin edit did not rebuild" ;; esac
 # (a source the program does not load, as one the executable itself writes, is
