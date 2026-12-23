@@ -611,11 +611,17 @@ static int fx_int_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, s
   return 0;
 }
 
-/* Float#fdiv and #remainder, which have no generated wrapper: the helpers
-   of a boxed number, and the error of a coerce for a value that is not a
-   real number. */
+/* Float#numerator, #fdiv, #remainder and #coerce, which have no generated
+   wrapper: the helpers of a boxed number, and the error of a coerce for a
+   value that is not a real number. */
 static int fx_float_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, sp_RbVal *out) {
-  if (r.tag != SP_TAG_FLT || argc != 1 || !(FX_IS("fdiv") || FX_IS("remainder") || FX_IS("coerce"))) return 0;
+  if (r.tag != SP_TAG_FLT) return 0;
+  if (FX_IS("numerator")) {
+    if (argc != 0) fx_arity_error(argc, 0, 0, 0);
+    *out = sp_float_numerator_v(r.v.f);
+    return 1;
+  }
+  if (argc != 1 || !(FX_IS("fdiv") || FX_IS("remainder") || FX_IS("coerce"))) return 0;
   sp_RbVal a = argv[0];
   if (FX_IS("coerce")) { *out = sp_poly_coerce(r, a); return 1; }
   if (!fx_is_integer(a) && a.tag != SP_TAG_FLT && !sp_poly_is_rat_kind(a)) *out = sp_poly_binop_bad(name, r, a);
@@ -807,7 +813,7 @@ static int fx_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, sp_Rb
     /* the String-separator form, as codegen emits it (codegen_call_recv.c) */
     if (fx_is_string(r) && fx_is_string(a) && !strcmp(name, "split")) {
       sp_StrArray *parts = sp_str_split_drop_trailing(sp_poly_recv_s(r, name), sp_poly_recv_s(a, name));
-      *out = sp_box_nullable_obj((void *)parts, SP_BUILTIN_STR_ARRAY);
+      *out = fx_box_poly_arr(sp_box_nullable_obj((void *)parts, SP_BUILTIN_STR_ARRAY));
       return 1;
     }
     return 0;
@@ -1058,6 +1064,8 @@ static int fx_fast_call(sp_RbVal r, sp_sym s, int argc, sp_RbVal *argv, sp_RbVal
     if (s == fx_ops.ge) { *out = sp_box_bool(x >= y); return 1; }
     if (s == fx_ops.ne) { *out = sp_box_bool(x != y); return 1; }
     if (s == fx_ops.mul) { *out = sp_poly_mul(r, a); return 1; }
+    /* by 0: the call that makes a record, as the backtrace has Integer#/ */
+    if (y == 0) return 0;
     if (s == fx_ops.div) { *out = sp_poly_div(r, a); return 1; }
     if (s == fx_ops.mod) { *out = sp_poly_mod(r, a); return 1; }
     return 0;
@@ -1196,17 +1204,18 @@ static int fx_enum_via_array(sp_RbVal recv, const char *name, int argc, sp_RbVal
   return 1;
 }
 
-/* slice_before and slice_after, with a pattern or a block, on a Hash, a Range with an end or an Enumerator:
-   the prelude's method of the Array of the elements takes them. An Enumerator that has no size (each_line)
-   is read to its end, as the other methods of its kind here. */
+/* slice_before and slice_after, with a pattern or a block, and zip on a Hash, a Range with an end or an
+   Enumerator: the prelude's method of the Array of the elements takes them, and the Array itself takes zip. An
+   Enumerator that has no size (each_line) is read to its end, as the other methods of its kind here. */
 static int fx_slice_via_array(sp_RbVal recv, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk,
                               sp_RbVal *out) {
-  if (strcmp(name, "slice_before") && strcmp(name, "slice_after")) return 0;
+  const int zip = !strcmp(name, "zip");
+  if (zip ? fx_is_array(recv) : strcmp(name, "slice_before") && strcmp(name, "slice_after")) return 0;
   SP_GC_ROOT_RBVAL(recv);
   sp_RbVal a = recv;
   /* (a call that its arguments make an error raises it before the receiver is read: the prelude's method of
      an empty Array answers it) */
-  if (!fx_is_array(recv) && (blk ? argc != 0 : argc != 1)) {
+  if (!zip && !fx_is_array(recv) && (blk ? argc != 0 : argc != 1)) {
     a = sp_box_poly_array(sp_PolyArray_new());
     SP_GC_ROOT_RBVAL(a);
     return fx_prelude_call(a, name, argc, argv, blk, out);
@@ -1224,6 +1233,10 @@ static int fx_slice_via_array(sp_RbVal recv, const char *name, int argc, sp_RbVa
   }
   SP_GC_ROOT_RBVAL(a);
   if (!fx_is_array(a)) return 0;
+  if (zip) {
+    *out = fx_send_b(a, name, argc, argv, blk);
+    return 1;
+  }
   return fx_prelude_call(a, name, argc, argv, blk, out);
 }
 
@@ -1401,13 +1414,17 @@ static int fx_builtin_call_2(sp_RbVal recv, const char *name, int argc, sp_RbVal
     *out = obj;
     return 1;
   }
-  if (!blk && argc == 0 && fx_bsub_tail(recv)) {
-    if (!strcmp(name, "dup") || !strcmp(name, "clone")) { *out = fx_bsub_copy(recv, name[0] == 'c'); return 1; }
-    if (!strcmp(name, "to_h") && fx_hashsub_of(recv)) {
+  if (!blk && fx_bsub_tail(recv)) {
+    int ckw = argc == 1 && fx_timesub_of(recv) && !strcmp(name, "clone") && fx_is_hash(argv[0]) && argv[0].v.p == L.kwhash;
+    if (argc == ckw && (!strcmp(name, "dup") || !strcmp(name, "clone"))) {
+      *out = fx_bsub_copy_kw(recv, name[0] == 'c', ckw ? argv[0] : sp_box_nil());
+      return 1;
+    }
+    if (argc == 0 && !strcmp(name, "to_h") && fx_hashsub_of(recv)) {
       *out = fx_hash_box(fx_hash_dup((sp_PolyPolyHash *)recv.v.p));
       return 1;
     }
-    if (!strcmp(name, "to_a") && fx_arysub_of(recv)) {
+    if (argc == 0 && !strcmp(name, "to_a") && fx_arysub_of(recv)) {
       SP_GC_ROOT_RBVAL(recv);
       sp_PolyArray *a = sp_PolyArray_new();
       SP_GC_ROOT(a);
@@ -1525,6 +1542,8 @@ static int fx_builtin_call_2(sp_RbVal recv, const char *name, int argc, sp_RbVal
     if (fx_block_unused(recv, name, argc)) return fx_builtin_call_1(recv, name, argc, argv, NULL, out);
     fx_gap(sp_sprintf("block for the builtin %s#%s", sp_poly_class_name(recv), name));
   }
+  if (fx_timesub_of(recv) && !fx_timesub_of(recv)->inited && fx_rs_own_of("Time", name))
+    fx_timesub_check(recv);
   /* the core methods and the helpers call one sp_poly_* function of the
      runtime, as a wrapper does: no shadow (fx_trace_shadow) */
   if (fx_core(recv, name, argc, argv, out)) { fx_bop_mark(); return 1; }
@@ -1813,6 +1832,17 @@ static sp_RbVal fx_send_v(sp_RbVal recv, const char *name, int argc, sp_RbVal *a
       if (fx_undef_hides(recv, fx_name_sym(name))) fx_no_method(recv, name, FX_MISS_METHOD);
       if (check) return fx_denied(recv, name, argc, argv, blk, FX_MISS_PRIVATE);
     }
+    /* the builtin const_added is private too */
+    int hidden;
+    if (!m && k && check && !strcmp(name, "const_added") && !fx_const_added_hook(k, &hidden) && !hidden)
+      return fx_denied(recv, name, argc, argv, blk, FX_MISS_PRIVATE);
+    /* inherited and its kin are private and do nothing, unless the program
+       defines or undefines one in Class or Module */
+    if (!m && k && fx_class_hook_name(k, name) && !fx_find_hook(recv, name) && !fx_undef_hides(recv, fx_name_sym(name))) {
+      if (check) return fx_denied(recv, name, argc, argv, blk, FX_MISS_PRIVATE);
+      if (argc != 1) fx_arity_error(argc, 1, 0, 0);
+      return sp_box_nil();
+    }
     if (!m) {
       /* a method of a builtin class itself is in the backtrace too */
       int singleton = 0;
@@ -1898,6 +1928,15 @@ static sp_RbVal fx_send_v(sp_RbVal recv, const char *name, int argc, sp_RbVal *a
   /* fork { }: the self of any method of the program (an instance, a
      class, a module, a Struct) reaches it, and a send does */
   if (blk && priv && argc == 0 && !strcmp(name, "fork")) return fx_fork(blk);
+  if (!check && fx_timesub_of(recv) && !strcmp(name, "initialize")) {
+    fx_timesub_init(recv, argc, argv, blk);
+    return recv;
+  }
+  if (!check && fx_timesub_of(recv) && !strcmp(name, "initialize_copy")) {
+    if (argc != 1) fx_arity_error(argc, 1, 1, 0);
+    fx_timesub_copy_init(recv, argv[0]);
+    return recv;
+  }
   /* a send reaches it: obj.send(:puts, "x"). A builtin class with a public
      method of the name that Fluxpinel lacks keeps its gap. */
   if (!check && !blk && fx_kernel_private(name) && (plain || !fx_builtin_responds(recv, name))) {
@@ -2176,6 +2215,7 @@ static int fx_kernel(const char *name, int argc, sp_RbVal *argv, sp_RbVal *out) 
     return 1;
   }
   if (!strcmp(name, "Float") && argc == 1) {
+    fx_timesub_check(argv[0]);
     *out = sp_box_float(sp_poly_Float(argv[0]));
     return 1;
   }
@@ -2192,6 +2232,7 @@ static int fx_kernel(const char *name, int argc, sp_RbVal *argv, sp_RbVal *out) 
   if (!strcmp(name, "String") && argc == 1) { *out = fx_kernel_String(argv[0]); return 1; }
   /* Rational(a), Rational(a, b) and exception: false */
   if (!strcmp(name, "Rational") && argc >= 1 && argc <= 3) {
+    fx_timesub_check(argv[0]);
     int raise = 1;
     if (fx_is_hash(argv[argc - 1]) && argv[argc - 1].v.p == L.kwhash) {
       raise = fx_kw_exception(argv[argc - 1]);

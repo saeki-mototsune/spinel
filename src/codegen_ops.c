@@ -6,6 +6,7 @@
 
 #include <assert.h>
 #include "codegen_internal.h"
+#include "codegen_poly.h"
 #include "builtin_ops.h"
 #include "call_plan.h"
 #include "codegen_call_arms.h"
@@ -793,6 +794,22 @@ static int emit_selected_op(Compiler *c, const BopCtx *x, int observe, Buf *b) {
   return 1;
 }
 
+/* Boxed receivers can reach a builtin through either a dispatch fallback
+   or a staged operation. Both must deliver the representation the caller reads. */
+static int emit_boxed_result(Compiler *c, int id, int recv, const char *name, const BuiltinOp *op,
+                             int argc, const char *rtext, TyKind slot, int observe, Buf *b) {
+  int ret_h = bop_returns_handle(op);
+  int slot_h = slot == TY_STRING && native_handle_wanted(c, id);
+  TyKind result = bop_native_result(op, TY_POLY);
+  BopCtx x = { id, recv, argc, TY_POLY, name, op, rtext, 0 };
+  if (ret_h ? (slot == TY_STRING && slot_h) : (!slot_h && result == slot)) return emit_selected_op(c, &x, observe, b);
+  if (ret_h) buf_puts(b, slot == TY_POLY ? "sp_strface_box_h(" : "sp_strbuf_read(");
+  else buf_puts(b, slot_h ? "sp_poly_as_strbuf(" : "sp_poly_to_s(");
+  emit_selected_op(c, &x, observe, b);
+  buf_puts(b, ")");
+  return 1;
+}
+
 /* A row rendered while the node is the builtin arm of its own boxed send
    split (emit_send_blind) is one arm of that dispatch. The node answers
    what the dispatch answers, so do not compare that row with it. */
@@ -803,6 +820,12 @@ static int emit_builtin_op_ex(Compiler *c, int id, int recv, TyKind rt, const ch
   if (rt == TY_STRING && name && sp_streq(name, "chars") && node_is_grapheme(c->nt, id)) return 0;
   int argc = 0;
   const BuiltinOp *op = cplan_builtin_op_row(c, id, rt, name, stage, &argc);
+  if (rt == TY_POLY && stage && op && bop_returns_handle(op)) {
+    Repr r = repr_of(c, id);
+    TyKind slot = r.kind == RK_BOXED ? TY_POLY : r.as_ty;
+    if (slot == TY_POLY || slot == TY_STRING)
+      return emit_boxed_result(c, id, recv, name, op, argc, rtext, slot, observe && g_arm.send_split != id, b);
+  }
   BopCtx x = { id, recv, argc, rt, name, op, rtext, t0 };
   return emit_selected_op(c, &x, observe && g_arm.send_split != id, b);
 }
@@ -812,18 +835,10 @@ int emit_kernel_fn(Compiler *c, int id, int recv, const char *name, int stage, B
   int argc;
   call_args(c->nt, id, &argc);
   const BuiltinOp *op = bop_kernel_fn(name, argc, nt_ref(c->nt, id, "block") >= 0, stage);
-  /* a receiverless call a method on the self's chain owns is that method's (cplan_kernel_fn's KF_NONE), but for
-     the parser's END, Kernel's whatever the program defines: the one ownership check of Kernel's emitters */
-  if (recv < 0 && !nt_int(c->nt, id, "end_once", 0) &&
-      (cplan_kernel_owned(c, id, g_cg.self.ie_class_id, g_cg.self.emitting_class_id) ||
-       cplan_kernel_undef_at(c, id, g_cg.self.ie_class_id, g_cg.self.emitting_class_id)))
+  /* a receiverless call shadowed by self's chain, an undef, or a block-carrying
+     top-level def stands down (cplan_kernel_fn_unshadowed; parser's END stays Kernel's) */
+  if (!cplan_kernel_fn_unshadowed(c, id, recv, g_cg.self.ie_class_id, g_cg.self.emitting_class_id))
     return 0;
-  /* (...and a block-carrying one the plan gives a top-level def, `def sleep(n, &b)` called `sleep(2) { }`: the
-     def's, which the call arm emits as for any name) */
-  if (recv < 0 && nt_ref(c->nt, id, "block") >= 0 && !nt_int(c->nt, id, "end_once", 0)) {
-    CallPlan up = cplan_user(c, id);
-    if (up.mi >= 0 && up.mi < c->nscopes && c->scopes[up.mi].class_id < 0 && !c->scopes[up.mi].is_cmethod) return 0;
-  }
   /* a send whose target is Kernel's function (cplan_send_kernel_fn) is the bare call, after its receiver, which runs
      first where it runs something */
   int send = recv >= 0 && cplan_send_kernel_fn(c, id);
@@ -877,16 +892,7 @@ int emit_builtin_boxed_fallback(Compiler *c, int id, int recv, const char *name,
   int argc;
   const BuiltinOp *op = cplan_boxed_fallback_row(c, id, name, slot, &argc);
   if (!op) return 0;
-  int ret_h = bop_returns_handle(op);
-  int slot_h = slot == TY_STRING && native_handle_wanted(c, id);
-  TyKind result = bop_native_result(op, TY_POLY);
-  BopCtx x = { id, recv, argc, TY_POLY, name, op, rtext, 0 };
-  if (ret_h ? (slot == TY_STRING && slot_h) : (!slot_h && result == slot)) return emit_selected_op(c, &x, 0, b);
-  if (ret_h) buf_puts(b, slot == TY_POLY ? "sp_strface_box_h(" : "sp_strbuf_read(");
-  else buf_puts(b, slot_h ? "sp_poly_as_strbuf(" : "sp_poly_to_s(");
-  emit_selected_op(c, &x, 0, b);
-  buf_puts(b, ")");
-  return 1;
+  return emit_boxed_result(c, id, recv, name, op, argc, rtext, slot, 0, b);
 }
 
 int emit_builtin_op_text(Compiler *c, int id, int recv, TyKind rt, const char *name,
@@ -900,6 +906,32 @@ int emit_builtin_op_text(Compiler *c, int id, int recv, TyKind rt, const char *n
 int emit_builtin_op_arm_text(Compiler *c, int id, int recv, TyKind rt, const char *name,
                              const char *rtext, int t0, Buf *b) {
   return emit_builtin_op_ex(c, id, recv, rt, name, rtext, t0, 0, 0, b);
+}
+
+/* With no class-side switch, the Class row takes the dispatch's held
+   operands. Only a row asking for a Class reads one out of a box. The
+   boxed Module#include? row must see nil so it can raise TypeError. */
+void emit_poly_class_row(Compiler *c, const char *name, const PolyTemps *T, Buf *b) {
+  int recv = nt_ref(c->nt, T->id, "receiver"), argc;
+  if (recv < 0) return;
+  const BuiltinOp *op = cplan_builtin_op_row(c, T->id, TY_CLASS, name, 0, &argc);
+  if (!op || op->emit == BOPE_NONE || argc != T->pos_argc) return;
+  char crt[48];
+  snprintf(crt, sizeof crt, "sp_unbox_class(_t%d)", T->tv);
+  BopCtx x = { T->id, recv, argc, TY_CLASS, name, op, crt, T->tv };
+  int mark = g_argov.n;
+  for (int i = 0; i < argc; i++) {
+    BopKinds guard = i == 0 ? op->arg0 : i == 1 ? op->arg1 : 0;
+    if (guard == BOP_K(TY_CLASS) && T->atmp_ty[i] == TY_POLY)
+      view_bind_temp_read(T->argv[i], "sp_unbox_class", T->atmp[i]);
+    else view_bind_temp(T->argv[i], T->atmp[i]);
+  }
+  Buf cb = {0};
+  if (emit_selected_op(c, &x, 0, &cb))
+    buf_printf(b, "if (_t%d.tag == SP_TAG_CLASS) _t%d = %s%s%s;\nelse ", T->tv, T->tr,
+               T->ret == TY_POLY ? "sp_box_bool(" : "", cb.p ? cb.p : "0", T->ret == TY_POLY ? ")" : "");
+  view_unbind(mark);
+  free(cb.p);
 }
 
 /* A row rendered as one arm of a boxed dispatch whose answer is a boxed
