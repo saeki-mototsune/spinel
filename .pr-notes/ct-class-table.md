@@ -13,28 +13,30 @@ The `Makefile` change is one `infer-test` check that grepped for the old text of
 
 ## Compile time
 
-cc1 instructions at -O2 with the PCH (millions, cachegrind):
+cc1 instructions at -O2 with the PCH (millions, cachegrind), on master ea1a10471:
 
 | program | before | after | |
 |---|---:|---:|---:|
-| feature_hook_many_classes (81 classes/modules) | 3215.9 | 1483.9 | -53.9% |
-| bm_tree_walker | 2352.2 | 2024.0 | -14.0% |
-| ancestors_builtin_reopen_include_once | 2022.5 | 1747.2 | -13.6% |
-| alias_visibility | 2627.3 | 2295.7 | -12.6% |
-| bm_binary_trees | 3338.7 | 3029.7 | -9.3% |
-| bm_micro_lisp | 5027.2 | 4720.3 | -6.1% |
-| bm_ao_render | 6247.3 | 5930.8 | -5.1% |
-| class_ancestor_tests_dynamic | 5744.9 | 5512.9 | -4.0% |
-| `puts 1` | 432.2 | 432.2 | 0 |
+| feature_hook_many_classes (81 classes/modules) | 2598.0 | 852.1 | -67.2% |
+| bm_tree_walker | 1718.0 | 1380.6 | -19.6% |
+| ancestors_builtin_reopen_include_once | 1649.3 | 1365.0 | -17.2% |
+| alias_visibility | 2156.1 | 1814.5 | -15.8% |
+| bm_binary_trees | 2760.5 | 2440.4 | -11.6% |
+| bm_micro_lisp | 4363.3 | 4045.9 | -7.3% |
+| bm_ao_render | 5583.1 | 5258.1 | -5.8% |
+| class_ancestor_tests_dynamic | 5245.7 | 5001.7 | -4.7% |
+| `puts 1` | 177.8 | 177.8 | 0 |
 
 ## Run time
 
-cachegrind instruction counts, outputs identical. Loops written for this: `k === x` with a class value -47.0%; `<=>`, `<`, `>=` on classes -36.2%; `is_a?` / `===` / case-when over 13 kinds of value -35.4%; conditional include -20.2%; `is_a?(Class)` -11.3%; raise + `is_a?` -0.2%; typed case-when and checked unbox 0.00%. Repository benchmarks bm_tree_walker, bm_tree_walker_frames, bm_rbtree, bm_ao_render, bm_binary_trees: within 0.01%. bm_micro_lisp: +0.21% on a 0.57M-instruction run (about 1,200 instructions).
+cachegrind instruction counts against master, outputs identical. Loops written for this: `===` / `is_a?` / case-when over 13 kinds of value -31.3%; `<`, `<=`, `<=>`, `ancestors` -18.7%; unboxing subclass instances -5.5%; `class.name` / `to_s` -3.8%; Queue subclass push/pop/`is_a?` -0.7%; raise + `is_a?` -0.25%. Repository benchmarks bm_tree_walker, bm_rbtree, bm_ao_render: 0.00%. bm_micro_lisp: +0.21% on a 0.57M-instruction run (about 1,200 instructions).
+
+Carried from recent master changes: a Queue/SizedQueue subclass skips the wrapper class (table row), `kind_of?` by the names Queue / Thread::Queue (a table flag), and "a module has no superclass in comparisons" (runtime).
 
 ## Testing
 
 - GATE_PLACEHOLDER
-- Targets run separately: poly-cold, link-names, backtrace, gc-stress, gc-none, gc-minor, ext, incremental, infer-test, gen-respond-to-tables, cext-header, cext-gc, cext-exceptions, cext-build.
+- Targets run separately: poly-cold, link-names, backtrace, gc-stress, gc-none, ext, incremental, infer-test, gen-respond-to-tables, run-scale, scale, cext-header, cext-gc, cext-exceptions, cext-build.
 - Archive variants built: rt, mt, nogc, mt_nogc, pic, mt_pic, mt_tsan, noexc, noexc_report, cext, cext_mt. Fluxpinel builds.
 - Not built here: wasm, emscripten, newlib and win32 targets.
 
