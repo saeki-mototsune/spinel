@@ -6833,27 +6833,13 @@ static int emit_and_or_begin_expr(Compiler *c, int id, Buf *b, const NodeTable *
     /* restore the handled-exception depth too: a body that exits by raising
        out of its own rescue leaves its push behind, and `$!` would keep
        reading it long after the handler is gone (#3726) */
-    buf_puts(b, " SP_EXC_POP(1);\n}\nelse {\n  sp_exc_top--;\n  sp_gc_nroots = sp_exc_rootmark[sp_exc_top];\n  "
-                "sp_rescue_sp = sp_rescue_mark[sp_exc_top];\n  "
-                "if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();\n  "
-                /* a bare rescue catches StandardError and its descendants only:
-                   this arm caught everything, so a subclass of Exception was
-                   swallowed (#3725) */
-                "if (!sp_exc_is_standard_error((const char *)sp_last_exc_cls)) {\n    "
-                "  sp_pending_exc_obj = sp_exc_obj[sp_exc_top]; sp_bt_keep = 1;\n    "
-                "  sp_raise_cls((const char *)sp_last_exc_cls, sp_exc_msg[sp_exc_top]);\n  "
-                "}\n  ");
-    /* materialize the handled exception and push it so `$!` (and #cause
-       threading for a nested raise) see it inside the fallback, exactly like
-       a full rescue arm; popped when the arm value settles. */
-    int tce = ++g_tmp;
-    buf_printf(b, "sp_Exception *_t%d = sp_exc_obj[sp_exc_top] ? (sp_Exception *)sp_exc_obj[sp_exc_top]"
-                  " : sp_exc_new_for_catch(sp_exc_cls[sp_exc_top], sp_exc_msg[sp_exc_top]);\n  ", tce);
-    /* an exception never loses a cause it already carries, as in
-       emit_rescue (#3745); an explicit `cause:` was set by the raise */
-    buf_printf(b, "if (!_t%d->cause) { sp_gc_wb((void *)_t%d); _t%d->cause = (sp_Exception *)sp_pending_cause; } sp_pending_cause = NULL;\n  ", tce, tce, tce);
-    buf_printf(b, "sp_rescue_push((void *)_t%d);\n  ", tce);
-    buf_printf(b, "sp_exc_take_backtrace(_t%d);\n  ", tce);
+    buf_puts(b, " SP_EXC_POP(1);\n}\nelse {\n  if (!sp_exc_landed()) sp_unwind_resume();\n  "
+                /* a bare rescue catches StandardError and its descendants only
+                   (NULL; #3725). The exception is made and pushed so `$!` (and
+                   #cause threading for a nested raise) see it inside the
+                   fallback, exactly like a full rescue arm; popped when the
+                   arm value settles. */
+                "(void)sp_exc_rescue(NULL, 1);\n  ");
     /* rescue arm: its preludes (e.g. a hoisted `$!` read) must land INSIDE
        this else block, after the push -- swap g_pre to a local buffer. */
     if (r >= 0) {
