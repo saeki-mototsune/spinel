@@ -2935,6 +2935,14 @@ void sp_rescue_push(void *e) {
   if (sp_at_exit_inherited) { sp_at_exit_inherited = 0; sp_exc_handling[0] = NULL; }
   sp_exc_handling[sp_rescue_sp++] = e;
 }
+static inline void sp_exc_frame_push(int top) {
+  sp_exc_rootmark[top] = sp_gc_nroots; sp_rescue_mark[top] = sp_rescue_sp;
+  sp_exc_msg[top] = 0; sp_exc_obj[top] = 0; sp_exc_top = top + 1;
+}
+void sp_exc_enter(void) {
+  sp_exc_check_depth();
+  sp_exc_frame_push(sp_exc_top);
+}
 /* The landings of begin/rescue sites, described in sp_exc_ctx.h */
 int sp_exc_landed(void) {
   int top = sp_exc_top - 1;
@@ -3005,8 +3013,7 @@ int sp_exc_rescue_rearm(const char **msg, const char **cls) {
   sp_exc_check_depth();
   if (SP_UNLIKELY(top + 1 >= SP_EXC_STACK_MAX)) sp_stack_too_deep();
   sp_exc_msg[top + 1] = sp_exc_msg[top]; sp_exc_cls[top + 1] = sp_exc_cls[top]; sp_exc_obj[top + 1] = sp_exc_obj[top];
-  sp_exc_rootmark[top] = sp_gc_nroots; sp_rescue_mark[top] = sp_rescue_sp;
-  sp_exc_msg[top] = 0; sp_exc_obj[top] = 0; sp_exc_top = top + 1;
+  sp_exc_frame_push(top);
   return 1;
 }
 int sp_exc_rescue_left(const char **msg, const char **cls, void **obj) {

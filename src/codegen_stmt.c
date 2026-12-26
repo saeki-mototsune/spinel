@@ -16183,9 +16183,7 @@ static void emit_ensure_return_1(Compiler *c, int eid, int has_retval, TyKind sr
    a frame around it so its raises and non-local exits still run ensure. */
 static void emit_ensure_else(Compiler *c, int stmts, const char *resultvar,
                              int eid, Buf *b, int indent) {
-  emit_indent(b, indent); buf_puts(b, "sp_exc_check_depth();\n");
-  emit_indent(b, indent); buf_puts(b, "sp_exc_rootmark[sp_exc_top] = sp_gc_nroots; sp_rescue_mark[sp_exc_top] = sp_rescue_sp;\n");
-  emit_indent(b, indent); buf_puts(b, "sp_exc_msg[sp_exc_top] = 0; sp_exc_obj[sp_exc_top] = 0; sp_exc_top++;\n");
+  emit_indent(b, indent); buf_puts(b, "sp_exc_enter();\n");
   emit_indent(b, indent); buf_puts(b, "if (setjmp(sp_exc_stack[sp_exc_top-1]) == 0) {\n");
   g_cg.fn.exc_frame_depth++;
   if (resultvar) {
@@ -16470,9 +16468,7 @@ void emit_begin(Compiler *c, int id, Buf *b, int indent, const char *resultvar) 
        begin finally exits (matching CRuby, where an aborted attempt does not
        run it). Same label mechanism as the no-ensure path below. */
     CgRestart retry = retry_target(c, rescue, eid, b);
-    emit_indent(b, indent); buf_puts(b, "sp_exc_check_depth();\n");
-    emit_indent(b, indent); buf_puts(b, "sp_exc_rootmark[sp_exc_top] = sp_gc_nroots; sp_rescue_mark[sp_exc_top] = sp_rescue_sp;\n");
-    emit_indent(b, indent); buf_puts(b, "sp_exc_msg[sp_exc_top] = 0; sp_exc_obj[sp_exc_top] = 0; sp_exc_top++;\n");
+    emit_indent(b, indent); buf_puts(b, "sp_exc_enter();\n");
     emit_indent(b, indent); buf_puts(b, "if (setjmp(sp_exc_stack[sp_exc_top-1]) == 0) {\n");
     g_cg.fn.exc_frame_depth++;
     g_eh.ensure[g_cg.fn.ensure_depth - 1].catches = rescue >= 0;
@@ -16605,9 +16601,7 @@ void emit_begin(Compiler *c, int id, Buf *b, int indent, const char *resultvar) 
      can restart the body. */
   CgRestart retry = retry_target(c, rescue, 0, b);
 
-  emit_indent(b, indent); buf_puts(b, "sp_exc_check_depth();\n");
-  emit_indent(b, indent); buf_puts(b, "sp_exc_rootmark[sp_exc_top] = sp_gc_nroots; sp_rescue_mark[sp_exc_top] = sp_rescue_sp;\n");
-  emit_indent(b, indent); buf_puts(b, "sp_exc_msg[sp_exc_top] = 0; sp_exc_obj[sp_exc_top] = 0; sp_exc_top++;\n");
+  emit_indent(b, indent); buf_puts(b, "sp_exc_enter();\n");
   emit_indent(b, indent); buf_puts(b, "if (setjmp(sp_exc_stack[sp_exc_top-1]) == 0) {\n");
   g_cg.fn.exc_frame_depth++;
   /* body value is the begin value only when there is no else clause */
@@ -24841,9 +24835,7 @@ static void emit_protected_stmt(Compiler *c, int id, Buf *b, int indent, NodeKin
       if (e >= 0) emit_stmt(c, e, b, indent);
       return;
     }
-    emit_indent(b, indent); buf_puts(b, "sp_exc_check_depth();\n");
-    emit_indent(b, indent); buf_puts(b, "sp_exc_rootmark[sp_exc_top] = sp_gc_nroots; sp_rescue_mark[sp_exc_top] = sp_rescue_sp;\n");
-    emit_indent(b, indent); buf_puts(b, "sp_exc_msg[sp_exc_top] = 0; sp_exc_obj[sp_exc_top] = 0; sp_exc_top++;\n");
+    emit_indent(b, indent); buf_puts(b, "sp_exc_enter();\n");
     emit_indent(b, indent); buf_puts(b, "if (setjmp(sp_exc_stack[sp_exc_top-1]) == 0) {\n");
     /* the guard is an exception frame the statement has to count, as the
        rvalue form does */

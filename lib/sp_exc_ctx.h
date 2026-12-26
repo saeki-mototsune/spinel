@@ -202,6 +202,12 @@ static inline void sp_poly_recur_unwind(void) {
   if (sp_re_frame_top && sp_exc_top > 0) sp_re_unwind_hook(0, sp_exc_top - 1);
 }
 #define sp_cur_handled() (sp_rescue_sp > 0 ? sp_exc_handling[sp_rescue_sp-1] : NULL)
+/* Pushes the frame of a protected region, right ahead of its setjmp: the depth
+   check, the marks its landing goes back to, and no exception yet. Compiled
+   once in the archive (lib/sp_exc.c); it also reads the volatile depth once,
+   where the same stores in the program read it at each one. The setjmp itself
+   stays in the function that holds the region. */
+void sp_exc_enter(void);
 /* A begin/rescue's exception landing, compiled once in the archive rather than
    at every site (lib/sp_exc.c); src/codegen_stmt.c emits the calls.
    sp_exc_landed pops the frame the landing is in and gives the root and
