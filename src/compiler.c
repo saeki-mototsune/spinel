@@ -718,6 +718,7 @@ static void comp_class_free(ClassInfo *ci) {
   free_str_vec(ci->rbs_orig_ivars, ci->n_rbs_orig_ivars);
   free(ci->rbs_orig_ivar_types);
   free(ci->rbs_orig_ivar_cls);
+  free(ci->rbs_orig_ivar_parsed);
   free_str_vec(ci->cvars, ci->ncvars);
   free((TyKind *)ci->cvar_types);
   free(ci->cvar_nullable_int);
@@ -725,6 +726,8 @@ static void comp_class_free(ClassInfo *ci) {
   free_str_vec(ci->own_readers, ci->nown_readers); free(ci->own_readers_ix.slot);
   free_str_vec(ci->writers, ci->nwriters); free(ci->writers_ix.slot);
   free_str_vec(ci->undefs, ci->nundefs);
+  free_str_vec(ci->mod_undefs, ci->nmod_undefs);
+  free(ci->inherited_mods);
   free_str_vec(ci->removes, ci->nremoves);
   free_str_vec(ci->vis_names, ci->nvis); free(ci->vis_kinds); free(ci->vis_ix);
   free_str_vec(ci->cm_vis_names, ci->ncm_vis); free(ci->cm_vis_kinds);
@@ -751,6 +754,8 @@ void comp_free(Compiler *c) {
   comp_static_caches_free(c);
   free(c->exc_classes.flags);
   free(c->exc_classes.reopen);
+  free(c->cvar_unset.names);
+  free(c->cvar_written.names);
   codegen_util_caches_free(c);
   codegen_caches_free(c);
   codegen_call_caches_free(c);
@@ -761,9 +766,12 @@ void comp_free(Compiler *c) {
   codegen_stmt_caches_free();
   ysa_free();
   free(c->ts_site);
+  free(c->hook_defs);
   for (int i = 0; i < 8; i++) free(c->mc_ring[i]);
   free_str_vec(c->rsc_names, c->n_rsc_names);
-  for (int i = 0; i < c->n_cext_extensions; i++) { free(c->cext_extensions[i].name); free(c->cext_extensions[i].init); }
+  for (int i = 0; i < c->n_cext_extensions; i++) { free(c->cext_extensions[i].name); free(c->cext_extensions[i].init);
+    for (int k = 0; k < c->cext_extensions[i].nhost_paths; k++) free(c->cext_extensions[i].host_paths[k]);
+    free(c->cext_extensions[i].host_paths); }
   free(c->cext_extensions);
   for (int i = 0; i < c->n_cext_stubs; i++) free(c->cext_stubs[i].key);
   free(c->cext_stubs);
@@ -825,6 +833,8 @@ void comp_free(Compiler *c) {
   ver_memo_drop(c);
   for (int i = 0; i < c->nver_late; i++) free(c->ver_late[i].name);
   free(c->ver_late); c->ver_late = NULL; c->nver_late = 0;
+  for (int i = 0; i < c->nmm_late; i++) free(c->mm_late[i].l.name);
+  free(c->mm_late); c->mm_late = NULL; c->nmm_late = c->cap_mm_late = 0;
   ver_hold_free(c);
   ver_active_free(c);
   name_owners_free(c);
@@ -834,6 +844,8 @@ void comp_free(Compiler *c) {
   new_sites_free(c);
   attr_facts_free(c);
   exc_writers_free(c);
+  exc_responds_free(c);
+  exc_order_free(c);
   free(c->ver_ix); free(c->ver_ix_next); free(c->ver_names); free(c->ver_names_next); free(c->ver_init_cls);
   c->ver_ix = c->ver_ix_next = c->ver_names = c->ver_names_next = NULL; c->ver_init_cls = NULL;
   c->ver_ix_nb = 0; c->ver_ix_n = c->ver_init_ncls = 0;
@@ -858,11 +870,13 @@ void comp_free(Compiler *c) {
   c->def_asked = NULL; c->ndef_asked = c->cdef_asked = 0;
   c->pres.names = NULL; c->pres.flags = NULL; c->pres.n = c->pres.cap = 0;
   c->pres.dyn = NULL; c->pres.ndyn = c->pres.cdyn = 0;
+  c->pres.removes_any = c->pres.removes_unbounded = 0;
   free(c->nil_fact);
+  free(c->unset_key_lit);
   free(c->nil_elem_fact);
   free(c->scope_may_raise);
   free(c->node_elide_setjmp);
-  free(c->cls_fact); cls_pool_free(c->cls_pool, c->ncls_pool); free(c->cls_bk_sub); free(c->cls_bk_sub_ok); cplan_send_owners_free(c); cplan_root_ahead_free(c); cplan_memo_free(c); attr_call_index_free(c); ivar_walk_memo_free(c); slot_write_index_free(c); container_memo_free(c); an_psb_idx_free(c);
+  free(c->cls_fact); cls_pool_free(c->cls_pool, c->ncls_pool); free(c->cls_bk_sub); free(c->cls_bk_sub_ok); cplan_send_owners_free(c); cplan_root_ahead_free(c); root_kinds_free(c); cplan_memo_free(c); attr_call_index_free(c); ivar_walk_memo_free(c); slot_write_index_free(c); container_memo_free(c); an_psb_idx_free(c);
   free(c->send_param_memo);
   free(c->ntag.ord); free(c->ntag.base); free(c->ntag.pbase); free(c->ntag.tbase);
   for (int k = 0; k < c->ntag.tag_cap; k++) if (c->ntag.tag[k] && *c->ntag.tag[k]) free(c->ntag.tag[k]);
@@ -899,6 +913,7 @@ void comp_free(Compiler *c) {
   free(c->symbol_lens);
   for (int i = 0; i < c->nclasses; i++) comp_class_free(&c->classes[i]);
   free(c->classes);
+  free(c->capt_names);
   free(c->anon_struct_ids);
   free(c->class_head);
   free(c->class_next);
@@ -917,6 +932,7 @@ void comp_free(Compiler *c) {
   free(c->mih.nodes);
   free(c->mih.calls);
   free(c->mih.bound);
+  free(c->mih.arms);
   free_lv_vec(c->consts, c->nconsts);
   const_writes_free(c);
   free(c->toplevel_includes);
@@ -1449,8 +1465,7 @@ static int range_float_end_leaf(const VpLeaf *leaf, void *ud) {
   int id = leaf->node;
   if (nt_kind(nt, id) == NK_LocalVariableReadNode) {
     Scope *s = comp_scope_of(c, id);
-    const char *name = nt_str(nt, id, "name");
-    LocalVar *lv = s && name ? scope_local(s, name) : NULL;
+    LocalVar *lv = scope_local_node(nt, s, id);
     if (!lv || lv->range_float_end) return 1;
     LocalVar *src = range_param_source(c, s, lv);
     return src && src->range_float_end;
@@ -1468,9 +1483,9 @@ int range_may_end_float(Compiler *c, int node) {
   return node < 0 || for_each_value_position(c->nt, node, VPS_ALL | VP_WRITES, range_float_end_leaf, c);
 }
 
-/* Check whether local or parameter `nm` in scope `s` may be a Range. */
-static int local_slot_range_held(Compiler *c, Scope *s, const char *nm) {
-  LocalVar *lv = s && nm ? scope_local(s, nm) : NULL;
+/* Check whether local or parameter `sym` in scope `s` may be a Range. */
+static int local_slot_range_held(Compiler *c, Scope *s, SpSymId sym) {
+  LocalVar *lv = s && sym ? scope_local_sym(c->nt, s, sym) : NULL;
   if (!lv) return 0;
   /* (the marks are their scopes' slots: noted for infer_type's memo) */
   if (imemo_dep_on) imemo_dep_scope(lv->owner);
@@ -1483,7 +1498,7 @@ static int local_slot_range_held(Compiler *c, Scope *s, const char *nm) {
 /* Is node a read of a local or parameter that a Range was written into? */
 static int local_range_held(Compiler *c, int node) {
   if (node < 0 || nt_kind(c->nt, node) != NK_LocalVariableReadNode) return 0;
-  return local_slot_range_held(c, comp_scope_of(c, node), nt_str(c->nt, node, "name"));
+  return local_slot_range_held(c, comp_scope_of(c, node), nt_name_sym(c->nt, node));
 }
 
 /* The InstanceVariableWriteNodes of one name, in the table's order: an index by name, built again whenever a
@@ -1527,6 +1542,157 @@ static int *ivar_write_ids(const NodeTable *nt, const char *iv, int *n_out) {
   return ids;
 }
 
+/* Is class k anc or below it, one no reached code names too (is_descendant leaves those out)? */
+static int class_at_or_below(Compiler *c, int k, int anc) {
+  while (k >= 0 && k != anc) k = c->classes[k].parent;
+  return k >= 0;
+}
+/* The owner (ivar_owner) of the instance variables of class or module k's instances or, cside, of k itself; -1 where its
+   ancestors or the objects its methods run on are not known */
+static int ivar_class_owner(Compiler *c, int k, int cside) {
+  const NodeTable *nt = c->nt;
+  if (k < 0 || k >= c->nclasses || c->classes[k].is_singleton_of || is_builtin_reopen(c->classes[k].name) ||
+      (!cside && comp_class_is_module(c, &c->classes[k]))) return -1;
+  int top = k;
+  while (c->classes[top].parent >= 0) top = c->classes[top].parent;
+  int sup = class_def_super(nt, c->classes[top].def_node);
+  if (sup >= 0) {
+    const char *sn = nt_is_const_ref_kind(nt_kind(nt, sup)) ? nt_key_name(nt, sup) : NULL;
+    if (!sn || !is_builtin_class_name(sn) || sp_streq(sn, "Module") || sp_streq(sn, "Class")) return -1;
+  }
+  return 2 * k + (cside != 0);
+}
+/* ...of those a method's scope names, by that scope alone */
+static int ivar_scope_owner(Compiler *c, const Scope *s) {
+  return s->is_module_function ? -1 : ivar_class_owner(c, s->class_id, s->is_cmethod);
+}
+/* ...of the def at node d: the scopes that share it, a class's and its subclasses' copies, have the topmost class's.
+   -1 where they have none in common, -2 for a def no scope has. */
+static int ivar_def_owner(Compiler *c, int d) {
+  static struct {
+    const Compiler *c; const NodeTable *nt; unsigned sgen; unsigned long sedit; int count, nscopes, nclasses;
+    int *own, cap;
+  } k;
+  const NodeTable *nt = c->nt;
+  if (k.c != c || k.nt != nt || k.sgen != comp_scope_index_gen() || k.sedit != c->scope_edit_gen ||
+      k.count != nt->count || k.nscopes != c->nscopes || k.nclasses != c->nclasses) {
+    if (nt->count > k.cap) { k.cap = nt->count + nt->count / 2; k.own = sp_xrealloc(k.own, sizeof *k.own * (size_t)k.cap); }
+    for (int i = 0; i < nt->count; i++) k.own[i] = -2;
+    for (int i = 0; i < c->nscopes; i++) {
+      int sd = c->scopes[i].def_node;
+      if (sd < 0 || sd >= nt->count) continue;
+      NT_WORK();
+      int was = k.own[sd], o = was == -1 ? -1 : ivar_scope_owner(c, &c->scopes[i]);
+      if (was < 0 || o < 0) k.own[sd] = o;
+      else if (was != o) k.own[sd] = (was & 1) != (o & 1) ? -1 : class_at_or_below(c, o / 2, was / 2) ? was : class_at_or_below(c, was / 2, o / 2) ? o : -1;
+    }
+    k.c = c; k.nt = nt; k.sgen = comp_scope_index_gen(); k.sedit = c->scope_edit_gen;
+    k.count = nt->count; k.nscopes = c->nscopes; k.nclasses = c->nclasses;
+  }
+#ifdef SP_IVC_CHECK
+  { int own = -2;
+    for (int i = 0; i < c->nscopes; i++) {
+      if (c->scopes[i].def_node != d) continue;
+      int o = own == -1 ? -1 : ivar_scope_owner(c, &c->scopes[i]);
+      if (own < 0 || o < 0) own = o;
+      else if (own != o) own = (own & 1) != (o & 1) ? -1 : class_at_or_below(c, o / 2, own / 2) ? own : class_at_or_below(c, own / 2, o / 2) ? o : -1;
+    }
+    if (own != k.own[d]) { fprintf(stderr, "spinel: ivar def owner: def %d: %d for %d\n", d, k.own[d], own); abort(); } }
+#endif
+  return k.own[d];
+}
+/* Whose instance variable an `@x` at node is: 2k for one of class k's instances, 2k + 1 for class or module k itself,
+   -1 where the object may be of another class: in a module's method, a block (which may run on another self), a
+   singleton class, a reopened builtin (its methods run on the program's objects, and Module's on classes) or a class
+   whose superclass is not known. (*fixed: it is -1 for where the node stands, whatever scope it gets) */
+static int ivar_owner(Compiler *c, int node, int *fixed) {
+  const NodeTable *nt = c->nt;
+  const int *par = comp_parent_map(c);
+  int top = node;
+  for (int q = par ? par[node] : -1; q >= 0; top = q, q = par[q]) {
+    NodeKind k = nt_kind(nt, q);
+    if (k == NK_DefNode) { int own = ivar_def_owner(c, q); return own < 0 ? -1 : own; }
+    if (nt_is_block_kind(k) || k == NK_LambdaNode || k == NK_SingletonClassNode) { if (fixed) *fixed = 1; return -1; }
+    if (k == NK_ClassNode || k == NK_ModuleNode)
+      return c->node_cbody && node < c->node_cap ? ivar_class_owner(c, c->node_cbody[node], 1) : -1;
+  }
+  /* (the body of a copy, a module's method in what extends it, hangs on no def: its scope holds it) */
+  const Scope *s = par ? comp_scope_of(c, node) : NULL;
+  return s && s->def_node >= 0 && s->body == top && top != node ? ivar_scope_owner(c, s) : -1;
+}
+/* May owners a and b (ivar_owner) name one object: a class's methods run on its subclasses' objects too, so one class
+   is above the other */
+static int ivar_owners_meet(Compiler *c, int a, int b) {
+  if (a < 0 || b < 0 || a == b) return 1;
+  return (a & 1) == (b & 1) && (class_at_or_below(c, a / 2, b / 2) || class_at_or_below(c, b / 2, a / 2));
+}
+/* The writes of iv that an `@x` of owner own may read (ivar_owners_meet), their ids to free: kept by name and owner, so
+   that N classes that each write one name and read it look at N writes and not N x N. */
+typedef struct { const char *name; int own, id, fixed; } IvoEntry;
+static int ivo_entry_cmp(const void *a, const void *b) {
+  const IvoEntry *x = a, *y = b;
+  int r = strcmp(x->name, y->name);
+  return r ? r : x->own != y->own ? (x->own > y->own) - (x->own < y->own) : (x->id > y->id) - (x->id < y->id);
+}
+static int *ivar_owner_write_ids(Compiler *c, const char *iv, int own, int *n_out) {
+  static struct {
+    const NodeTable *nt; unsigned ver, kver, sgen; unsigned long sedit, edits;
+    int count, nscopes, nclasses; IvoEntry *e; int n, cap;
+  } ix;
+  const NodeTable *nt = c->nt;
+  if (own < 0) return ivar_write_ids(nt, iv, n_out);
+  if (ix.nt != nt || ix.ver != nt->version || ix.kver != nt->kind_retype_ver || ix.sgen != comp_scope_index_gen() ||
+      ix.sedit != c->scope_edit_gen || ix.edits != nt->edits - nt->int_edits || ix.count != nt->count ||
+      ix.nscopes != c->nscopes || ix.nclasses != c->nclasses) {
+    int nw = 0;
+    const int *ws = nt_nodes_of_kind(nt, NK_InstanceVariableWriteNode, &nw);
+    ix.n = 0;
+    for (int i = 0; i < nw; i++) {
+      const char *wn = nt_str(nt, ws[i], "name");
+      if (!wn) continue;
+      SP_VEC_ENSURE(ix.e, ix.cap, ix.n + 1, 64);
+      int fixed = 0, o = ivar_owner(c, ws[i], &fixed);
+      ix.e[ix.n++] = (IvoEntry){ wn, o, ws[i], fixed };
+    }
+    if (ix.n > 1) qsort(ix.e, (size_t)ix.n, sizeof *ix.e, ivo_entry_cmp);
+    ix.nt = nt; ix.ver = nt->version; ix.kver = nt->kind_retype_ver; ix.sgen = comp_scope_index_gen();
+    ix.sedit = c->scope_edit_gen; ix.edits = nt->edits - nt->int_edits; ix.count = nt->count;
+    ix.nscopes = c->nscopes; ix.nclasses = c->nclasses;
+  }
+  int *ids = NULL, n = 0, cap = 0, nd = 0;
+  const int *ds = comp_descendants(c, own / 2, &nd);
+  int up = own / 2, q = -1;   /* (the unknown owner, then the class and those above it, then those below) */
+  while (q < 0 || up >= 0 || q < nd) {
+    int o;
+    if (q < 0) { o = -1; q = 0; }
+    else if (up >= 0) { o = 2 * up + (own & 1); up = c->classes[up].parent; }
+    else o = 2 * ds[q++] + (own & 1);
+    IvoEntry key = { iv, o, -1, 0 };
+    int lo = 0, hi = ix.n;
+    while (lo < hi) { int mid = (lo + hi) / 2; if (ivo_entry_cmp(&ix.e[mid], &key) < 0) lo = mid + 1; else hi = mid; }
+    for (; lo < ix.n && ix.e[lo].own == o && sp_streq(ix.e[lo].name, iv); lo++) {
+      NT_WORK();
+      /* (a write a rewrite had made and not yet linked when the index was built has no owner there) */
+      if (o < 0 && !ix.e[lo].fixed && !ivar_owners_meet(c, own, ivar_owner(c, ix.e[lo].id, NULL))) continue;
+      SP_VEC_ENSURE(ids, cap, n + 1, 8);
+      ids[n++] = ix.e[lo].id;
+    }
+  }
+#ifdef SP_IVC_CHECK
+  { int nw = 0, m = 0; int *ws = ivar_write_ids(nt, iv, &nw);
+    for (int i = 0; i < nw; i++) {
+      int want = ivar_owners_meet(c, own, ivar_owner(c, ws[i], NULL)), in = 0;
+      for (int j = 0; j < n; j++) in += ids[j] == ws[i];
+      if (in != want) { fprintf(stderr, "spinel: ivar write index: %s of %d, write %d: %d for %d\n", iv, own, ws[i], in, want); abort(); }
+      m += want;
+    }
+    if (m != n) { fprintf(stderr, "spinel: ivar write index: %d writes for %d\n", n, m); abort(); }
+    free(ws); }
+#endif
+  *n_out = n;
+  return ids;
+}
+
 /* Where an instance variable's Array (or Hash) comes from, for array_src_holds_range: the literals, calls and
    rest parameters its writes lead to through locals, positional parameters (the arguments their calls pass)
    and other instance variables. The way there reads the program's shape alone, never a type or a mark, so a
@@ -1554,11 +1720,12 @@ static int range_never_held(const NodeTable *nt, int lit) {
   }
   return 1;
 }
-/* the position of local `vn` among sc's positional parameters, -1 for a local that is none */
-static int range_src_param(Scope *sc, const char *vn) {
-  LocalVar *plv = scope_local(sc, vn);
+/* the position of local `sym`/`vn` among sc's positional parameters, -1 for a local that is none */
+static int range_src_param(const NodeTable *nt, Scope *sc, SpSymId sym, const char *vn) {
+  if (!sc->name || sc->def_node < 0 || !sc->nparams) return -1;
+  LocalVar *plv = scope_local_sym(nt, sc, sym);
   int pi = -1;
-  if (plv && plv->is_param && sc->name && sc->def_node >= 0)
+  if (plv && plv->is_param)
     for (int k = 0; k < sc->nparams; k++)
       if (sc->pnames[k] && sp_streq(sc->pnames[k], vn)) { pi = k; break; }
   if (pi >= 0 && ((sc->rest_idx >= 0 && pi >= sc->rest_idx) || (sc->kwrest_idx >= 0 && pi >= sc->kwrest_idx))) pi = -1;
@@ -1575,19 +1742,21 @@ static void range_srcs_walk(Compiler *c, int node, int rel, VoMemo *seen, RangeS
   else if (k == NK_CallNode) src = nt_ref(nt, node, "arguments") < 0 && nt_ref(nt, node, "block") < 0;
   else if (k == NK_InstanceVariableReadNode) {
     const char *iv = nt_str(nt, node, "name");
-    if (!iv || vo_seen_2d(seen, vo_key_slot(VOK_IVAR, 0, iv), 0, 0)) return;
-    int nw = 0;
-    const IvwEntry *ws = ivar_writes_named(nt, iv, &nw);
-    for (int i = 0; i < nw; i++) range_srcs_walk(c, nt_ref(nt, ws[i].id, "value"), rel + 1, seen, out);
+    int own = iv ? ivar_owner(c, node, NULL) : -1;
+    if (!iv || vo_seen_2d(seen, vo_key_slot(VOK_IVAR, own + 1, iv), 0, 0)) return;
+    int nw = 0, *ws = ivar_owner_write_ids(c, iv, own, &nw);
+    for (int i = 0; i < nw; i++) range_srcs_walk(c, nt_ref(nt, ws[i], "value"), rel + 1, seen, out);
+    free(ws);
     return;
   }
   else if (k == NK_LocalVariableReadNode) {
-    const char *vn = nt_str(nt, node, "name");
+    SpSymId vsym = nt_name_sym(nt, node);
+    const char *vn = nt_sym_cstr(nt, vsym);
     Scope *sc = vn ? comp_scope_of(c, node) : NULL;
     if (!sc) return;
     if (comp_scope_rest_param_is(sc, vn)) src = 1;   /* (its range_held mark) */
     else {
-      int si = (int)(sc - c->scopes), pi = range_src_param(sc, vn);
+      int si = (int)(sc - c->scopes), pi = range_src_param(nt, sc, vsym, vn);
       if (pi >= 0) {
         if (vo_seen_2d(seen, vo_key_param(si, pi), 0, 0)) return;
         const char *cnames[2] = { sc->name, sp_streq(sc->name, "initialize") ? "new" : NULL };
@@ -1615,9 +1784,9 @@ static void range_srcs_walk(Compiler *c, int node, int rel, VoMemo *seen, RangeS
   SP_VEC_ENSURE(out->node, out->cap, out->n + 1, 4);
   out->node[out->n++] = node;
 }
-/* ...instance variable iv's, kept while the node table, the scopes and their locals hold. Read before the next
-   ask: an ask may build the lists again. */
-static const RangeSrcs *ivar_range_srcs(Compiler *c, const char *iv) {
+/* ...instance variable iv's, read by owner own (ivar_owner), kept while the node table, the scopes and their locals
+   hold. Read before the next ask: an ask may build the lists again. */
+static const RangeSrcs *ivar_range_srcs(Compiler *c, const char *iv, int own) {
   static struct {
     const Compiler *c; const NodeTable *nt; unsigned long edits;
     unsigned ver, kver, sgen, sedit, rehomed, lgen; int count, nscopes;
@@ -1627,24 +1796,31 @@ static const RangeSrcs *ivar_range_srcs(Compiler *c, const char *iv) {
   if (k.c != c || k.nt != nt || k.edits != nt->edits || k.ver != nt->version || k.kver != nt->kind_retype_ver ||
       k.sgen != comp_scope_index_gen() || k.sedit != c->scope_edit_gen || k.rehomed != c->nscope_rewrites ||
       k.lgen != comp_locals_gen() || k.count != nt->count || k.nscopes != c->nscopes) {
-    for (int i = 0; i < k.names.n; i++) free(k.of[i].node);
+    for (int i = 0; i < k.names.n; i++) { free(k.of[i].node); free((char *)k.names.key[i]); }
     anh_free(&k.names);
     memset(&k.names, 0, sizeof k.names);
     k.c = c; k.nt = nt; k.edits = nt->edits; k.ver = nt->version; k.kver = nt->kind_retype_ver;
     k.sgen = comp_scope_index_gen(); k.sedit = c->scope_edit_gen; k.rehomed = c->nscope_rewrites;
     k.lgen = comp_locals_gen(); k.count = nt->count; k.nscopes = c->nscopes;
   }
-  int at = anh_find(&k.names, iv);
-  if (at >= 0) return &k.of[at];
+  char key[320], *long_key = NULL;
+  if (snprintf(key, sizeof key, "%d %s", own, iv) >= (int)sizeof key) {
+    long_key = sp_xmalloc(strlen(iv) + 16);
+    sprintf(long_key, "%d %s", own, iv);
+  }
+  const char *nm = long_key ? long_key : key;
+  int at = anh_find(&k.names, nm);
+  if (at >= 0) { free(long_key); return &k.of[at]; }
   RangeSrcs got = { 0 };
   VoMemo seen = { 0 };
-  vo_seen_2d(&seen, vo_key_slot(VOK_IVAR, 0, iv), 0, 0);
-  int nw = 0;
-  const IvwEntry *ws = ivar_writes_named(nt, iv, &nw);
-  for (int i = 0; i < nw; i++) range_srcs_walk(c, nt_ref(nt, ws[i].id, "value"), 1, &seen, &got);
+  vo_seen_2d(&seen, vo_key_slot(VOK_IVAR, own + 1, iv), 0, 0);
+  int nw = 0, *ws = ivar_owner_write_ids(c, iv, own, &nw);
+  for (int i = 0; i < nw; i++) range_srcs_walk(c, nt_ref(nt, ws[i], "value"), 1, &seen, &got);
+  free(ws);
   vo_memo_free(&seen);
   at = k.names.n;
-  anh_add(&k.names, iv);
+  anh_add(&k.names, sp_xstrdup(nm));
+  free(long_key);
   SP_VEC_ENSURE(k.of, k.cap, at + 1, 16);
   k.of[at] = got;
   return &k.of[at];
@@ -1695,10 +1871,11 @@ static int array_src_holds_range(VoWalk *w, Compiler *c, int recv, int depth) {
     const char *iv = nt_str(nt, recv, "name");
     if (!iv) return 0;
     VoFrame fr;
-    VoProbe pr = vo_pred_enter(vo_walk_memo(w), vo_key_slot(VOK_IVAR, 0, iv), depth, &fr);
+    int own = ivar_owner(c, recv, NULL);
+    VoProbe pr = vo_pred_enter(vo_walk_memo(w), vo_key_slot(VOK_IVAR, own + 1, iv), depth, &fr);
     if (pr != VOR_EXPLORE) return (int)pr;
     int r = 0;
-    const RangeSrcs *rs = ivar_range_srcs(c, iv);
+    const RangeSrcs *rs = ivar_range_srcs(c, iv, own);
     if (depth + rs->deep <= vo_walk_memo(w)->max_depth) {
       int n = rs->n;
       int *src = n ? sp_xmalloc(sizeof *src * (size_t)n) : NULL;   /* (an ask below may build the lists again) */
@@ -1708,7 +1885,7 @@ static int array_src_holds_range(VoWalk *w, Compiler *c, int recv, int depth) {
     }
     else {   /* (the way down may meet the depth cap, which answers yes) */
       int nw = 0;
-      int *ws = ivar_write_ids(nt, iv, &nw);
+      int *ws = ivar_owner_write_ids(c, iv, own, &nw);
       for (int i = 0; i < nw && !r; i++) r = array_src_holds_range(w, c, nt_ref(nt, ws[i], "value"), depth + 1);
       free(ws);
     }
@@ -1731,17 +1908,44 @@ static int array_src_holds_range(VoWalk *w, Compiler *c, int recv, int depth) {
     for (int i = 0; i < nl && !r; i++) r = array_src_holds_range(w, c, lv[i], depth + 1);
     return vo_pred_leave(vo_walk_memo(w), &fr, r);
   }
+  /* (a call of a program method that answers a positional parameter: the
+     argument the call passes, `def id(v) = v` of `id(h)[:k]`; its other
+     answers as above) */
+  if (rk == NK_CallNode && nt_ref(nt, recv, "block") < 0 && depth < 64) {
+    const char *nm = nt_str(nt, recv, "name");
+    int rr = nt_ref(nt, recv, "receiver");
+    int mi = nm && (rr < 0 || nt_kind(nt, rr) == NK_SelfNode) ? comp_self_call_mi(c, recv, nm) : -1;
+    if (mi < 0 || mi >= c->nscopes) return 0;
+    const Scope *ms = &c->scopes[mi];
+    int an = 0; const int *av = nt_call_args(nt, recv, &an);
+    if (ms->rest_idx >= 0 || ms->kwrest_idx >= 0 || nt_argv_has(nt, av, an, NT_ARG_SPLAT | NT_ARG_KEYWORDS | NT_ARG_BLOCK | NT_ARG_FORWARDING))
+      return 0;
+    VoFrame fr;
+    VoProbe pr = vo_pred_enter(vo_walk_memo(w), vo_key_elem(recv, 0), depth, &fr);
+    if (pr != VOR_EXPLORE) return (int)pr;
+    int lv[16], nl = method_value_leaves(c, mi, lv, 16), r = 0;
+    if (nl > 16) nl = 16;
+    for (int i = 0; i < nl && !r; i++) {
+      const char *pn = nt_kind(nt, lv[i]) == NK_LocalVariableReadNode && nt_int(nt, lv[i], "depth", 0) == 0 ? nt_str(nt, lv[i], "name") : NULL;
+      int pi = -1;
+      for (int q = 0; pn && q < ms->nparams; q++)
+        if (ms->pnames[q] && sp_streq(ms->pnames[q], pn)) { pi = q; break; }
+      r = pi >= 0 ? pi < an && array_src_holds_range(w, c, av[pi], depth + 1) : array_src_holds_range(w, c, lv[i], depth + 1);
+    }
+    return vo_pred_leave(vo_walk_memo(w), &fr, r);
+  }
   if (rk == NK_LocalVariableReadNode) {
-    const char *vn = nt_str(nt, recv, "name");
+    SpSymId vsym = nt_name_sym(nt, recv);
+    const char *vn = nt_sym_cstr(nt, vsym);
     Scope *sc = vn ? comp_scope_of(c, recv) : NULL;
     if (!vn || !sc) return 0;
     if (comp_scope_rest_param_is(sc, vn)) {
-      if (bam_is_wrapper(c, sc->idx) || local_slot_range_held(c, sc, vn)) return 1;
+      if (bam_is_wrapper(c, sc->idx) || local_slot_range_held(c, sc, vsym)) return 1;
     }
     int si = (int)(sc - c->scopes);
     /* (a positional parameter of a method: the arguments its calls pass,
        an initialize's those of `new`) */
-    int pi = range_src_param(sc, vn);
+    int pi = range_src_param(nt, sc, vsym, vn);
     if (pi >= 0) {
       VoFrame pfr;
       VoProbe pp = vo_pred_enter(vo_walk_memo(w), vo_key_param(si, pi), depth, &pfr);
@@ -1779,6 +1983,32 @@ static int range_vp_special(VoWalk *w, const VpLeaf *leaf, int depth, void *ud) 
   return leaf->kind == VPK_GAVE_UP ? 1 : 0;
 }
 
+/* The writes of `iv` that can store a Range: a literal of another kind cannot. The list of the last name asked
+   is kept while the node table stands, so K reads through one reader do not walk its K writes each. */
+static int ivar_range_writes(const NodeTable *nt, const char *iv, const int **out, const char **stable) {
+  static const NodeTable *seen;
+  static unsigned long edits;
+  static char name[256];
+  static int *v, n, cap;
+  static const char *written;   /* (the name as a write node has it, which outlives the caller's) */
+  if (seen != nt || edits != nt->edits || !sp_streq(name, iv)) {
+    seen = nt; edits = nt->edits; n = 0;
+    int nw = 0;
+    const IvwEntry *e = ivar_writes_named(nt, iv, &nw);
+    snprintf(name, sizeof name, "%s", iv);
+    written = nw ? nt_str(nt, e[0].id, "name") : NULL;
+    for (int i = 0; i < nw; i++) {
+      int val = nt_ref(nt, e[i].id, "value");
+      if (val < 0 || range_never_lit(nt, val)) continue;
+      SP_VEC_ENSURE(v, cap, n + 1, 8);
+      v[n++] = val;
+    }
+  }
+  *out = v;
+  *stable = written;
+  return n;
+}
+
 static VoAction range_value_node(VoWalk *w, int node, int depth, void *ud) {
   Compiler *c = ud;
   const NodeTable *nt = c->nt;
@@ -1790,16 +2020,20 @@ static VoAction range_value_node(VoWalk *w, int node, int depth, void *ud) {
     return local_range_held(c, node) ? VO_STOP_1 : VO_STOP_0;
   case NK_RangeNode:
     return VO_STOP_1;
+  /* (an assignment answers the value it stores, `def f = u = (q ? 0..1 : 2)`) */
+  case NK_LocalVariableWriteNode: case NK_InstanceVariableWriteNode:
+    return vo_walk_node(w, nt_ref(nt, node, "value"), depth + 1) ? VO_STOP_1 : VO_STOP_0;
   case NK_InstanceVariableReadNode: {
     /* an instance variable holds what its writes store (`@v = v` in
        initialize, read back by a reader `def v = @v`) */
     const char *iv = nt_str(nt, node, "name");
     if (!iv) return VO_STOP_0;
     VoFrame fr;
-    VoProbe pr = vo_pred_enter(vo_walk_memo(w), vo_key_slot(VOK_IVAR, 0, iv), depth, &fr);
+    int own = ivar_owner(c, node, NULL);
+    VoProbe pr = vo_pred_enter(vo_walk_memo(w), vo_key_slot(VOK_IVAR, own + 1, iv), depth, &fr);
     if (pr != VOR_EXPLORE) return pr ? VO_STOP_1 : VO_STOP_0;
     int nw = 0, res = 0;
-    int *ws = ivar_write_ids(nt, iv, &nw);
+    int *ws = ivar_owner_write_ids(c, iv, own, &nw);
     for (int i = 0; i < nw && !res; i++)
       if (vo_walk_node(w, nt_ref(nt, ws[i], "value"), depth + 1)) res = 1;
     free(ws);
@@ -1812,7 +2046,30 @@ static VoAction range_value_node(VoWalk *w, int node, int depth, void *ud) {
     if (recv >= 0 && nm && str_in(nm, elem_rd) && array_src_holds_range(w, c, recv, depth + 1))
       return VO_STOP_1;
     if (recv < 0 || nt_kind(nt, recv) == NK_SelfNode) mi = comp_self_call_mi(c, node, nm);
-    else if (ty_is_object(comp_ntype(c, recv))) mi = call_target(c, node, ty_object_class(comp_ntype(c, recv)), nm, 0, NULL);
+    else if (ty_is_object(comp_ntype(c, recv))) {
+      int k = ty_object_class(comp_ntype(c, recv));
+      mi = call_target(c, node, k, nm, 0, NULL);
+      int an = 0; nt_call_args(nt, node, &an);
+      /* an attribute reader has no scope: what its variable's writes store */
+      if (mi < 0 && nm && !an && call_attr_target(c, node, k, nm, 0, NULL)) {
+        char iv[256];
+        const int *vals = NULL;
+        const char *wn = NULL;
+        if (snprintf(iv, sizeof iv, "@%s", nm) >= (int)sizeof iv) return VO_STOP_0;
+        int nv = ivar_range_writes(nt, iv, &vals, &wn), hit = 0;
+        if (!nv) return VO_STOP_0;
+        VoFrame fr;
+        VoProbe pr = vo_pred_enter(vo_walk_memo(w), vo_key_slot(VOK_IVAR, 0, wn), depth, &fr);
+        if (pr != VOR_EXPLORE) return pr ? VO_STOP_1 : VO_STOP_0;
+        /* (a copy: the walk may ask for another name) */
+        int *own = sp_xmalloc(sizeof(int) * (size_t)nv);
+        memcpy(own, vals, sizeof(int) * (size_t)nv);
+        for (int i = 0; i < nv && !hit; i++) hit = vo_walk_node(w, own[i], depth + 1) != 0;
+        free(own);
+        if (vo_pred_leave(vo_walk_memo(w), &fr, hit)) return VO_STOP_1;
+      }
+    }
+    else mi = class_recv_user_cmethod(c, node, recv, nm);
     if (mi >= 0 && mi < c->nscopes && imemo_dep_on) imemo_dep_scope(mi);   /* (its ret_range) */
     return (mi >= 0 && mi < c->nscopes && c->scopes[mi].ret_range) ? VO_STOP_1 : VO_STOP_0;
   }
@@ -1835,6 +2092,14 @@ static int walk_range_source(Compiler *c, int node, VoNodeFn visit) {
   return vo_walk_run(c, &cfg, node, c);
 }
 
+/* (a builtin's Method wrapper, `def __bam_N(__bam_r, __bam_a) = __bam_r[__bam_a]`: its boxed argument is whatever a
+   `.call` of the Method passes, which no write in the program shows) */
+static int bam_boxed_arg(Compiler *c, int node) {
+  const char *vn = comp_ntype(c, node) == TY_POLY ? nt_str(c->nt, node, "name") : NULL;
+  if (!vn || strncmp(vn, "__bam_a", 7) != 0) return 0;
+  const Scope *s = comp_scope_of(c, node);
+  return s && s->def_node >= 0 && nt_str(c->nt, s->def_node, "bam_sym") != NULL;
+}
 /* Can node's value be a Range, by its form: a Range-typed value, a read of
    a slot one was written into, an arm of a conditional, or a call of a
    method whose value can be one (Scope.ret_range)? Read through VoWalk
@@ -1849,7 +2114,7 @@ int value_may_be_range(Compiler *c, int node) {
   case NK_RangeNode:
     return 1;
   case NK_LocalVariableReadNode:
-    return local_range_held(c, node);
+    return local_range_held(c, node) || bam_boxed_arg(c, node);
   case NK_IntegerNode: case NK_FloatNode: case NK_StringNode: case NK_InterpolatedStringNode:
   case NK_SymbolNode: case NK_InterpolatedSymbolNode: case NK_NilNode: case NK_TrueNode:
   case NK_FalseNode: case NK_ArrayNode: case NK_HashNode: case NK_SelfNode:
@@ -1876,15 +2141,54 @@ static int index_value_enum(Compiler *c, int v) {
   }
   return 0;
 }
+/* (each walk visits a node once: a local written from a program method's answer on itself, `v = id(v)`, comes
+   back to the same read, and a node seen again adds nothing) */
+static int *ime_seen, ime_cap, ime_gen, ime_depth;
+static int index_may_be_enum_at(Compiler *c, int node);
 static int index_may_be_enum(Compiler *c, int node) {
   const NodeTable *nt = c->nt;
   if (node < 0 || node >= nt->count) return 0;
+  if (ime_depth) return index_may_be_enum_at(c, node);
+  if (ime_cap < nt->count) {
+    ime_seen = realloc(ime_seen, sizeof(int) * (size_t)nt->count);
+    memset(ime_seen, 0, sizeof(int) * (size_t)nt->count);
+    ime_cap = nt->count; ime_gen = 0;
+  }
+  ime_gen++;
+  ime_depth++;
+  int r = index_may_be_enum_at(c, node);
+  ime_depth--;
+  return r;
+}
+static int index_may_be_enum_at(Compiler *c, int node) {
+  const NodeTable *nt = c->nt;
+  if (node < 0 || node >= nt->count) return 0;
+  if (node < ime_cap) { if (ime_seen[node] == ime_gen) return 0; ime_seen[node] = ime_gen; }
   if (comp_ntype(c, node) == TY_ENUMERATOR) return 1;
   NodeKind k = nt_kind(nt, node);
   if (k == NK_CallNode) {
     const char *nm = nt_str(nt, node, "name");
     int r = nt_ref(nt, node, "receiver");
     if (nm && sp_streq(nm, "[]") && r >= 0 && nt_kind(nt, r) == NK_ArrayNode && index_value_enum(c, r)) return 1;
+    /* (a program method's answer: an Enumerator it answers, or the argument of this call a parameter it answers
+       holds, `def id(v) = v` of `id((1..).step(2))`) */
+    if (r < 0 || nt_kind(nt, r) == NK_SelfNode) {
+      int mi = nm ? comp_self_call_mi(c, node, nm) : -1;
+      if (mi >= 0 && mi < c->nscopes) {
+        int lv[32], nl = method_value_leaves(c, mi, lv, 32);
+        int an = 0; const int *av = nt_call_args(nt, node, &an);
+        const Scope *ms = &c->scopes[mi];
+        for (int l = 0; l < nl; l++) {
+          if (comp_ntype(c, lv[l]) == TY_ENUMERATOR) return 1;
+          if (nt_kind(nt, lv[l]) != NK_LocalVariableReadNode || ms->rest_idx >= 0) continue;
+          const char *pn = nt_str(nt, lv[l], "name");
+          for (int p = 0; pn && p < ms->nparams && p < an; p++)
+            if (ms->pnames[p] && sp_streq(ms->pnames[p], pn) && nt_kind(nt, av[p]) != NK_SplatNode &&
+                index_may_be_enum(c, av[p]))
+              return 1;
+        }
+      }
+    }
     /* (a Range's blockless step or %, on a receiver that may be one) */
     return nm && (sp_streq(nm, "step") || sp_streq(nm, "%")) && r >= 0 && nt_ref(nt, node, "block") < 0 &&
            value_may_be_range(c, r);
@@ -1997,9 +2301,9 @@ static VoAction non_int_value_node(VoWalk *w, int node, int depth, void *ud) {
     const char *nm = nt_str(nt, node, "name");
     int recv = nt_ref(nt, node, "receiver");
     static const char *const elem_rd[] = { "[]", "at", "fetch", "first", "last", "sample", NULL };
-    /* (Object.new, BasicObject.new: no Integer is made by new) */
-    if (nm && (sp_streq(nm, "new") || sp_streq(nm, "allocate"))) return VO_STOP_1;
-    if (recv < 0 || !nm || !str_in(nm, elem_rd)) return VO_STOP_0;
+    /* A boxed call result can still be an object even if every use
+       expects an integer. Only element reads have a source proof below. */
+    if (recv < 0 || !nm || !str_in(nm, elem_rd)) return VO_STOP_1;
     if (array_src_holds_non_int(w, c, recv, depth + 1)) return VO_STOP_1;
     if (sp_streq(nm, "fetch")) {
       /* a miss answers the default or the block's value */
@@ -2071,6 +2375,11 @@ static int sp_name_collides_runtime(const char *n) {
        literal's handle, Enumerable#sum's state, an eql? set, a require's
        candidate file, a wide proc call's arguments, a String enumerator */
     "StringLiteral", "SumState", "EqlSet", "LoadCand", "ProcWide", "EnumStr",
+    "Addrinfo", "ChunkKeyRole", "CondVar", "CplxPart", "CplxWord", "DsendClass", "DsendRow", "DsendTable",
+    "DsymTab", "EnumDirect", "EnumRunStep", "FiberStorageHashOps", "GsubWalk", "HOrd", "InjectOp",
+    "IntBsearch", "MethodDef", "ObjPtrArray", "ObjRange", "PolyModeOps", "RangeSub", "RtClass",
+    "StringLineWalk", "SymArray", "TimeFrac", "TimeMar", "TimeRange",
+    "IntArrayPtrArray", "FloatArrayPtrArray", "StrArrayPtrArray", "SymArrayPtrArray", "PolyArrayPtrArray",
     /* Classes the runtime builds in C. A reopening is refused, but a NEW class
        of that name (`App::Mutex`, or OpenStruct without require "ostruct")
        would clash with the runtime's C names. The builtin-name checks read
@@ -2098,6 +2407,7 @@ static char *sp_class_c_name(const Compiler *c, const char *name) {
     if (!m) return sp_xstrdup(name);
     m[0] = 'u'; m[1] = '_'; memcpy(m + 2, name, n + 1);
   }
+  for (char *p = m; p && *p; p++) if (*p == ':') *p = '_';   /* (`Errno::ENOENT`) */
   if (!m || strlen(m) <= SP_CLASS_C_NAME_MAX) return m;
   char *s = malloc(SP_CLASS_C_NAME_MAX + 1);
   if (!s) return m;
@@ -2238,6 +2548,7 @@ int comp_class_in_namespace(const Compiler *c, int k) {
   return e >= 0 && e != comp_core_class(c, CORE_OBJECT);
 }
 
+const char *comp_class_sym(const ClassInfo *ci) { return ci->name && ci->c_name && strchr(ci->name, ':') ? ci->c_name : ci->name; }
 ClassInfo *comp_class_new(Compiler *c, const char *name, int def_node) {
   SP_VEC_ENSURE(c->classes, c->cclasses, c->nclasses + 1, 8);
   ClassInfo *ci = &c->classes[c->nclasses++];
@@ -2251,7 +2562,7 @@ ClassInfo *comp_class_new(Compiler *c, const char *name, int def_node) {
   ci->name = name ? sp_xstrdup(name) : NULL;
   class_hash_add(c, ci->idx);
   ci->c_name = sp_class_c_name(c, name);
-  ci->is_builtin_const = is_builtin_class_name(name) || is_builtin_module_const_name(name);
+  ci->is_builtin_const = is_builtin_class_name(name) || is_builtin_module_const_name(name) || is_builtin_exception_name(name);
   /* Creation is where a builtin's name becomes a class id. The fill moves
      to the class entity later (#9898); the first class of this name answers
      until then. */
@@ -2392,6 +2703,20 @@ void comp_class_set_def(Compiler *c, int k, int node) {
 int comp_core_class(const Compiler *c, int k) {
   return k < 0 ? -1 : c->core_cls[k];
 }
+/* See compiler.h */
+const char *comp_queue_wrapper(const Compiler *c, int ci) {
+  const char *b = ci >= 0 && ci < c->nclasses ? queue_base_builtin(c->classes[ci].name) : NULL;
+  int def = b ? c->classes[ci].def_node : -1;
+  return def >= 0 && nt_file_tier(c->nt, (int)nt_int(c->nt, def, "node_file", 0)) == SP_LIB_BUILTIN ? b : NULL;
+}
+/* See compiler.h */
+int comp_queue_base(const Compiler *c, const char *builtin) {
+  for (int k = 0; builtin && k < c->nclasses; k++) {
+    const char *b = comp_queue_wrapper(c, k);
+    if (b && sp_streq(b, builtin)) return k;
+  }
+  return -1;
+}
 /* The class of a builtin's name, through its core slot; a name no slot
    has is looked up by name as before (#10793) */
 int comp_builtin_class_named(Compiler *c, const char *name) {
@@ -2467,10 +2792,13 @@ int comp_attr_ivar_index(ClassInfo *ci, const char *base) {
   return idx;
 }
 
+static unsigned g_ivar_gen = 0;
+unsigned comp_ivar_gen(void) { return g_ivar_gen; }
+
 int comp_ivar_intern(ClassInfo *ci, const char *name, int side) {
   int idx = comp_ivar_index(ci, name);
   if (idx >= 0) {
-    if (side & ~ci->ivar_side[idx]) { ci->ivar_side[idx] |= (unsigned char)side; comp_touch_class(ci->idx); }
+    if (side & ~ci->ivar_side[idx]) { ci->ivar_side[idx] |= (unsigned char)side; g_ivar_gen++; comp_touch_class(ci->idx); }
     return idx;
   }
   if (ci->nivars >= ci->civars) {
@@ -2485,6 +2813,7 @@ int comp_ivar_intern(ClassInfo *ci, const char *name, int side) {
   CLASS_IVAR_ARRAYS(ZERO_IVAR_ARR)
 #undef ZERO_IVAR_ARR
   ci->ivar_side[ci->nivars] = (unsigned char)side;
+  g_ivar_gen++;
   comp_touch_class(ci->idx);    /* a new ivar is a change of the table */
   return ci->nivars++;
 }
@@ -2512,6 +2841,7 @@ int comp_inst_ivar_count(const ClassInfo *ci) {
 
 /* Swap ivars a and b of ci with every per-ivar fact. */
 static void ivar_entry_swap(ClassInfo *ci, int a, int b) {
+  g_ivar_gen++;
   char *nm = ci->ivars[a]; ci->ivars[a] = ci->ivars[b]; ci->ivars[b] = nm;
 #define SWAP_IVAR_ARR(f, T) do { T *_p = (T *)ci->f, _t = _p[a]; _p[a] = _p[b]; _p[b] = _t; } while (0);
   CLASS_IVAR_ARRAYS(SWAP_IVAR_ARR)
@@ -2612,10 +2942,12 @@ int comp_cvar_owner(const Compiler *c, int cid, const char *name) {
       if (m >= 0 && m < c->nclasses && comp_cvar_index(&c->classes[m], name) >= 0) return m;
     }
   }
-  /* and the modules it extends, whose methods `extend` copies in as the
-     class's class methods (`class Template; extend Handlers`): they read
-     the module's variable as well */
-  for (int p = cid; p >= 0; p = c->classes[p].parent) {
+  /* A module it extends gives the class none of its variables. Under a
+     prepended module, which is not looked up here, the extended one's is
+     still taken. */
+  int prepends = 0;
+  for (int p = cid; p >= 0; p = c->classes[p].parent) prepends |= c->classes[p].nprepended_mods > 0;
+  for (int p = cid; prepends && p >= 0; p = c->classes[p].parent) {
     const ClassInfo *ci = &c->classes[p];
     for (int i = ci->nextended_mods - 1; i >= 0; i--) {
       int m = ci->extended_mods[i];
@@ -3047,19 +3379,25 @@ int comp_cmethod_in_class(Compiler *c, int class_id, const char *name) {
 static unsigned cmc_shape = 0;
 void comp_class_shape_changed(void) { cmc_shape++; comp_touch_global(); }   /* (a parent link or an alias: every answer may read a chain) */
 unsigned comp_class_shape_gen(void) { return cmc_shape; }
-/* (aliased: a class aliases the name, so a lookup of it may hop to another name; shead: the scopes that define it,
-   linked by cmc_snext, each with the sides its class answers it on in cmc_sbits. comp_chain_classes reads them.) */
-typedef struct { const char *name; unsigned hash; unsigned char def_mask, aliased; int sid[7], shead; } CmcSlot;
+/* (aliased: a class aliases the name, so a lookup of it may hop to another name; is_pf: name ends in "#pf",
+   which chain_lookup_alias_pf resolves via its base name; shead: the scopes that define it, linked by
+   cmc_snext, each with the sides its class answers it on in cmc_sbits. comp_chain_classes reads them.) */
+typedef struct { const char *name; unsigned hash; unsigned char def_mask, aliased, is_pf; int sid[8], shead; } CmcSlot;
 typedef struct { int *resp; int n, gkey; } CmcResp;
 static CmcSlot *cmc_slots;
 static int *cmc_snext; static unsigned char *cmc_sbits, *cmc_acc_mask;
 static CmcResp *cmc_resp;
 static int cmc_cap = 0, cmc_nnames = 0, cmc_n = 0, cmc_resp_cap = 0;
 static unsigned cmc_epoch;   /* bumped when a slot's index can move: a clear, a growth */
-static const Compiler *cmc_c; static unsigned cmc_gen, cmc_shape_at, cmc_table_at, cmc_vis_at, cmc_mixin_at;
-static int cmc_nscopes = -1, cmc_nclasses = -1;
-enum { CMC_PCACHE_N = 2048 };
-static struct { const char *name; int j; unsigned epoch; char miss[24]; } cmc_pcache[CMC_PCACHE_N];
+static const Compiler *cmc_c; static uint64_t cmc_sym_id;
+static unsigned cmc_gen, cmc_shape_at, cmc_table_at, cmc_vis_at, cmc_mixin_at, cmc_scope_name_at;
+static int cmc_nscopes = -1, cmc_nclasses = -1, cmc_any_alias;
+enum { CMC_PCACHE_N = 4096 };
+/* Direct-mapped pointer cache for immutable name pointers (either nt->syms
+   interned strings or cmc_slots[j].name itself). Because no mutable/stack
+   pointer is ever entered and cmc_epoch bumps on clear/rehash/sym-table change,
+   a pointer + epoch match needs no string comparison. */
+static struct { const char *name; int j; unsigned epoch; } cmc_pcache[CMC_PCACHE_N];
 static int cmc_empty_resp;
 /* The answers by (slot id, class): the method (or reader found) and the
    class that defines it. A hash of the pairs asked, where each slot held
@@ -3098,14 +3436,31 @@ static void cmc_put(int sid, int k, int mi, int dc) {
   if (cmc_pair[h].sid < 0) cmc_pn++;
   cmc_pair[h] = (CmcPair){ sid, k, mi, dc };
 }
+static void cmc_bump_epoch(void) {
+  if (++cmc_epoch == 0) {
+    memset(cmc_pcache, 0, sizeof cmc_pcache);
+    cmc_epoch = 1;
+  }
+}
+/* Per reopened builtin class k, the program classes below a builtin under it (core_above_classes of each reaches k),
+   which no parent link joins to k: comp_chain_classes reads them for every name k defines. Built on first ask, gone
+   with the memo (cmc_clear) or when the classes grow. */
+static int **cab_below, *cab_n, cab_ncl = -1;
+static void cab_clear(void) {
+  for (int i = 0; cab_below && i < cab_ncl; i++) free(cab_below[i]);
+  free(cab_below); free(cab_n);
+  cab_below = NULL; cab_n = NULL; cab_ncl = -1;
+}
 static void cmc_clear(void) {
+  cab_clear();
   free(cmc_slots); free(cmc_snext); free(cmc_sbits); free(cmc_acc_mask);
   cmc_slots = NULL; cmc_snext = NULL; cmc_sbits = NULL; cmc_acc_mask = NULL; cmc_cap = cmc_nnames = cmc_n = 0;
   for (int i = 0; i < cmc_resp_cap; i++) free(cmc_resp[i].resp);
   free(cmc_resp);
   cmc_resp = NULL; cmc_resp_cap = 0;
   cmc_pairs_clear();
-  cmc_epoch++;
+  cmc_c = NULL; cmc_sym_id = 0; cmc_scope_name_at = 0;
+  cmc_bump_epoch();
 }
 /* Ensure cmc_slots has room for a new name and return its index. */
 static int cmc_slot_add(const char *name, unsigned char mask_bits) {
@@ -3121,7 +3476,7 @@ static int cmc_slot_add(const char *name, unsigned char mask_bits) {
       cmc_slots[j] = os[i];
     }
     free(os);
-    cmc_epoch++;
+    cmc_bump_epoch();
   }
   unsigned h0 = sp_strhash(name);
   unsigned mask = (unsigned)(cmc_cap - 1);
@@ -3136,15 +3491,69 @@ static int cmc_slot_add(const char *name, unsigned char mask_bits) {
   cmc_slots[j].name = name;
   cmc_slots[j].hash = h0;
   cmc_slots[j].def_mask = mask_bits;
-  cmc_slots[j].aliased = 0; cmc_slots[j].shead = -1;
-  for (int s = 0; s < 7; s++) cmc_slots[j].sid[s] = -1;
+  size_t nl = strlen(name);
+  cmc_slots[j].aliased = 0;
+  cmc_slots[j].is_pf = (unsigned char)(nl >= 4 && memcmp(name + nl - 3, "#pf", 3) == 0);
+  cmc_slots[j].shead = -1;
+  for (int s = 0; s < 8; s++) cmc_slots[j].sid[s] = -1;
   cmc_nnames++;
   return (int)j;
 }
-/* Pre-populate cmc_slots with every method/alias/reader/writer name defined
-   by any class in this frozen shape epoch, recording which sides (0..4) exist
-   anywhere in the program. Lookups for undefined names then return -2 in O(1)
-   without allocating a slot or polluting cmc_pair. */
+/* Pre-populate cmc_slots with every method/alias/reader/writer/vis/undef name
+   defined by any class in this frozen shape epoch, recording which sides
+   (def_mask bits 0..7) exist anywhere in the program. Lookups for undefined
+   names then return -2 in O(1) without allocating a slot or polluting cmc_pair. */
+/* (a scope's slot: the sides its class answers its name on, linked into the name's scopes) */
+static int cmc_slot_find(const char *name) {
+  unsigned h0 = sp_strhash(name), mask = (unsigned)(cmc_cap - 1);
+  for (unsigned j = h0 & mask; cmc_cap && cmc_slots[j].name; j = (j + 1) & mask)
+    if (cmc_slots[j].hash == h0 && (cmc_slots[j].name == name || sp_streq(cmc_slots[j].name, name))) return (int)j;
+  return -1;
+}
+static unsigned char cmc_scope_bits(Compiler *c, int s) {
+  const Scope *sc = &c->scopes[s];
+  if (!sc->name || sc->class_id < 0 || sc->attr_version) return 0;
+  unsigned char bits = 0;
+  if (sm_owns_side(c, s, sc->class_id, 0)) bits |= (1u << 0) | (1u << 2);
+  if (sm_owns_side(c, s, sc->class_id, 1)) bits |= (1u << 1);
+  if (sm_owns_side(c, s, sc->class_id, 2)) bits |= (1u << 2);
+  return bits;
+}
+static void cmc_scope_note(Compiler *c, int s, int added) {
+  unsigned char bits = cmc_scope_bits(c, s);
+  const char *nm = c->scopes[s].name;
+  cmc_sbits[s] = bits;
+  cmc_snext[s] = -1;
+  int j = bits ? cmc_slot_add(nm, bits) : added && nm ? cmc_slot_find(nm) : -1;
+  if (j >= 0) {
+    if (bits) { cmc_snext[s] = cmc_slots[j].shead; cmc_slots[j].shead = s; }
+    if (!added) return;
+    /* (and the name's older scopes asked again: the new one may stand over one, which then owns no side) */
+    int *at = &cmc_slots[j].shead;
+    while (*at >= 0) {
+      int t = *at;
+      if (t != s && !(cmc_sbits[t] = cmc_scope_bits(c, t))) *at = cmc_snext[t];
+      else at = &cmc_snext[t];
+    }
+    /* (the answers kept of the name are dropped: its slot asks afresh under new ids, the old pairs unread) */
+    for (int i = 0; i < 8; i++) {
+      int sid = cmc_slots[j].sid[i];
+      if (sid >= 0 && sid < cmc_resp_cap) { free(cmc_resp[sid].resp); cmc_resp[sid].resp = NULL; cmc_resp[sid].n = -1; }
+      cmc_slots[j].sid[i] = -1;
+    }
+  }
+}
+/* Scopes made since the table was populated (a version's entry, made one at a time while the plan asks), with
+   nothing else moved: only their names' slots change, so they are added, where a populate of every scope for each
+   would make the plan's work grow as the square of the entries. Not where a class aliases a name: a lookup of one
+   hops to another name's slot, whose answers would be kept */
+static void cmc_scopes_added(Compiler *c) {
+  cmc_snext = sp_xrealloc(cmc_snext, sizeof(int) * (size_t)(c->nscopes + 1));
+  cmc_sbits = sp_xrealloc(cmc_sbits, (size_t)c->nscopes + 1);
+  for (int s = cmc_nscopes; s < c->nscopes; s++) cmc_scope_note(c, s, 1);
+  cmc_nscopes = c->nscopes;
+  cmc_bump_epoch();   /* (a name the cache held as no class's may be one now) */
+}
 static void cmc_def_populate(Compiler *c) {
   int est = c->nscopes / 4 + 64;
   int cap = 512;
@@ -3153,23 +3562,14 @@ static void cmc_def_populate(Compiler *c) {
   cmc_cap = cap;
   cmc_snext = sp_xmalloc(sizeof(int) * (size_t)(c->nscopes + 1));
   cmc_sbits = sp_xcalloc((size_t)c->nscopes + 1, 1);
-  for (int s = 0; s < c->nscopes; s++) {
-    const Scope *sc = &c->scopes[s];
-    if (!sc->name || sc->class_id < 0 || sc->attr_version) continue;
-    unsigned char bits = 0;
-    if (sm_owns_side(c, s, sc->class_id, 0)) bits |= (1u << 0) | (1u << 2);
-    if (sm_owns_side(c, s, sc->class_id, 1)) bits |= (1u << 1);
-    if (sm_owns_side(c, s, sc->class_id, 2)) bits |= (1u << 2);
-    if (bits) {
-      int j = cmc_slot_add(sc->name, bits);
-      cmc_sbits[s] = bits; cmc_snext[s] = cmc_slots[j].shead; cmc_slots[j].shead = s;
-    }
-  }
+  for (int s = 0; s < c->nscopes; s++) cmc_scope_note(c, s, 0);
+  cmc_any_alias = 0;
   for (int k = 0; k < c->nclasses; k++) {
     const ClassInfo *ci = &c->classes[k];
     for (int i = 0; i < ci->naliases; i++) {
       const char *an = ci->alias_new[i];
       if (!an) continue;
+      cmc_any_alias = 1;
       unsigned char bits = ci->alias_sg[i] == 1 ? (1u << 1) : ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5));
       int j = cmc_slot_add(an, bits);
       cmc_slots[j].aliased = 1;
@@ -3180,6 +3580,12 @@ static void cmc_def_populate(Compiler *c) {
       if (ci->writers[i]) cmc_slot_add(ci->writers[i], 1u << 4);
     for (int i = 0; i < ci->nvis; i++)
       if (ci->vis_names[i]) cmc_slot_add(ci->vis_names[i], 1u << 5);
+    for (int i = 0; i < ci->ncm_vis; i++)
+      if (ci->cm_vis_names[i]) cmc_slot_add(ci->cm_vis_names[i], 1u << 6);
+    for (int i = 0; i < ci->nxcm_vis; i++)
+      if (ci->xcm_vis_names[i]) cmc_slot_add(ci->xcm_vis_names[i], 1u << 6);
+    for (int i = 0; i < ci->nundefs; i++)
+      if (ci->undefs[i]) cmc_slot_add(ci->undefs[i], 1u << 7);
   }
   cmc_acc_mask = sp_xcalloc((size_t)(c->nclasses > 0 ? c->nclasses : 1), 1);
   for (int k = 0; k < c->nclasses; k++) {
@@ -3197,48 +3603,62 @@ static void cmc_def_populate(Compiler *c) {
     }
     cmc_acc_mask[k] = m;
   }
+  /* Bit 2 (4u) marks classes with at least one subclass (by parent link), so
+     non-aliased single-owner methods on leaf classes can answer chain_lookup_at
+     in O(1) without touching cmc_pair. */
+  for (int k = 0; k < c->nclasses; k++) {
+    int p = c->classes[k].parent;
+    if (p >= 0 && p < c->nclasses && p != k) cmc_acc_mask[p] |= 4u;
+    /* (a reopened builtin answers too for the classes under a builtin it is above, chain_lookup_core_above) */
+    if (c->classes[k].core_slot >= 0) cmc_acc_mask[k] |= 4u;
+  }
 }
 /* (is_cm is 0 the instance side, 1 the class side, 2 a capture's, 3 and 4
    the reader and writer chains of accessor_chain, 5 comp_method_vis_declared,
-   and 6 comp_member_in_chain's ranked method-vs-reader answer; a reader,
-   writer or visibility added drops the answers too.) */
+   6 comp_cmethod_vis_declared, and 7 comp_member_in_chain's ranked
+   method-vs-reader answer; def_mask bit 7 marks names with any class undef;
+   a reader, writer, visibility or undef added drops the answers too.) */
+int comp_lookup_stamp(const Compiler *c, unsigned out[COMP_LOOKUP_STAMP]) {
+  if (!sm_frozen || mv_n) return 0;
+  unsigned v[COMP_LOOKUP_STAMP] = { sm_gen, cmc_shape, comp_table_gen, comp_vis_gen, c->mixin_gen, (unsigned)c->nscopes,
+    (unsigned)c->nclasses, c->nscope_rewrites, (unsigned)c->ver_built, (unsigned)c->nver_entries,
+    c->scope_name_gen };
+  memcpy(out, v, sizeof v);
+  return 1;
+}
 /* The slot of name in the pre-populated table, -1 when the memo cannot be
    trusted now, or -2 when no class defines/aliases `name` at all. */
 static int cmc_slot_idx(Compiler *c, const char *name) {
   if (!sm_frozen || mv_n || !name || c->nclasses <= 0) return -1;
-  if (cmc_c != c || cmc_gen != sm_gen || cmc_shape_at != cmc_shape ||
-      cmc_nscopes != c->nscopes || cmc_nclasses != c->nclasses || cmc_table_at != comp_table_gen ||
-      cmc_vis_at != comp_vis_gen || cmc_mixin_at != c->mixin_gen) {
+  uint64_t sym_id = c->nt ? c->nt->sym_table_id : 0;
+  int same = cmc_c == c && cmc_sym_id == sym_id && cmc_gen == sm_gen && cmc_shape_at == cmc_shape &&
+             cmc_nclasses == c->nclasses && cmc_table_at == comp_table_gen && cmc_vis_at == comp_vis_gen &&
+             cmc_mixin_at == c->mixin_gen && cmc_scope_name_at == c->scope_name_gen;
+  if (same && cmc_nscopes < c->nscopes && !cmc_any_alias) cmc_scopes_added(c);
+  else if (!same || cmc_nscopes != c->nscopes) {
     cmc_clear();
-    cmc_c = c; cmc_gen = sm_gen; cmc_shape_at = cmc_shape; cmc_table_at = comp_table_gen;
-    cmc_vis_at = comp_vis_gen; cmc_mixin_at = c->mixin_gen;
+    cmc_c = c; cmc_sym_id = sym_id; cmc_gen = sm_gen; cmc_shape_at = cmc_shape; cmc_table_at = comp_table_gen;
+    cmc_vis_at = comp_vis_gen; cmc_mixin_at = c->mixin_gen; cmc_scope_name_at = c->scope_name_gen;
     cmc_nscopes = c->nscopes; cmc_nclasses = c->nclasses;
     cmc_def_populate(c);
   }
   unsigned pi = (unsigned)(((uintptr_t)name >> 3) ^ ((uintptr_t)name >> 14)) & (CMC_PCACHE_N - 1);
-  if (cmc_pcache[pi].name == name && cmc_pcache[pi].epoch == cmc_epoch) {
-    int pj = cmc_pcache[pi].j;
-    if (pj >= 0) {
-      if (cmc_slots[pj].name && (cmc_slots[pj].name == name || sp_streq(cmc_slots[pj].name, name))) return pj;
-    }
-    else if (pj == -2 && sp_streq(cmc_pcache[pi].miss, name)) {
-      return -2;
-    }
-  }
+  if (cmc_pcache[pi].name == name && cmc_pcache[pi].epoch == cmc_epoch)
+    return cmc_pcache[pi].j;
   unsigned h0 = sp_strhash(name);
   unsigned mask = (unsigned)(cmc_cap - 1);
   unsigned j = h0 & mask;
   while (cmc_slots[j].name) {
     if (cmc_slots[j].hash == h0 && (cmc_slots[j].name == name || sp_streq(cmc_slots[j].name, name))) {
-      cmc_pcache[pi].name = name; cmc_pcache[pi].j = (int)j; cmc_pcache[pi].epoch = cmc_epoch;
+      if (cmc_slots[j].name == name || nt_sym_is_ptr(c->nt, name, h0)) {
+        cmc_pcache[pi].name = name; cmc_pcache[pi].j = (int)j; cmc_pcache[pi].epoch = cmc_epoch;
+      }
       return (int)j;
     }
     j = (j + 1) & mask;
   }
-  size_t nl = strlen(name);
-  if (nl < sizeof cmc_pcache[pi].miss) {
+  if (nt_sym_is_ptr(c->nt, name, h0)) {
     cmc_pcache[pi].name = name; cmc_pcache[pi].j = -2; cmc_pcache[pi].epoch = cmc_epoch;
-    memcpy(cmc_pcache[pi].miss, name, nl + 1);
   }
   return -2;
 }
@@ -3247,7 +3667,7 @@ static int cmc_slot_idx(Compiler *c, const char *name) {
    -2 when no class defines/aliases `name` on side `is_cm`. */
 static int cmc_slot_at(int j, int is_cm) {
   if (j < 0) return j;
-  if (is_cm < 6 && !(cmc_slots[j].def_mask & (1u << is_cm))) return -2;
+  if (is_cm < 7 && !(cmc_slots[j].def_mask & (1u << is_cm))) return -2;
   int sid = cmc_slots[j].sid[is_cm];
   if (sid < 0) sid = cmc_slots[j].sid[is_cm] = cmc_n++;
   return sid;
@@ -3259,6 +3679,32 @@ static int cmc_slot(Compiler *c, const char *name, int is_cm) {
    at an alias of it) in the scopes of the classes of the asked class's parent chain, and a scope answers for the
    class it is a method of (sm_owns_side), on the sides cmc_def_populate noted for it: so the classes that may
    answer are the classes of those scopes and their descendants. */
+static int core_above_classes(Compiler *c, int from, int root, int *out, int cap);
+/* cab_below's list for reopened builtin class k into *out; its length */
+static int cab_classes_below(Compiler *c, int k, const int **out) {
+  if (cab_ncl != c->nclasses) {
+    cab_clear();
+    cab_ncl = c->nclasses;
+    cab_below = sp_xcalloc((size_t)cab_ncl + 1, sizeof *cab_below);
+    cab_n = sp_xcalloc((size_t)cab_ncl + 1, sizeof *cab_n);
+    int *caps = sp_xcalloc((size_t)cab_ncl + 1, sizeof *caps);
+    for (int q = 0; q < cab_ncl; q++) {
+      if (comp_class_is_module(c, &c->classes[q])) continue;
+      int root = q, g = 0;
+      while (c->classes[root].parent >= 0 && g++ <= cab_ncl) root = c->classes[root].parent;
+      int ks[32], nk = core_above_classes(c, q, root, ks, 32);
+      for (int i = 0; i < nk; i++) {
+        int a = ks[i];
+        if (a == q || a < 0 || a >= cab_ncl) continue;
+        SP_VEC_ENSURE(cab_below[a], caps[a], cab_n[a] + 1, 4);
+        cab_below[a][cab_n[a]++] = q;
+      }
+    }
+    free(caps);
+  }
+  *out = k >= 0 && k < cab_ncl ? cab_below[k] : NULL;
+  return k >= 0 && k < cab_ncl ? cab_n[k] : 0;
+}
 int comp_chain_classes(Compiler *c, const char *name, int is_cm, int **out, int *n) {
   *out = NULL; *n = 0;
   if (is_cm < 0 || is_cm > 2) return 0;
@@ -3275,6 +3721,14 @@ int comp_chain_classes(Compiler *c, const char *name, int is_cm, int **out, int 
     SP_VEC_ENSURE(v, cap, cnt + 1 + nd, 8);
     v[cnt++] = k;
     for (int i = 0; i < nd; i++) v[cnt++] = ds[i];
+    /* (a reopened builtin class answers too for the program classes below a builtin under it, which no parent link
+       joins to it: `class Exception; def m` for `class E < RuntimeError`, chain_lookup_core_above) */
+    if (c->classes[k].core_slot >= 0 && !comp_class_is_module(c, &c->classes[k])) {
+      const int *bs = NULL;
+      int nb = cab_classes_below(c, k, &bs);
+      SP_VEC_ENSURE(v, cap, cnt + nb, 8);
+      for (int i = 0; i < nb; i++) v[cnt++] = bs[i];
+    }
   }
   if (cnt > 1) {
     qsort(v, (size_t)cnt, sizeof *v, smx_int_cmp);
@@ -3286,8 +3740,83 @@ int comp_chain_classes(Compiler *c, const char *name, int is_cm, int **out, int 
   return 1;
 }
 static const char *resolve_alias_side(Compiler *c, int class_id, const char *name, int *start_cls, int *builtin, int sg);
+static int chain_lookup(Compiler *c, int class_id, const char *name, int *def_class, int is_cm);
+/* `al#pf`, the proc form super asks for, where `al` is an alias of a method
+   under another name: that method's own proc form, or -1 */
+static int chain_lookup_alias_pf(Compiler *c, int class_id, const char *name, int *def_class, int is_cm) {
+  size_t n = strlen(name);
+  char base[256];
+  if (n < 4 || n - 3 >= sizeof base || strcmp(name + n - 3, "#pf") != 0) return -1;
+  memcpy(base, name, n - 3);
+  base[n - 3] = 0;
+  int m = chain_lookup(c, class_id, base, def_class, is_cm);
+  if (m < 0 || !c->scopes[m].pf_clone || !c->scopes[m].name || sp_streq(c->scopes[m].name, base)) return -1;
+  return c->scopes[m].pf_clone - 1;
+}
+int class_builtin_parent(Compiler *c, int cid);   /* codegen.c */
+/* The program's reopenings of the builtin classes and modules that root's builtin superclass descends from, in
+   CRuby's lookup order, into out (at most cap); how many. A reopening that is a class of root's own chain is asked
+   there already. */
+static int core_above_classes(Compiler *c, int from, int root, int *out, int cap) {
+  if (root < 0 || root >= c->nclasses || comp_class_is_module(c, &c->classes[root])) return 0;
+  /* (a reopened builtin at the root goes on into the builtins above it for a program class below it, `class String`
+     for `class S < String`; for the reopened builtin's own instances, `5.m` with `class Numeric; def m`, the
+     builtin's existing path answers) */
+  if (c->classes[root].core_slot >= 0 && from == root) return 0;
+  const char *bn = c->classes[root].core_slot >= 0 ? core_class_name(c->classes[root].core_slot)
+                                                    : builtin_class_name_of_id(class_builtin_parent(c, root)), *a;
+  int n = 0;
+  /* (up to Object: Object, Kernel and BasicObject reopenings already answer for every class) */
+  int obj = builtin_core_class_slot("Object");
+  for (int i = 0; bn && n < cap && (a = builtin_ancestor_at(bn, i)); i++) {
+    int slot = builtin_core_class_slot(a);
+    if (slot < 0) continue;
+    if (builtin_core_is_a(obj, slot)) break;
+    int k = comp_core_class(c, slot);
+    if (k >= 0 && k != root) out[n++] = k;
+  }
+  return n;
+}
+/* The method `name` that a class reopening above root (core_above_classes) holds, its class into *dc; -1 for none
+   (and for a name the builtin superclass answers).
+   A reopened builtin module (Enumerable, Comparable) answers only through the copies its hosts already get, where self
+   keeps the receiver's own type, so it is left to them. */
+static int chain_lookup_core_above(Compiler *c, int from, int root, const char *name, int *dc) {
+  /* (a name the builtin superclass itself answers keeps the builtin's own path, a reopened Exception's `cause`) */
+  const char *bn = root >= 0 && root < c->nclasses && c->classes[root].core_slot >= 0 ? core_class_name(c->classes[root].core_slot)
+                                                                                      : builtin_class_name_of_id(class_builtin_parent(c, root));
+  const char *a;
+  for (int i = 0; bn && (a = builtin_ancestor_at(bn, i)); i++)
+    if (builtin_owns_instance_method(a, name)) return -1;
+  int ks[32], n = core_above_classes(c, from, root, ks, 32);
+  for (int i = 0; i < n; i++) {
+    if (comp_class_is_module(c, &c->classes[ks[i]])) continue;
+    int m = sm_lookup(c, ks[i], name, 0);
+    if (m >= 0) { *dc = ks[i]; IMEMO_DEP_SCOPE(m); return m; }
+  }
+  return -1;
+}
 static int chain_lookup_at(Compiler *c, int class_id, const char *name, int *def_class, int is_cm, int j) {
-  int sid = class_id >= 0 && class_id < c->nclasses ? cmc_slot_at(j, is_cm) : -1;
+  int sid = -1;
+  if (class_id >= 0 && class_id < c->nclasses) {
+    if (j == -2) return -1;
+    if (j >= 0) {
+      if (!(cmc_slots[j].def_mask & (1u << is_cm))) return -1;
+      if (!cmc_slots[j].aliased && !cmc_slots[j].is_pf) {
+        int s = cmc_slots[j].shead;
+        if (s >= 0 && cmc_snext[s] < 0) {
+          int owner = c->scopes[s].class_id;
+          if (owner == class_id) {
+            if (def_class) *def_class = owner;
+            return s;
+          }
+          if ((unsigned)owner < (unsigned)c->nclasses && !(cmc_acc_mask[owner] & 4u))
+            return -1;
+        }
+      }
+    }
+    sid = cmc_slot_at(j, is_cm);
+  }
   if (sid == -2) return -1;
   if (sid >= 0) {
     int kdc = -1, kmi = cmc_get(sid, class_id, &kdc);
@@ -3297,14 +3826,20 @@ static int chain_lookup_at(Compiler *c, int class_id, const char *name, int *def
     }
   }
   int start = class_id, mi = -1, dc = -1, bi = 0;
+  if ((mi = chain_lookup_alias_pf(c, class_id, name, def_class, is_cm)) >= 0) return mi;
   const char *rn = resolve_alias_side(c, class_id, name, &start, &bi, is_cm == 1 ? 1 : 2);
   /* an alias that captured a builtin's method names no method of the
      program's, whatever the class defines of that name later */
   if (bi && !sp_streq(rn, name)) start = -1;
+  int root = -1;
   for (int cid = start; cid >= 0; cid = c->classes[cid].parent) {
     int m = sm_lookup(c, cid, rn, is_cm);
     if (m >= 0) { IMEMO_DEP_SCOPE(m); mi = m; dc = cid; break; }
+    root = cid;
   }
+  /* (past the chain's root, the builtin classes and modules its builtin superclass descends from: the program's
+     reopening of one, `class Exception; def m` above `class E < RuntimeError`, holds the instance methods it adds) */
+  if (mi < 0 && root >= 0 && is_cm == 0 && !bi) mi = chain_lookup_core_above(c, start, root, rn, &dc);
   /* A class-side alias of an inherited method resumes at the ancestor that
      owned it, but the receiver's own copy of that body (one made for a class
      below, which runs it with that class as self) is the same method */
@@ -3463,16 +3998,26 @@ static int sm_version_behind_extend(Compiler *c, int class_id, const char *name,
   return -1;
 }
 
+/* The class after k on the chain comp_method_version walks: its parent, and
+   for a Struct.new or Data.define class's class side, which holds none, Struct or Data,
+   where the program reopens it (`def Struct.t` is a version a record's
+   call meets ahead of the record's own) */
+static int mv_next(Compiler *c, int k, int is_cm) {
+  const ClassInfo *ci = &c->classes[k];
+  if (!is_cm || ci->parent >= 0 || !(ci->is_struct || ci->is_data)) return ci->parent;
+  int b = comp_core_class(c, ci->is_data ? CORE_DATA : CORE_STRUCT);
+  return b >= 0 && b != k && !c->classes[b].is_struct && !c->classes[b].is_data ? b : -1;
+}
 int comp_method_version(Compiler *c, int class_id, const char *name, int is_cm, int def_node, int *def_class) {
   int mi = -1, dc = class_id;
   if (class_id < 0) mi = sm_version(c, -1, name, 0, def_node);
-  else for (; dc >= 0; dc = c->classes[dc].parent)
+  else for (; dc >= 0; dc = mv_next(c, dc, is_cm))
     if ((mi = sm_version(c, dc, name, is_cm, def_node)) >= 0 ||
         (is_cm && name && def_node >= 0 && (mi = sm_version_behind_extend(c, dc, name, def_node)) >= 0)) break;
   if (mi < 0) {
     dc = class_id;
     if (class_id < 0) mi = sm_version_renamed(c, -1, 0, def_node);
-    else for (; dc >= 0; dc = c->classes[dc].parent)
+    else for (; dc >= 0; dc = mv_next(c, dc, is_cm))
       if ((mi = sm_version_renamed(c, dc, is_cm, def_node)) >= 0) break;
   }
   /* an instance chain ends at Object, whose methods the top level defines */
@@ -3731,7 +4276,8 @@ int comp_ty_ary_root(Compiler *c, TyKind t) {
    Hash or a String */
 int comp_ty_arysub_array(Compiler *c, TyKind t) {
   return comp_ty_ary_root(c, t) >= 0 && !c->classes[ty_object_class(t)].ary_hash &&
-         !c->classes[ty_object_class(t)].ary_str && !c->classes[ty_object_class(t)].ary_range;
+         !c->classes[ty_object_class(t)].ary_str && !c->classes[ty_object_class(t)].ary_range &&
+         !comp_ary_is_time(c, ty_object_class(t));
 }
 /* An Array subclass nothing is ever put into holds boxed values, as an empty
    `[]` that never settles does. While the inference is still optimistic an
@@ -3946,7 +4492,9 @@ int comp_arysub_call(Compiler *c, int id, TyKind rt, TyKind *kind) {
   if (!n || is_kind_query(n)) return 0;
   MtabMark mt_was = mtab_push_in(c, id);   /* (what the call's name asks of the subclass's chain is the call's) */
   /* (the identity a dispatch over a splat leaves, nt_set_itself_call, is no builtin method: its value is the instance) */
-  int builtin = (cplan_builtin_call(c, id) && !is_itself_name(n)) || comp_arysub_name_is_array(c, id, cid, n);
+  /* (nor is a super into dup or clone of an Array or Hash subclass the embedded value's: the copy is of the class) */
+  int copies = is_object_copy(n) && (comp_ary_is_array_proper(c, cid) || comp_ary_is_hash(c, cid));
+  int builtin = (cplan_builtin_call(c, id) && !is_itself_name(n) && !copies) || comp_arysub_name_is_array(c, id, cid, n);
   mtab_pop(c, mt_was);
   if (!builtin) return 0;
   /* an undef_method of the name on the subclass's chain that has run where
@@ -4010,6 +4558,12 @@ int comp_arysub_self_result(Compiler *c, int id, int hash) {
   /* Time's conversions in place answer the Time they changed: the instance */
   if (hash == 3) {
     const char *n = nt_str(c->nt, id, "name");
+    /* clamp between two of the receiver's own class gives one of the three */
+    int ac = 0; const int *av = nt_call_args(c->nt, id, &ac);
+    int recv = nt_ref(c->nt, id, "receiver");
+    if (n && sp_streq(n, "clamp") && ac == 2 && recv >= 0 && comp_ntype(c, av[0]) == comp_ntype(c, recv) &&
+        comp_ntype(c, av[1]) == comp_ntype(c, recv))
+      return !comp_time_reopen_defines(c, n);
     /* (not a name the program's reopen of Time defines: its own method answers) */
     return n && (sp_streq(n, "utc") || sp_streq(n, "gmtime") || sp_streq(n, "localtime") || sp_streq(n, "__sp_time_set")) &&
            (sp_streq(n, "__sp_time_set") || !comp_time_reopen_defines(c, n));
@@ -4080,7 +4634,9 @@ int comp_arysub_kernel_array(Compiler *c, int id) {
 int comp_builtin_kind_reopen_mi(Compiler *c, int id, TyKind t, const char *name) {
   int cn = t == TY_INT || t == TY_FLOAT || t == TY_STRING || t == TY_SYMBOL ||
            ty_is_array(t) || ty_is_obj_array(t) || ty_is_hash(t) || t == TY_ENUMERATOR
-           ? core_of_type(t) : -1;
+           ? core_of_type(t)
+           /* (a Range where the reopening's methods take self boxed) */
+           : g_range_self_boxed && ty_range_reopened(t) ? CORE_RANGE : -1;
   if (cn < 0 || !name) return -1;
   int ci = comp_core_class(c, cn);
   if (ci < 0) return -1;
@@ -4194,15 +4750,28 @@ void comp_cmethod_extend_vis_set(ClassInfo *ci, const char *name, int kind) {
    does not reach past a subclass's own `def self.name`. */
 int comp_cmethod_vis_declared(Compiler *c, int class_id, const char *name, int *at) {
   if (!name) return SP_VIS_PUBLIC;
+  int sid = class_id >= 0 && class_id < c->nclasses ? cmc_slot(c, name, 6) : -1;
+  if (sid == -2) return SP_VIS_PUBLIC;
+  if (sid >= 0) {
+    int kdc = -1, kv = cmc_get(sid, class_id, &kdc);
+    if (kv != -2) {
+      if (kdc >= 0 && at) *at = kdc;
+      return kv;
+    }
+  }
+  int v = SP_VIS_PUBLIC, dc = -1;
   for (int cid = class_id; cid >= 0; cid = c->classes[cid].parent) {
     ClassInfo *ci = &c->classes[cid];
     for (int i = 0; i < ci->ncm_vis; i++)
-      if (sp_streq(ci->cm_vis_names[i], name)) { if (at) *at = cid; return ci->cm_vis_kinds[i]; }
+      if (sp_streq(ci->cm_vis_names[i], name)) { dc = cid; v = ci->cm_vis_kinds[i]; goto done; }
     for (int i = 0; i < ci->nxcm_vis; i++)
-      if (sp_streq(ci->xcm_vis_names[i], name)) { if (at) *at = cid; return ci->xcm_vis_kinds[i]; }
+      if (sp_streq(ci->xcm_vis_names[i], name)) { dc = cid; v = ci->xcm_vis_kinds[i]; goto done; }
     if (comp_cmethod_in_class(c, cid, name) >= 0) break;
   }
-  return SP_VIS_PUBLIC;
+done:
+  if (sid >= 0) cmc_put(sid, class_id, v, dc);
+  if (dc >= 0 && at) *at = dc;
+  return v;
 }
 
 int comp_method_vis(ClassInfo *ci, const char *name) {
@@ -4219,13 +4788,39 @@ int comp_method_vis_in_chain(Compiler *c, int class_id, const char *name) {
    method copied in from an included module carries the module's declaration:
    the copy's scope names the module (origin_module_ci) and the module's own
    table holds the `private`/`protected` its body said. */
+static int core_above_classes(Compiler *c, int from, int root, int *out, int cap);
 static int vis_declared_in_chain(Compiler *c, int class_id, const char *name, int *at) {
+  int root = -1;
   for (int cid = class_id; cid >= 0; cid = c->classes[cid].parent) {
     ClassInfo *ci = &c->classes[cid];
     int i = vis_ix_find(ci, name);
     if (i >= 0) { if (at) *at = cid; return ci->vis_kinds[i]; }
+    root = cid;
+  }
+  /* (and the reopenings of the builtins above the chain's builtin superclass, chain_lookup_core_above) */
+  int ks[32], n = core_above_classes(c, class_id, root, ks, 32);
+  for (int j = 0; j < n; j++) {
+    int i = vis_ix_find(&c->classes[ks[j]], name);
+    if (i >= 0) { if (at) *at = ks[j]; return c->classes[ks[j]].vis_kinds[i]; }
   }
   return -1;
+}
+
+/* Whether class k comes before class d in class_id's lookup order where d is a reopening above the chain's builtin
+   superclass (core_above_classes): k of the chain itself, or a reopening ahead of d there. */
+static int core_above_precedes(Compiler *c, int class_id, int k, int d) {
+  int root = -1;
+  for (int cid = class_id, g = 0; cid >= 0 && g <= c->nclasses; cid = c->classes[cid].parent, g++) {
+    if (cid == d) return 0;
+    if (cid == k) return 1;
+    root = cid;
+  }
+  int ks[32], n = core_above_classes(c, class_id, root, ks, 32);
+  for (int j = 0; j < n; j++) {
+    if (ks[j] == d) return 0;
+    if (ks[j] == k) return 1;
+  }
+  return 0;
 }
 
 /* The module (its class index + 1) the versions a named entry e chooses among were copied from, 0 where one of them
@@ -4265,9 +4860,15 @@ int comp_method_vis_declared(Compiler *c, int class_id, const char *name, int *a
   /* a module's method the class (or one above it, below the class that declared the name) includes comes before the
      declaring class in the ancestors: the visibility is the module's own (`private def m` in A; `include Pub` in B < A) */
   if (v >= 0 && dc >= 0 && dc != class_id) {
-    int mi0 = comp_method_in_chain(c, class_id, alias, NULL);
+    int mdc = -1, mi0 = comp_method_in_chain(c, class_id, alias, &mdc);
     if (mi0 >= 0 && mi0 < c->nscopes && c->scopes[mi0].origin_module_ci > 0 && c->scopes[mi0].class_id != dc &&
         is_descendant(c, c->scopes[mi0].class_id, dc))
+      v = -1;
+    /* (the same past a builtin superclass: the method a class or reopening ahead of the declaring reopening answers
+       with, its own or a module's, which declared nothing there (vis_declared_in_chain asked it first), is public:
+       `include Pub` in E < RuntimeError, or in a reopened StandardError, over `private def m` in a reopened
+       Exception) */
+    else if (mi0 >= 0 && mdc >= 0 && mdc != dc && c->classes[dc].core_slot >= 0 && core_above_precedes(c, class_id, mdc, dc))
       v = -1;
   }
   if (v < 0) {
@@ -4360,17 +4961,10 @@ int comp_trampoline_kind(Compiler *c, int mi) {
 int comp_sg_reader_candidates(Compiler *c, int call_id, int **out) {
   *out = NULL;
   const NodeTable *nt = c->nt;
-  NodeKind k = nt_kind(nt, call_id);
-  if (k != NK_CallNode) return 0;
-  if (nt_ref(nt, call_id, "block") >= 0) return 0;
-  if (nt_ref(nt, call_id, "arguments") >= 0) return 0;
-  const char *nm = nt_str(nt, call_id, "name");
-  if (!nm) return 0;
-  if (name_is_plain_setter(nm)) return 0;
-  int recv = nt_ref(nt, call_id, "receiver");
+  int recv = comp_sg_reader_call_recv(nt, call_id);
   if (recv < 0) return 0;
-  NodeKind rk = nt_kind(nt, recv);
-  if (!nt_is_const_ref_kind(rk)) return 0;
+  const char *nm = nt_str(nt, call_id, "name");
+  if (!nm || name_is_plain_setter(nm)) return 0;
   int ci = const_node_class_index(c, recv);
   if (ci < 0 || !comp_is_sg_reader(&c->classes[ci], nm)) return 0;
 
@@ -4407,11 +5001,11 @@ int comp_sg_reader_candidates(Compiler *c, int call_id, int **out) {
    inside `module Underscore::Rails` must not resolve through the nested
    entry. Walks the AST: a Class/Module/ConstantWrite of that name counts
    only when not enclosed by another class/module body. Builtins count. */
-static void const_top_level_walk(const NodeTable *nt, int node, ANameHash *out, int depth) {
+static void const_top_level_walk(const NodeTable *nt, int node, ANameHash *out) {
   if (node < 0 || nt_kind(nt, node) == NK_NONE) return;
   NodeKind ty_k = nt_kind(nt, node);
   int is_mod = nt_is_class_or_mod_kind(ty_k);
-  if (depth == 0 && (is_mod || ty_k == NK_ConstantWriteNode)) {
+  if (is_mod || ty_k == NK_ConstantWriteNode) {
     const char *nm = NULL;
     if (is_mod) {
       int cp = nt_ref(nt, node, "constant_path");
@@ -4423,10 +5017,10 @@ static void const_top_level_walk(const NodeTable *nt, int node, ANameHash *out, 
     else nm = nt_str(nt, node, "name");
     if (nm && !anh_has(out, nm)) anh_add(out, nm);
   }
-  int ndepth = depth + (is_mod ? 1 : 0);
+  if (is_mod) return;   /* (what is under it is not at the top level) */
   int ch;
   for (NtChildIter ci = nt_children(nt, node); nt_child_next(nt, &ci, &ch); )
-    const_top_level_walk(nt, ch, out, ndepth);
+    const_top_level_walk(nt, ch, out);
 }
 /* The names the walk finds, for the tree as it is: the C generation asks
    again for the same names, and a walk of every file per question was near
@@ -4443,7 +5037,7 @@ static const ANameHash *const_top_level_names(const NodeTable *nt) {
       g_top_names.count != nt->count) {
     anh_free(&g_top_names.names); memset(&g_top_names.names, 0, sizeof g_top_names.names);
     for (int r = 0; r < nt_nroots(nt); r++)   /* each file's tree */
-      const_top_level_walk(nt, nt_root(nt, r), &g_top_names.names, 0);
+      const_top_level_walk(nt, nt_root(nt, r), &g_top_names.names);
     g_top_names.nt = nt; g_top_names.ver = ver; g_top_names.edits = edits; g_top_names.count = nt->count;
   }
   return &g_top_names.names;
@@ -4452,6 +5046,7 @@ void comp_freeze_top_level_names(Compiler *c) {
   (void)const_top_level_names(c->nt);
   g_top_names.settled = 1;
 }
+void comp_thaw_top_level_names(void) { g_top_names.settled = 0; }
 static const char *const wellknown[] = {
     "Object", "BasicObject", "Kernel", "Module", "Class", "Array", "Hash",
     "String", "Integer", "Float", "Symbol", "Regexp", "Range", "NilClass",
@@ -4478,7 +5073,8 @@ int const_name_resolves_top_level(Compiler *c, const char *cn) {
    or as a program class the path names (A::B, renamed apart from an X::B) */
 int const_seg_resolves(Compiler *c, int seg) {
   const char *cn = const_key_at(c, seg);
-  if (cn && (comp_const(c, cn) || comp_is_wellknown_const(cn))) return 1;
+  /* (a constant of the name, but not in the builtin the path names, is none of its: File::X with a top-level X) */
+  if (cn && ((comp_const(c, cn) && !const_path_in_closed_builtin(c, seg)) || comp_is_wellknown_const(cn))) return 1;
   return const_node_class_index(c, seg) >= 0 || const_seg_builtin(c, seg) ||
          const_path_class(c, seg) >= 0;
 }
@@ -4830,13 +5426,30 @@ void comp_add_undef(ClassInfo *ci, const char *name) {
   comp_vis_gen++;
   name_add(&ci->undefs, &ci->nundefs, &ci->cundefs, name);
 }
-void comp_add_remove(ClassInfo *ci, const char *name) {
+void comp_add_remove(Compiler *c, ClassInfo *ci, const char *name) {
   comp_vis_gen++;
+  c->has_removes = 1;
   name_add(&ci->removes, &ci->nremoves, &ci->cremoves, name);
   comp_class_shape_changed();   /* (every chain answer of the name may move past the class) */
 }
+void comp_add_module_undef(ClassInfo *ci, const char *name) {
+  comp_add_undef(ci, name);
+  name_add(&ci->mod_undefs, &ci->nmod_undefs, &ci->cmod_undefs, name);
+  comp_method_vis_set(ci, name, SP_VIS_PUBLIC);   /* (no private method of the name is left to refuse a call) */
+}
+/* Does an included module's undef of name stand between cls and the scope mi a lookup found? The record passes a
+   mixin's undef by, as the module's copy holds none */
+int comp_module_undef_hides(Compiler *c, int cls, const char *name, int mi) {
+  for (int k = cls, n = 0; k >= 0 && k < c->nclasses && n <= c->nclasses; k = c->classes[k].parent, n++) {
+    if (name_list_has(c->classes[k].mod_undefs, c->classes[k].nmod_undefs, name)) return 1;
+    if (k == c->scopes[mi].class_id) break;
+  }
+  return 0;
+}
 int comp_is_undeffed_in_chain(Compiler *c, int class_id, const char *name) {
   if (g_method_table_check) mtab_read(c, MT_IS_UNDEFFED_IN_CHAIN, class_id, MTS_INST, name);
+  int j = class_id >= 0 && class_id < c->nclasses ? cmc_slot_idx(c, name) : -1;
+  if (j == -2 || (j >= 0 && !(cmc_slots[j].def_mask & (1u << 7)))) return 0;
   for (int cid = class_id; cid >= 0; cid = c->classes[cid].parent) {
     if (name_list_has(c->classes[cid].undefs, c->classes[cid].nundefs, name)) return 1;
     if (comp_method_in_class(c, cid, name) >= 0) return 0;
@@ -5008,7 +5621,7 @@ static const char *resolve_alias_side(Compiler *c, int class_id, const char *nam
       /* on the class side, a module the class extends brings its instance
          aliases as the class's own -- behind the class methods the class
          defines itself, which its singleton class answers first */
-      if (sg == 1 && !next && call_target(c, -1, cid, name, CT_OWN | CT_CMETHOD, NULL) >= 0) break;
+      if (sg == 1 && !next && cplan_table_method(c, cid, name, CT_OWN | CT_CMETHOD) >= 0) break;
       for (int e = 0; sg == 1 && !next && e < ci->nextended_mods; e++) {
         int m = ci->extended_mods[e];
         if (m < 0 || m >= c->nclasses) continue;
@@ -5338,21 +5951,29 @@ int comp_member_in_chain(Compiler *c, int class_id, const char *name, const char
     if (j >= 0) {
       unsigned char dm = cmc_slots[j].def_mask;
       if (!(dm & ((1u << 0) | (1u << 3)))) return -1;
-      if (!(cmc_acc_mask[class_id] & 1u)) {
+      if (!(dm & (1u << 3)) || !(cmc_acc_mask[class_id] & 1u)) {
         int mi = chain_lookup_at(c, class_id, name, def_class, 0, j);
         if (mi >= 0) IMEMO_DEP_SCOPE(mi);
         return mi;
+      }
+      if (!(dm & (1u << 0))) {
+        int adc = -1;
+        if (accessor_chain_at(c, class_id, name, &adc, 0, j)) {
+          if (is_attr) *is_attr = 1;
+          if (def_class) *def_class = adc;
+        }
+        return -1;
       }
     }
   }
   /* When a name has both instance methods and readers (or aliases) in the
      program and class_id's chain may answer a reader, memoize the ranked
-     method-vs-reader winner in side 6 (-3 = reader wins at dc, >= 0 = method
+     method-vs-reader winner in side 7 (-3 = reader wins at dc, >= 0 = method
      scope at dc, -1 = neither) so hot calls do one cmc_pair probe instead of
      two plus a superclass walk. */
   int msid = -1;
   if (!writer_base && j >= 0 && (cmc_slots[j].def_mask & ((1u << 0) | (1u << 3))) == ((1u << 0) | (1u << 3))) {
-    msid = cmc_slot_at(j, 6);
+    msid = cmc_slot_at(j, 7);
     int kdc = -1, kmi = cmc_get(msid, class_id, &kdc);
     if (kmi != -2) {
       if (kmi == -3) {
@@ -5421,7 +6042,7 @@ static int subclass_answers(Compiler *c, int class_id, const char *name, int bui
     int k = ds[i];
     if (built && !c->classes[k].ctor_reachable) continue;
     int mi = j != -2 ? chain_lookup_at(c, k, name, NULL, 0, j) : -1;
-    if (mi >= 0) { IMEMO_DEP_SCOPE(mi); ans = 1; continue; }
+    if (mi >= 0 && !comp_module_undef_hides(c, k, name, mi)) { IMEMO_DEP_SCOPE(mi); ans = 1; continue; }
     if (j != -2 && accessor_chain_at(c, k, name, NULL, 0, j)) { ans = 1; continue; }
     if (wr && wj != -2 && accessor_chain_at(c, k, wbase, NULL, 1, wj) && comp_method_vis_in_chain(c, k, name) == SP_VIS_PUBLIC)
       ans = 1;
@@ -5785,6 +6406,13 @@ static struct NameOwners *name_owners(Compiler *c) {
     if (ci->is_native_class || ci->nsub_root > 0) m->always[m->nalways++] = k;
   }
   return m;
+}
+/* See compiler.h. */
+int comp_name_has_any_owner(Compiler *c, const char *name) {
+  if (!name) return 0;
+  struct NameOwners *m = name_owners(c);
+  if (!m) return 1;
+  return anh_find(&m->names, name) >= 0;
 }
 /* See compiler.h. */
 int comp_name_owner_classes(Compiler *c, const char *name, unsigned flags, int **out, int *n) {
@@ -6372,6 +7000,17 @@ static void cc_build(Compiler *c, const char *name, PolyCand **out, int *n_out) 
   free(may);
   *out = v; *n_out = n;
 }
+static void cc_refresh(Compiler *c) {
+  if (cc_gen_stamp != sm_gen || cc_nscopes_stamp != c->nscopes || cc_nclasses_stamp != c->nclasses || cc_table_stamp != comp_table_gen) {
+    for (int b = 0; b < PC_BUCKETS; b++) {
+      for (struct pc_entry *o = cc_tab[b]; o; ) { struct pc_entry *nx = o->next; o->next = pc_retired; pc_retired = o; o = nx; }
+      cc_tab[b] = NULL;
+      for (struct pc_entry *o = pf_tab[b]; o; ) { struct pc_entry *nx = o->next; o->next = pc_retired; pc_retired = o; o = nx; }
+      pf_tab[b] = NULL;
+    }
+    cc_gen_stamp = sm_gen; cc_nscopes_stamp = c->nscopes; cc_nclasses_stamp = c->nclasses; cc_table_stamp = comp_table_gen;
+  }
+}
 const PolyCand *comp_cmethod_candidates(Compiler *c, const char *name, int *n) {
   if (!name) { *n = 0; return NULL; }
   /* (not the program: where the memo keeps the list, its stamps are all the list depends on, and a program-wide answer died with every write) */
@@ -6384,15 +7023,7 @@ const PolyCand *comp_cmethod_candidates(Compiler *c, const char *name, int *n) {
     e->next = pc_retired; pc_retired = e;
   }
   else {
-    if (cc_gen_stamp != sm_gen || cc_nscopes_stamp != c->nscopes || cc_nclasses_stamp != c->nclasses || cc_table_stamp != comp_table_gen) {
-      for (int b = 0; b < PC_BUCKETS; b++) {
-        for (struct pc_entry *o = cc_tab[b]; o; ) { struct pc_entry *nx = o->next; o->next = pc_retired; pc_retired = o; o = nx; }
-        cc_tab[b] = NULL;
-        for (struct pc_entry *o = pf_tab[b]; o; ) { struct pc_entry *nx = o->next; o->next = pc_retired; pc_retired = o; o = nx; }
-        pf_tab[b] = NULL;
-      }
-      cc_gen_stamp = sm_gen; cc_nscopes_stamp = c->nscopes; cc_nclasses_stamp = c->nclasses; cc_table_stamp = comp_table_gen;
-    }
+    cc_refresh(c);
     unsigned b = sp_strhash(name) % PC_BUCKETS;
     for (e = cc_tab[b]; e && !sp_streq(e->name, name); e = e->next) {}
     if (!e) {
@@ -6414,6 +7045,61 @@ const PolyCand *comp_cmethod_candidates(Compiler *c, const char *name, int *n) {
   *n = e->n; return e->cands;
 }
 
+/* See compiler.h */
+int comp_self_class_root(Compiler *c, int recv) {
+  const NodeTable *nt = c->nt;
+  if (recv < 0 || nt_kind(nt, recv) != NK_CallNode || !nt_name_is(nt, recv, SYM_CLASS) ||
+      nt_ref(nt, recv, "arguments") >= 0 || nt_ref(nt, recv, "block") >= 0) return -1;
+  int self = nt_ref(nt, recv, "receiver");
+  if (self < 0 || nt_kind(nt, self) != NK_SelfNode || nt_int(nt, self, "ie_self", 0) ||
+      nt_int(nt, self, "ie_rself", 0)) return -1;
+  const Scope *s = comp_scope_of(c, self);
+  int k = s && !s->is_cmethod ? s->class_id : -1;
+  if (k < 0 || k >= c->nclasses) return -1;
+  const ClassInfo *ci = &c->classes[k];
+  if (!ci->name || ci->is_singleton_of || ci->def_node < 0 || nt_kind(nt, ci->def_node) != NK_ClassNode ||
+      is_builtin_class_name(ci->name) || is_builtin_exception_name(ci->name)) return -1;
+  return k;
+}
+
+/* The class-method candidates of `name` among class `root` and those below
+   it, in class order: what `self.class` in an instance method of root can
+   hold. Kept in pf_tab under sg = 1 and a negative set number, so that K
+   classes with such a call do not each walk the K classes of the name. */
+static const PolyCand *cc_subtree(Compiler *c, int root, const char *name, int *n) {
+  if (sm_frozen && !mv_n) IMEMO_DEP_STRUCT(); else IMEMO_DEP_GLOBAL();
+  mtab_enter(c);
+  struct pc_entry *e = NULL;
+  int memo = sm_frozen && !mv_n, fi = -1 - root;
+  unsigned b = (sp_strhash(name) * 31u + (unsigned)root) % PC_BUCKETS;
+  if (memo) {
+    cc_refresh(c);
+    for (e = pf_tab[b]; e; e = e->next)
+      if (e->sg && e->fi == fi && sp_streq(e->name, name)) break;
+  }
+  if (!e) {
+    e = sp_xcalloc(1, sizeof *e);
+    int nd = 0;
+    const int *ds = comp_descendants(c, root, &nd);
+    e->cands = sp_xmalloc(sizeof *e->cands * (size_t)(nd + 1));
+    for (int q = 0, at = 0; q <= nd; q++) {
+      int k = !at && (q == nd || ds[q] > root) ? (at = 1, root) : ds[q - at];
+      int mi = comp_cmethod_in_chain(c, k, name, NULL);
+      if (mi < 0) continue;
+      e->cands[e->n].cls = k; e->cands[e->n].mi = mi;
+      e->cands[e->n].rdcls = -1; e->cands[e->n].native = 0; e->n++;
+    }
+    if (memo) {
+      e->name = sp_xstrdup(name); e->fi = fi; e->sg = 1;
+      e->next = pf_tab[b]; pf_tab[b] = e;
+    }
+    else { e->next = pc_retired; pc_retired = e; }
+  }
+  mtab_leave(c);
+  if (imemo_dep_on && memo) for (int i = 0; i < e->n; i++) imemo_dep_scope(e->cands[i].mi);
+  *n = e->n; return e->cands;
+}
+
 /* The class-method candidates of `name` for the call `id`:
    comp_cmethod_candidates less the classes/modules the call's receiver never
    holds as a class value (cls_fact_excludes_class_value), in the same order.
@@ -6421,8 +7107,10 @@ const PolyCand *comp_cmethod_candidates(Compiler *c, const char *name, int *n) {
    fact answers the full list itself. */
 const PolyCand *comp_cmethod_candidates_at(Compiler *c, int id, const char *name, int *n) {
   int ncc = 0;
-  const PolyCand *p = comp_cmethod_candidates(c, name, &ncc);
   int recv = id >= 0 ? nt_ref(c->nt, id, "receiver") : -1;
+  int root = name ? comp_self_class_root(c, recv) : -1;
+  if (root >= 0) return cc_subtree(c, root, name, n);
+  const PolyCand *p = comp_cmethod_candidates(c, name, &ncc);
   int fi = cls_fact_idx(c, recv);
   if (fi <= 0) { *n = ncc; return p; }
   struct pc_entry *e = NULL;
@@ -6572,9 +7260,13 @@ int cv_builtin_class_id(Compiler *c, const char *name) {
   return k >= 0 ? k : builtin_class_id(name);
 }
 /* Does a class-value switch give class k an arm: every class but a reopened
-   builtin that carries no class value id */
+   builtin that carries no class value id. A reopened exception class's
+   value carries the reopening's index (the constant's, and the one
+   sp_exc_user_cls_id gives a raised exception's class), so it has one. */
 int comp_cv_arm_class(Compiler *c, int k) {
-  return !is_builtin_reopen(c->classes[k].name) || cv_reopen_builtin_id(c, k) != 0;
+  const char *nm = c->classes[k].name;
+  return !is_builtin_reopen(nm) || cv_reopen_builtin_id(c, k) != 0 ||
+         (is_builtin_exception_name(nm) && !comp_class_is_module(c, &c->classes[k]));
 }
 /* Does `K[..]` on class k build an instance of it from the arguments: a
    Struct or Data class, an Array or Hash subclass (not a String or Time one) */
@@ -6838,9 +7530,10 @@ int comp_ret_next(const Compiler *c, int u) {
 /* The PRES_* facts of ivar name `ivn` (c->pres.names); comp_pres_note adds
    to them. */
 int comp_pres_flags(const Compiler *c, const char *ivn) {
+  int every = c->pres.removes_any ? PRES_REMOVED : 0;
   for (int i = 0; ivn && i < c->pres.n; i++)
-    if (sp_streq(c->pres.names[i], ivn)) return c->pres.flags[i];
-  return 0;
+    if (sp_streq(c->pres.names[i], ivn)) return c->pres.flags[i] | every;
+  return every;
 }
 void comp_pres_note(Compiler *c, const char *ivn, int flag) {
   if (!ivn) return;
@@ -6909,6 +7602,24 @@ static int vsite_is_read(const NodeTable *nt, int n) {
   return k == NK_LocalVariableReadNode || k == NK_InstanceVariableReadNode || k == NK_GlobalVariableReadNode;
 }
 
+/* A new entry, not yet in the chain of its bucket *b; -1 where var has no key */
+static int vsite_new(Compiler *c, VsKind k, int site, int var, unsigned *b) {
+  NodeKind vk; const char *vn; int key;
+  if (!vsite_key(c, var, &vk, &vn, &key)) return -1;
+  if (c->vs.count == c->vs.cap) {
+    c->vs.cap = c->vs.cap ? c->vs.cap * 2 : 256;
+    c->vs.site = sp_xrealloc(c->vs.site, sizeof(int) * (size_t)c->vs.cap);
+    c->vs.var = sp_xrealloc(c->vs.var, sizeof(int) * (size_t)c->vs.cap);
+    c->vs.next = sp_xrealloc(c->vs.next, sizeof(int) * (size_t)c->vs.cap);
+    c->vs.kind = sp_xrealloc(c->vs.kind, (size_t)c->vs.cap);
+  }
+  int e = c->vs.count++;
+  *b = vsite_hash(k, vk, vn, key) & (unsigned)(c->vs.nbuckets - 1);
+  c->vs.kind[e] = (unsigned char)k;
+  c->vs.site[e] = site;
+  c->vs.var[e] = var;
+  return e;
+}
 /* Variable-site chains: for each variable the String refusals name, the
    nodes that read it (VS_READ), write it (VS_WRITE, `x = v`; VS_STORE, any
    `=`, `||=` or `&&=`, a class variable's and a constant's too), call a String
@@ -6924,39 +7635,17 @@ static int vsite_is_read(const NodeTable *nt, int n) {
    Toplevel class an ivar may key on, as the mutation tables are; while the
    scope index is not frozen each question rebuilds. */
 static void vsite_add(Compiler *c, VsKind k, int site, int var) {
-  NodeKind vk; const char *vn; int key;
-  if (!vsite_key(c, var, &vk, &vn, &key)) return;
-  if (c->vs.count == c->vs.cap) {
-    c->vs.cap = c->vs.cap ? c->vs.cap * 2 : 256;
-    c->vs.site = sp_xrealloc(c->vs.site, sizeof(int) * (size_t)c->vs.cap);
-    c->vs.var = sp_xrealloc(c->vs.var, sizeof(int) * (size_t)c->vs.cap);
-    c->vs.next = sp_xrealloc(c->vs.next, sizeof(int) * (size_t)c->vs.cap);
-    c->vs.kind = sp_xrealloc(c->vs.kind, (size_t)c->vs.cap);
-  }
-  int e = c->vs.count++;
-  unsigned b = vsite_hash(k, vk, vn, key) & (unsigned)(c->vs.nbuckets - 1);
-  c->vs.kind[e] = (unsigned char)k;
-  c->vs.site[e] = site;
-  c->vs.var[e] = var;
+  unsigned b;
+  int e = vsite_new(c, k, site, var, &b);
+  if (e < 0) return;
   c->vs.next[e] = c->vs.head[b];
   c->vs.head[b] = e;
   if (c->vs.tail[b] < 0) c->vs.tail[b] = e;
 }
 static void vsite_add_tail(Compiler *c, VsKind k, int site, int var) {
-  NodeKind vk; const char *vn; int key;
-  if (!vsite_key(c, var, &vk, &vn, &key)) return;
-  if (c->vs.count == c->vs.cap) {
-    c->vs.cap = c->vs.cap ? c->vs.cap * 2 : 256;
-    c->vs.site = sp_xrealloc(c->vs.site, sizeof(int) * (size_t)c->vs.cap);
-    c->vs.var = sp_xrealloc(c->vs.var, sizeof(int) * (size_t)c->vs.cap);
-    c->vs.next = sp_xrealloc(c->vs.next, sizeof(int) * (size_t)c->vs.cap);
-    c->vs.kind = sp_xrealloc(c->vs.kind, (size_t)c->vs.cap);
-  }
-  int e = c->vs.count++;
-  unsigned b = vsite_hash(k, vk, vn, key) & (unsigned)(c->vs.nbuckets - 1);
-  c->vs.kind[e] = (unsigned char)k;
-  c->vs.site[e] = site;
-  c->vs.var[e] = var;
+  unsigned b;
+  int e = vsite_new(c, k, site, var, &b);
+  if (e < 0) return;
   c->vs.next[e] = -1;
   if (c->vs.tail[b] >= 0) c->vs.next[c->vs.tail[b]] = e;
   else c->vs.head[b] = e;
@@ -7504,7 +8193,7 @@ int comp_toplevel_mod_defines(Compiler *c, int id, const char *name, int extend)
    at its hash, probing linearly, and is built by the first ask that wants
    it; an append adds to it, and the one removal (codegen's escape of a
    copied argument) drops it. */
-typedef struct ScopeLidx { const char *name; unsigned hash; int idx; } ScopeLidx;
+typedef struct ScopeLidx { const char *name; unsigned hash; SpSymId sym; int idx; } ScopeLidx;
 enum { SCOPE_LIDX_MIN = 4 };
 static void scope_lidx_add(Scope *s, int i) {
   const char *nm = s->locals[i].name;
@@ -7512,6 +8201,7 @@ static void scope_lidx_add(Scope *s, int i) {
   while (s->lidx[h].name) h = (h + 1) & m;
   s->lidx[h].name = nm;
   s->lidx[h].hash = h0;
+  s->lidx[h].sym = s->locals[i].name_sym;
   s->lidx[h].idx = i;
 }
 static void scope_lidx_build(Scope *s) {
@@ -7552,6 +8242,61 @@ LocalVar *scope_local(Scope *s, const char *name) {
   for (int i = 0; i < s->nlocals; i++) {
     const char *ln = s->locals[i].name;
     if (ln == name || (ln[0] == c0 && sp_streq(ln, name))) return &s->locals[i];
+  }
+  return NULL;
+}
+static void scope_sym_bind(const NodeTable *nt, Scope *s) {
+  if (s->lidx_nt) {
+    for (int i = 0; i < s->nlocals; i++) s->locals[i].name_sym = SP_SYM_NONE;
+    if (s->lidx)
+      for (int h = 0; h < s->lidx_cap; h++) s->lidx[h].sym = SP_SYM_NONE;
+  }
+  s->lidx_nt = nt;
+}
+/* Look up a local by its interned NodeTable SpSymId: uses the table's
+   precomputed FNV-1a hash and caches the matched SpSymId on the local and
+   hash-table slot so repeat lookups avoid both byte hashing and sp_streq. */
+LocalVar *scope_local_sym(const NodeTable *nt, Scope *s, SpSymId sym) {
+  if (!nt || !s || !sym || sym > (SpSymId)nt->sym_count) return NULL;
+  if (nt->has_nul_str) {
+    const char *nm = nt->sym_cstr[sym];
+    if (nt->sym_len[sym] != strlen(nm)) return scope_local(s, nm);
+  }
+  IMEMO_DEP_SCOPE(s->idx);
+  if (s->env_host) {
+    Scope *host = scope_env_owner(s, nt->sym_cstr[sym]);
+    if (host) return scope_local_sym(nt, host, sym);
+  }
+  if (!s->nlocals) return NULL;
+  if (s->lidx_nt != nt) scope_sym_bind(nt, s);
+  if (s->nlocals >= SCOPE_LIDX_MIN) {
+    if (!s->lidx || s->nlocals * 4 > s->lidx_cap) scope_lidx_build(s);
+    if (s->lidx) {
+      unsigned h0 = nt->sym_hash[sym], m = (unsigned)(s->lidx_cap - 1), h = h0 & m;
+      for (; s->lidx[h].name; h = (h + 1) & m) {
+        if (s->lidx[h].sym == sym) return &s->locals[s->lidx[h].idx];
+        if (!s->lidx[h].sym && s->lidx[h].hash == h0 && sp_streq(s->lidx[h].name, nt->sym_cstr[sym])) {
+          s->lidx[h].sym = sym;
+          s->locals[s->lidx[h].idx].name_sym = sym;
+          return &s->locals[s->lidx[h].idx];
+        }
+      }
+      return NULL;
+    }
+  }
+  const char *name = NULL;
+  char c0 = 0;
+  for (int i = 0; i < s->nlocals; i++) {
+    SpSymId ls = s->locals[i].name_sym;
+    if (ls == sym) return &s->locals[i];
+    if (!ls) {
+      if (!name) { name = nt->sym_cstr[sym]; c0 = name[0]; }
+      const char *ln = s->locals[i].name;
+      if (ln[0] == c0 && sp_streq(ln, name)) {
+        s->locals[i].name_sym = sym;
+        return &s->locals[i];
+      }
+    }
   }
   return NULL;
 }
@@ -7782,6 +8527,15 @@ const char *comp_super_builtin_root(Compiler *c, int cid, int *self) {
     sn = nt_str(c->nt, sc, "name");
   if (class_is_blank_slate(c, k)) return cplan_class_kernel(c, cid) == KERN_LACKS ? "BasicObject" : "Object";
   if (sn && builtin_table_known(sn)) return sn;
+  /* (the superclass named by an alias of the builtin, `Obj = Array`: an embedding one is
+     read off the class, another off the constant written once) */
+  if (comp_ary_root(c, k) >= 0) return core_class_name(comp_arysub_builtin(c, k));
+  for (int hop = 0; sn && hop < 8 && !builtin_table_known(sn) && comp_class_c_name_lookup(c, sn) < 0; hop++) {
+    int w = const_single_write(c, sn), v = w >= 0 ? nt_ref(c->nt, w, "value") : -1;
+    if (v < 0 || !nt_is_const_ref_kind(nt_kind(c->nt, v))) break;
+    sn = nt_str(c->nt, v, "name");
+    if (sn && builtin_table_known(sn)) return sn;
+  }
   return sc >= 0 ? NULL : "Object";
 }
 /* The builtin whose method a `super` named uname in instance method scope s
@@ -7898,6 +8652,68 @@ const BuiltinOp *comp_super_kernel_row(Compiler *c, const Scope *s, const char *
   const BuiltinOp *op = uname ? bop_find(BOP_KERNEL, uname, comp_super_plain_argc(c, id, s), 0) : NULL;
   return op && !(op->flags & BOPF_INTERNAL) ? op : NULL;
 }
+/* May a super in a def of respond_to_missing? pass the two arguments respond_to? gives it? Not where a call of the
+   program passes another count, or where the program takes a Method of the name. Read once over the program's calls,
+   and again when nodes are added. */
+static int rtm_callers_pass_two(Compiler *c) {
+  static const NodeTable *at; static int count, answer;
+  const NodeTable *nt = c->nt;
+  if (at == nt && count == nt->count) return answer;
+  at = nt; count = nt->count;
+  int lo, hi;
+  answer = fwd_call_counts(nt, RESPOND_TO_MISSING_NAME, 0, &lo, &hi) && (lo > hi || (lo == 2 && hi == 2));
+  NT_FOREACH_KIND(nt, NK_CallNode, id) {
+    if (!answer) break;
+    const char *nm = nt_str(nt, id, "name");
+    if (!nm) continue;
+    int an, maker = 0; const int *av = nt_call_args(nt, id, &an);
+    for (int i = 0; i < an; i++) {
+      NodeKind k = nt_kind(nt, av[i]);
+      const char *lit = k == NK_SymbolNode ? nt_str(nt, av[i], "value") : k == NK_StringNode ? nt_str(nt, av[i], "content") : NULL;
+      if (maker && lit && is_respond_to_missing_method(lit)) answer = 0;
+      if (i == 0) maker = str_in(nm, method_object_maker_names) || (is_send_family(nm) && lit && str_in(lit, method_object_maker_names));
+      if (i == 0 && str_in(nm, method_object_maker_names) && lit && is_respond_to_missing_method(lit)) answer = 0;
+    }
+  }
+  return answer;
+}
+/* May the subtree at n change the rest parameter named rest? Reading an element or a count does not. */
+static int rtm_may_change_rest(const NodeTable *nt, int n, const char *rest) {
+  NodeKind k = nt_kind(nt, n);
+  int skip = -1;
+  if (k == NK_CallNode) {
+    int r = nt_ref(nt, n, "receiver");
+    static const char *const reads[] = { "[]", "first", "last", "length", "size", "count", "empty?", "include?", "==", NULL };
+    const char *m = nt_str(nt, n, "name");
+    if (r >= 0 && nt_kind(nt, r) == NK_LocalVariableReadNode && m && str_in(m, reads) && nt_ref(nt, n, "block") < 0) skip = r;
+  }
+  else if (k != NK_RestParameterNode) {
+    const char *name = nt_str(nt, n, "name");
+    if (name && sp_streq(name, rest)) return 1;
+  }
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); )
+    if (ch >= 0 && ch != skip && rtm_may_change_rest(nt, ch, rest)) return 1;
+  return 0;
+}
+/* A bare super in a respond_to_missing? with a rest: its arguments are the name and include_all, which Kernel's
+   answers false. */
+int comp_super_rest_respond_to_missing(Compiler *c, const Scope *s, const char *uname, int id) {
+  const NodeTable *nt = c->nt;
+  if (!uname || !is_respond_to_missing_method(uname) || nt_kind(nt, id) != NK_ForwardingSuperNode) return 0;
+  int pn = s->def_node >= 0 ? nt_ref(nt, s->def_node, "parameters") : -1;
+  int rest = pn >= 0 ? nt_ref(nt, pn, "rest") : -1;
+  if (rest < 0 || nt_kind(nt, rest) != NK_RestParameterNode || nt_ref(nt, pn, "keyword_rest") >= 0) return 0;
+  int req = 0, posts = 0, kws = 0;
+  (void)nt_arr(nt, pn, "requireds", &req);
+  (void)nt_arr(nt, pn, "posts", &posts);
+  (void)nt_arr(nt, pn, "keywords", &kws);
+  if (req > 2 || posts || kws) return 0;
+  const char *rn = nt_str(nt, rest, "name");
+  int body = nt_ref(nt, s->def_node, "body");
+  if (rn && body >= 0 && rtm_may_change_rest(nt, body, rn)) return 0;
+  return rtm_callers_pass_two(c);
+}
 int comp_super_object_builtin(Compiler *c, const Scope *s, const char *uname, int id) {
   if (!s || s->is_cmethod || !uname || s->class_id < 0 || s->class_id >= c->nclasses) return 0;
   int kind = 0, nargs = 0, kernel = 0;
@@ -7920,6 +8736,7 @@ int comp_super_object_builtin(Compiler *c, const Scope *s, const char *uname, in
     break;
   }
   int pargc = comp_super_plain_argc(c, id, s);
+  if (comp_super_rest_respond_to_missing(c, s, uname, id)) { kind = SUPER_OBJ_FALSE; kernel = any_core = 1; nargs = pargc; }
   /* (`def hash(...) = super` hands on the call's arguments, none for the ones a call of the program makes) */
   if ((kind == SUPER_OBJ_HASH || kind == SUPER_OBJ_DUP) && pargc < 0 && nt_kind(c->nt, id) == NK_ForwardingSuperNode &&
       s->def_node >= 0) {
@@ -7978,6 +8795,11 @@ int comp_new_receivers(Compiler *c, int own) {
   return n;
 }
 
+/* Does the program redefine Proc#call? The paths that run a proc's body
+   without sending `call` (a spliced block parameter, a boxed proc's native
+   arm, `&:call`) must then send it. A `def` in a reopened Proc is Object's
+   guarded method by now (desugar_builtin_reopen_methods, mo_guard); a
+   prepended module's stands in class Proc itself. */
 /* Does super id, Class#new (comp_super_is_class_new), answer a boxed value?
    Where a class below it can receive the call (comp_new_receivers), it
    answers an instance of that class, which an object of the method's class
@@ -8085,7 +8907,19 @@ int comp_scope_may_run(Compiler *c, int s) {
    define_method of a parameter's name was refused. */
 int comp_scope_only_miscalled(const Compiler *c, int s) {
   const Scope *sc = &c->scopes[s];
-  return sc->reachable && sc->reach_miscalled && !sc->reach_called;
+  return sc->reachable && sc->reach_miscalled && !sc->reach_called && !sc->reach_sent;
+}
+
+/* Is scope s reached only by guesses: the arms of a send, or of a Method,
+   whose name is known only at run time, and for a class method the calls on
+   a receiver nothing is known of (cr_recv_unknown)? Each names every method
+   it could be, so it is no sign that the program calls this one: a String's
+   `v.send(n)` in a program that spells :method has an arm for each method of
+   the program, a class's `def self.column(name)` macro among them, and
+   `t.column :data` in a stored block lists that macro beside a table's. */
+int comp_scope_only_sent(const Compiler *c, int s) {
+  const Scope *sc = &c->scopes[s];
+  return sc->reachable && sc->reach_sent && !sc->reach_called;
 }
 
 /* Is `name` the name of a hidden copy of the given kind? A SHADOW_PREP name is
@@ -8164,6 +8998,16 @@ const char *comp_def_ruby_name(const Compiler *c, int def_node) {
    as CRuby's does. A proc-form clone keeps its "#pf" mark. A hidden copy
    answers the name the program wrote (Scope.shadow_user), and a scope that
    still carries its def's name answers its own name, however it is spelled. */
+static const char *scope_super_target(Compiler *c, const Scope *s) {
+  return s->def_node >= 0 && nt_kind(c->nt, s->def_node) == NK_DefNode ? nt_str(c->nt, s->def_node, "super_target") : NULL;
+}
+/* ...and the one its super is lowered under: the user name, but for an
+   alias's forwarder (exc_alias_forwarder), whose super is into the name the
+   alias took */
+const char *comp_scope_super_user_name(Compiler *c, const Scope *s) {
+  const char *t = scope_super_target(c, s);
+  return t ? t : comp_scope_user_name(s);
+}
 const char *comp_scope_def_name(Compiler *c, const Scope *s) {
   const char *u = comp_scope_user_name(s);
   /* (a define_method's copy an alias made keeps the name of the method it copies) */
@@ -8173,7 +9017,8 @@ const char *comp_scope_def_name(Compiler *c, const Scope *s) {
   if (s->name && s->def_node >= 0 && nt_kind(c->nt, s->def_node) == NK_CallNode && strncmp(s->name, "__memo ", 7) == 0)
     return s->name + 7;
   if (!s->name || s->def_node < 0 || nt_kind(c->nt, s->def_node) != NK_DefNode) return u;
-  const char *dn = comp_def_ruby_name(c, s->def_node);
+  const char *dn = scope_super_target(c, s);
+  if (!dn) dn = comp_def_ruby_name(c, s->def_node);
   if (!dn) return u;
   size_t dl = strlen(dn);
   size_t n = strlen(u);
@@ -8230,6 +9075,17 @@ int container_elem_read_p(const NodeTable *nt, int id) {
   return 0;
 }
 
+/* The walks of poly_enum_op_for that answer an Enumerator when called
+   without a block (sum, count, any?, uniq, to_h, min and max answer a value) */
+int enum_proc_blockless_enum(const char *name) {
+  static const char *const N[] = { "each", "each_with_index", "map", "collect", "select", "filter", "find_all",
+                                   "reject", "find", "detect", "find_index", "sort_by", "each_entry", "each_pair",
+                                   "each_key", "each_value", "reverse_each", "transform_keys", "transform_values",
+                                   "transform_keys!", "transform_values!", "select!", "filter!", "reject!",
+                                   "keep_if", "delete_if", "min_by", "max_by", NULL };
+  for (int i = 0; N[i]; i++) if (sp_streq(N[i], name)) return 1;
+  return 0;
+}
 const char *poly_enum_op_for(const char *name) {
   static const struct { const char *nm, *op; } PEN[] = {
     {"each","SP_PENUM_EACH"}, {"each_with_index","SP_PENUM_EACH_WITH_INDEX"},

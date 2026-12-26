@@ -101,10 +101,11 @@ typedef struct {
   int io_skip_node;    /* -1 when plain */
   int pd_skip;         /* -1 when plain */
   const char *arm_cls; /* NULL when plain */
+  int root_split;      /* 0 when plain */
 } ReprQueryCtx;
 
 static inline ReprQueryCtx repr_ctx_plain(void) {
-  return (ReprQueryCtx){ -1, 0, -1, -1, -1, -1, NULL };
+  return (ReprQueryCtx){ -1, 0, -1, -1, -1, -1, NULL, 0 };
 }
 
 static inline ReprQueryCtx repr_ctx_codegen(const Compiler *c) {
@@ -116,6 +117,7 @@ static inline ReprQueryCtx repr_ctx_codegen(const Compiler *c) {
     .io_skip_node = c->io_builtin_node,
     .pd_skip = g_arm.builtin_arm ? g_arm.pd_skip : -1,
     .arm_cls = g_arm.arm_cls,
+    .root_split = g_arm.root_split,
   };
 }
 
@@ -179,8 +181,14 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
        a plain value, which clears the bit (emit_ivar_value_nilbit) and is
        the answer; the `||=` / `&&=` / `op=` value forms answer by the
        analysis (default) */
-    if (!ivar_read_slot_is_oint(c, node)) return 0;
     int wcid, wiv, v = comp_ivar_write_value(nt, node);
+    if (!ivar_read_slot_is_oint(c, node)) {
+      /* A small Integer stored in a wide or boxed slot returns the original
+         operand, including its nil flag. */
+      HolderRef h;
+      return t == TY_INT && holder_of_node_in(c, node, ctx.class_body_id, &h) &&
+             (h.r.as_ty == TY_BIGINT || h.r.as_ty == TY_POLY) && node_has_oint_form_ctx(c, v, ctx);
+    }
     if (ivar_node_slot(c, node, &wcid, &wiv) == 1 && v >= 0 && nt_kind(nt, v) != NK_NilNode &&
         !ivar_value_carries_nil(c, c->classes[wcid].ivar_types[wiv], v)) return 0;
     return 1;
@@ -279,7 +287,10 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
     int r = nt_ref(nt, node, "receiver");
     TyKind rt = r >= 0 ? comp_ntype(c, r) : TY_UNKNOWN;
     int a2 = nt_ref(nt, node, "arguments"), an2 = 0;
-    if (a2 >= 0) nt_arr(nt, a2, "arguments", &an2);
+    const int *av2 = a2 >= 0 ? nt_arr(nt, a2, "arguments", &an2) : NULL;
+    /* (a splat, keywords or `...` may hold nothing: an attr reader then reads
+       its field, as with no argument; a block is not run) */
+    int reads_field = an2 == 0 || nt_argv_has(nt, av2, an2, NT_ARG_SPLAT | NT_ARG_KEYWORDS | NT_ARG_FORWARDING);
     /* Kernel's then and tap, where the plan binds the call to no method of
        the program's (an Object or a class method of the name answers in
        its own form, below) */
@@ -329,7 +340,10 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
     /* unary `+` hands an Integer / Float its operand: the operand's form */
     if (sp_streq(nm, "+@") && an2 == 0 && r >= 0 && oint_kind(rt)) return node_is_oint_ctx(c, r, ctx);
     /* a proc's result comes back boxed and is unboxed with its nil */
-    if (is_call_or_yield(nm) && r >= 0 && rt == TY_PROC) return 1;
+    if (is_call_or_yield(nm) && r >= 0 && rt == TY_PROC) {
+      /* (a method class Proc holds itself answers in that method's form) */
+      if (cplan_core_method(c, node, CORE_PROC, nm) < 0) return 1;
+    }
     /* `o.instance_eval { ... }` spliced over an object answers its body's
        last expression in that expression's form */
     TyKind iert = rt;
@@ -375,7 +389,7 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
     /* the builtin a reopened IO class overrides, emitted as that builtin
        (emit_io_builtin_call): the builtin's own rules below */
     int io_bi = (ctx.io_skip_node == node);
-    int src = r < 0 && !io_bi && an2 == 0 && blk < 0 ? implicit_self_reader_cid(c, node) : -1;
+    int src = r < 0 && !io_bi && reads_field ? implicit_self_reader_cid(c, node) : -1;
     if (io_bi) ;
     /* a bare call of the class's own attr reader: the oint where the ivar
        carries a nil bit or a subclass's override can answer nil (the read
@@ -391,7 +405,7 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
          carries a nil bit, the plain field otherwise (whatever the reader's
          own return mark says: the field has no other form) -- unless a
          method written out nearer in the chain overrides the reader */
-      if (an2 == 0 && blk < 0 && mi < 0 && ml.kind == ML_ATTR)
+      if (reads_field && mi < 0 && ml.kind == ML_ATTR)
         return reader_ivar_has_nilbit(c, cid, nm) || dispatch_answers_nil(c, node, cid, nm, -1);
       /* a class with no method of the name while classes below it have one
          (#4023): the boxed dispatch's answer, whose nil the analysis marks
@@ -428,10 +442,21 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
        (`class Symbol; def mark = ...`) */
     if (mi < 0 && !io_bi && r >= 0 && !ty_is_untyped(rt) && !ty_is_object(rt))
       mi = comp_builtin_kind_reopen_mi(c, node, rt, nm);
+    /* (a Time, a Range and an exception call the reopening's method too) */
+    if (mi < 0 && !io_bi && r >= 0 && !cplan_builtin_call(c, node) &&
+        (rt == TY_TIME || rt == TY_RANGE || rt == TY_EXCEPTION)) {
+      int ci = comp_core_class(c, core_of_type(rt));
+      if (ci >= 0) mi = call_target(c, node, ci, nm, 0, NULL);
+    }
     /* ... or the one the plan binds to the call (a root class's, a poly
        receiver's included): its return form is the call's */
     if (mi < 0 && !io_bi && r >= 0 && !ty_is_object(rt))
       mi = cplan_reopen_target(c, cplan_user(c, node));
+    /* (a bare call in top-level code of a method a module main extends holds, `extend M; g(x)`) */
+    if (mi < 0 && !io_bi && r < 0 && self_is_main(c, node)) {
+      int em = call_target(c, node, -1, nm, CT_TOP | CT_INCLUDED, NULL);
+      if (em >= 0 && c->scopes[em].class_id >= 0 && comp_class_is_module(c, &c->classes[c->scopes[em].class_id])) mi = em;
+    }
     /* a method whose return widened past the call's (a yielding method
        answering its block, typed per call site): the call's own analysis */
     if (mi >= 0 && (ty_is_untyped(c->scopes[mi].ret))) return nullable_int_value(c, node);
@@ -485,8 +510,15 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
       if (owner->is_struct || owner->is_data) {
         int nkeys = 0;
         const int *keys = nt_call_args(nt, node, &nkeys);
+        ClassInfo *top = owner;
         int m = struct_dig_member(c, &owner, keys, nkeys, NULL);
         if (m >= 0) return ivar_has_nilbit(c, (int)(owner - c->classes), m);
+        /* (a member's Integer or Float Array dug by an index: an index past
+           its end is nil, the read's oint, as the emitter's sp_*Array_oget) */
+        owner = top;
+        if (is_dig_name(nm) && nkeys == 2 && (m = struct_dig_member(c, &owner, keys, 1, NULL)) >= 0 &&
+            (owner->ivar_types[m] == TY_INT_ARRAY || owner->ivar_types[m] == TY_FLOAT_ARRAY))
+          return 1;
       }
     }
     /* `o.instance_variable_get(:@x)` on a typed object: the field's read,
@@ -513,6 +545,12 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
       int a1n; const int *a1a = nt_call_args(nt, node, &a1n);
       return a1a && a1n == 2 && (nt_kind(nt, a1a[1]) == NK_NilNode || node_has_oint_form_ctx(c, a1a[1], ctx));
     }
+    /* On the safe-navigation re-entry (g_sn_skip) the `&.`'s nil belongs to
+       the guard around the call; the inner poly dispatch's own arms can still
+       answer a nil (a reader over a nullable scalar field, a method returning
+       nil), and its result slot has to hold it. */
+    if (ctx.sn_skip == node && rt == TY_POLY && nm &&
+        an_poly_dispatch_nullable(c, node, nm)) return 1;
     /* a receiver that stayed poly (or a rescued value, boxed for an attribute
        of its class's): the dispatch answers an oint when a
        target can answer nil (the analysis's dispatch set) -- except on the
@@ -529,7 +567,7 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
       /* ... unless the arm's call reaches the program's Object method,
          which answers in its own form (in a String's arm, a name String
          answers is String's own: cplan_arm_object_target) */
-      if (ctx.pd_skip == node) {
+      if (ctx.pd_skip == node && ctx.root_split != node + 1) {
         int omi = cplan_arm_object_target(c, node, ctx.arm_cls);
         if (omi >= 0 && method_ret_is_oint(&c->scopes[omi])) return 1;
       }
@@ -599,6 +637,8 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
     if (sp_streq(nm, "getbyte") && r >= 0 && !oint_kind(rt)) return 1;
     if (sp_streq(nm, "exitstatus") || sp_streq(nm, "termsig") || sp_streq(nm, "stopsig") ||
         sp_streq(nm, "world_readable?") || sp_streq(nm, "world_writable?")) return 1;
+    /* (a boxed receiver's pid: an IO's, nil where no child runs on it) */
+    if (sp_streq(nm, "pid") && an2 == 0 && r >= 0 && rt == TY_POLY) return 1;
     if (r >= 0 && ty_is_array(rt) &&
         (sp_streq(nm, "index") || sp_streq(nm, "rindex") || sp_streq(nm, "find_index") || sp_streq(nm, "delete_at") || sp_streq(nm, "delete") ||
          ((sp_streq(nm, "pop") || sp_streq(nm, "shift")) && an2 == 0))) return 1;
@@ -1241,7 +1281,7 @@ int repr_boxed_to_s_operand(Compiler *c, int v) {
 static int scope_self_is_string(const Compiler *c, int scope) {
   if (scope < 0 || scope >= c->nscopes) return 0;
   const Scope *s = &c->scopes[scope];
-  return !s->is_cmethod && s->class_id >= 0 && s->class_id == comp_core_class(c, CORE_STRING);
+  return !g_string_self_boxed && !s->is_cmethod && s->class_id >= 0 && s->class_id == comp_core_class(c, CORE_STRING);
 }
 
 int repr_self_handle(const Compiler *c, int scope) {
@@ -1256,10 +1296,11 @@ int repr_self_string_object(const Compiler *c, int scope) {
 
 static int repr_class_is_boxed_self(const Compiler *c, int cls_id) {
   if (cls_id < 0 || cls_id >= c->nclasses) return 0;
-  static const int cores[] = { CORE_OBJECT, CORE_NUMERIC, CORE_ARRAY, CORE_HASH };
+  static const int cores[] = { CORE_OBJECT, CORE_NUMERIC, CORE_ARRAY, CORE_HASH, CORE_PROC };
   for (size_t i = 0; i < sizeof cores / sizeof cores[0]; i++)
     if (cls_id == comp_core_class(c, cores[i])) return 1;
   /* (a Range's too, where a Range of another kind reaches the reopening's methods: g_range_self_boxed) */
+  if (g_string_self_boxed && cls_id == comp_core_class(c, CORE_STRING)) return 1;
   return g_range_self_boxed && cls_id == comp_core_class(c, CORE_RANGE);
 }
 
@@ -1794,6 +1835,12 @@ static int repr_hash_widen_ok(Compiler *c, int node, TyKind from, TyKind slot) {
   return an_is_fresh_hash_value(c, node);
 }
 
+const char *repr_array_widen_fn(TyKind from) {
+  return from == TY_INT_ARRAY ? "sp_PolyArray_from_int_array"
+       : from == TY_FLOAT_ARRAY ? "sp_PolyArray_from_float_array"
+       : from == TY_STR_ARRAY ? "sp_PolyArray_from_str_array" : NULL;
+}
+
 /* Can a typed Array widen into the general `PolyArray` slot? Like Hash
    widening, the runtime converter copies elements into a new Array, so only
    provably fresh (unaliased) Array values may convert here. */
@@ -1926,6 +1973,14 @@ ReprKind repr_slot_kind(const Compiler *c, const LocalVar *lv) {
 int repr_range_value(const Compiler *c, int v) {
   Repr r = repr_of(c, v);
   return r.as_ty == TY_RANGE && r.kind != RK_BOXED;
+}
+int repr_class_value(const Compiler *c, int v) {
+  Repr r = repr_of(c, v);
+  return r.as_ty == TY_CLASS && r.kind != RK_BOXED;
+}
+int repr_proc_value(const Compiler *c, int v) {
+  Repr r = repr_of(c, v);
+  return r.as_ty == TY_PROC && r.kind != RK_BOXED;
 }
 
 Repr repr_of_slot(const Compiler *c, const LocalVar *lv) {
@@ -2217,7 +2272,7 @@ ScopeSelfKind repr_self_kind_for(const Compiler *c, int cls_id, int mi) {
   if (cls_id < 0 || cls_id >= c->nclasses) return SA_SELF_NONE;
   const char *cn = c->classes[cls_id].c_name;
   const char *rn = c->classes[cls_id].name;
-  if (cls_id == comp_core_class(c, CORE_STRING)) return SA_SELF_STRBUF;
+  if (cls_id == comp_core_class(c, CORE_STRING)) return g_string_self_boxed ? SA_SELF_BOXED : SA_SELF_STRBUF;
   if (cn && is_string_class_name(cn)) return SA_SELF_STR_BYTES;
   if (cn && sp_streq(cn, "Integer")) return SA_SELF_INT;
   if (cn && sp_streq(cn, "Float")) return SA_SELF_FLOAT;
@@ -2227,6 +2282,7 @@ ScopeSelfKind repr_self_kind_for(const Compiler *c, int cls_id, int mi) {
   if (repr_class_is_boxed_self(c, cls_id)) return SA_SELF_BOXED;
   if (cn && sp_streq(cn, "Range")) return SA_SELF_RANGE;
   if (cn && sp_streq(cn, "Time")) return SA_SELF_TIME;
+  if (rn && sp_streq(rn, "Regexp")) return SA_SELF_REGEX;
   if (cn && sp_streq(cn, "Thread")) return SA_SELF_THREAD;
   if (cn && sp_streq(cn, "Fiber")) return SA_SELF_FIBER;
   if (rn && sp_streq(rn, "Random")) return SA_SELF_RANDOM;

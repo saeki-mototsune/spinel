@@ -19,8 +19,27 @@ ids, arities, bridge = CextRecord.scan(<<~C)
   rb_eval_string("ENV['FLAG']");
 C
 check(ids == %w[@other Error split strip], "bridge literal IDs")
+check(CextRecord.scan("rb_class_new_instance_kw(2, args, klass, 1);")[2]["constructors"] == [2], "keyword constructor arity")
 check(arities == [1, 2], "vector/block-call arities")
-check(bridge == {"ivars" => %w[@flags @other @paths], "evals" => ["ENV['FLAG']"], "constant_reads" => true, "computed_ids" => false, "spread_sends" => false}, "bridge scan operations")
+check(bridge == {"ivars" => %w[@flags @other @paths], "evals" => ["ENV['FLAG']"], "constant_reads" => true, "computed_ids" => false, "spread_sends" => false,
+                 "paths" => ["Error"], "host_open" => []}, "bridge scan operations")
+# What the C may hand back (host_facts): closed only where every API function is on the closed list, a
+# constant read by a literal name alone, rb_obj_class only where nothing allocates
+check(CextRecord.scan('rb_path2class("A::B"); rb_const_get(rb_cObject, rb_intern_const("Racc"));')[2]["paths"] == %w[A::B Racc],
+      "literal constant paths")
+check(CextRecord.scan("rb_path2class(name); rb_const_get(k, id);")[2]["host_open"] ==
+      ["rb_const_get of a computed name", "rb_path2class of a computed path"], "computed constant reads open the host")
+host = ->(api, paths: [], open: [], computed: false, ctors: []) { CextRecord.host_facts(api, paths, open, computed, ctors) }
+check(host.(%w[rb_ary_new rb_funcall rb_cObject rb_eArgError rb_path2class sqlite3_step]) == {"closed" => true},
+      "closed host: builtin makers, a literal call, class objects, a library")
+check(host.(%w[rb_ary_new rb_gv_get]) == {"closed" => false, "open" => ["rb_gv_get"]}, "an unlisted function opens the host")
+check(host.(%w[rb_eval_string rb_catch]) == {"closed" => false, "open" => %w[rb_catch rb_eval_string]}, "listed open functions")
+check(host.(%w[rb_obj_class rb_class2name]) == {"closed" => true}, "rb_obj_class without an allocation")
+check(host.(%w[rb_obj_class rb_obj_alloc]) == {"closed" => false, "open" => ["rb_obj_class beside an allocation"]},
+      "rb_obj_class beside an allocation")
+check(host.(%w[rb_errinfo], paths: %w[A]) == {"closed" => true, "paths" => %w[A], "errinfo" => true}, "rb_errinfo's rule")
+check(host.(%w[rb_funcall], computed: true) == {"closed" => false, "open" => ["a method ID the extension computed"]},
+      "a computed ID opens the host")
 check(CextRecord.scan("rb_funcall(obj, sp_cext_scanned_sym2id(name), 0);")[2]["computed_ids"], "SYM2ID marks computed IDs")
 check(CextRecord.scan("rb_funcallv(obj, id, argc, argv);")[2]["spread_sends"], "a computed rb_funcallv count marks spread sends")
 check(CextRecord.scan("rb_apply(obj, rb_intern(\"call\"), params);")[2]["spread_sends"], "rb_apply marks spread sends")
@@ -108,6 +127,29 @@ Dir.mktmpdir("cext-recorder-test-") do |dir|
     "hung Init" => ['for (;;) {}', "exceeded 10 seconds"],
     "unknown API" => ['extern void unavailable(void); unavailable();', "unavailable"]
   }
+  # what Init defines on a class from rb_struct_define would be lost: each way is refused by its function's name
+  struct = 'VALUE s=rb_struct_define(NULL,"a",NULL); VALUE m=rb_define_module("M"); VALUE (*f)(ANYARGS)=(VALUE (*)(ANYARGS))Init_sample; '
+  {
+    "rb_define_method" => 'rb_define_method(s,"x",f,0);',
+    "rb_define_private_method" => 'rb_define_private_method(s,"x",f,0);',
+    "rb_define_singleton_method" => 'rb_define_singleton_method(s,"x",f,0);',
+    "rb_define_module_function" => 'rb_define_module_function(s,"x",f,0);',
+    "rb_define_alloc_func" => 'rb_define_alloc_func(s,(VALUE (*)(VALUE))Init_sample);',
+    "rb_define_alias" => 'rb_define_alias(s,"x","to_s");',
+    "rb_define_attr" => 'rb_define_attr(s,"x",1,0);',
+    "rb_include_module" => 'rb_include_module(s,m);',
+    "rb_extend_object" => 'rb_extend_object(s,m);',
+    "rb_undef_method" => 'rb_undef_method(s,"a");',
+    "rb_undef_alloc_func" => 'rb_undef_alloc_func(s);',
+    "rb_define_const" => 'rb_define_const(s,"X",Qnil);',
+    "rb_define_class_under" => 'rb_define_class_under(s,"C",rb_cObject);',
+    "rb_define_module_under" => 'rb_define_module_under(s,"C");',
+    "rb_define_class" => 'rb_define_class("C",s);',
+    "rb_class_new" => 'rb_class_new(s);',
+  }.each do |api, body|
+    api_named = %w[rb_define_class_under rb_define_module_under rb_define_class rb_class_new].include?(api) ? "rb_define_class/module" : api
+    refusals["#{api} on a Struct"] = [struct + body, "#{api_named}: a class from rb_struct_define takes no"]
+  end
   refusals.each do |label, (body, expected)|
     source = File.join(dir, "refused.c")
     File.write(source, "#include \"ruby.h\"\n#include <stdlib.h>\n#include <stdio.h>\n#include <time.h>\nvoid Init_sample(void) { #{body} }\n")

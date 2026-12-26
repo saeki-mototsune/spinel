@@ -29,9 +29,37 @@ static sp_PolyArray *fx_ary_args(int argc, sp_RbVal *argv) {
 }
 
 /* Array#transpose: CRuby's IndexError when the rows differ in length. */
+/* Whether v can answer the conversion: an object of the program with the method, or with a method_missing. */
+static int fx_may_convert(sp_RbVal v, const char *name) {
+  if (!fx_is_fx_object(v)) return 0;
+  FxClass *k = fx_lookup_class(v);
+  return fx_find_method(k, sp_sym_intern(name)) || fx_find_method(k, sp_sym_intern("method_missing"));
+}
+
+/* The to_ary of an object of the program, or v: a block with two parameters,
+   flat_map, <=> and transpose take the elements. */
+static sp_RbVal fx_to_ary_of(sp_RbVal v) {
+  if (!fx_may_convert(v, "to_ary")) return v;
+  SP_GC_ROOT_RBVAL(v);
+  sp_RbVal a = fx_try_convert_by(v, "to_ary", "Array", fx_is_array);
+  return a.tag == SP_TAG_NIL ? v : a;
+}
+
+/* The objects of a with a to_ary as their Arrays, for flatten!: the runtime
+   looks for an Array among the elements before it flattens. */
+static void fx_ary_spread_objects(sp_PolyArray *a) {
+  if (a->frozen) return;
+  for (sp_int i = 0; i < a->len; i++) {
+    if (!fx_is_fx_object(a->data[i])) continue;
+    sp_RbVal v = fx_to_ary_of(a->data[i]);
+    if (i < a->len && fx_is_array(v)) sp_PolyArray_set(a, i, v);
+  }
+}
+
 static sp_RbVal fx_ary_transpose(sp_RbVal r) {
-  sp_PolyArray *a = sp_poly_to_poly_array(r);
+  sp_PolyArray *a = sp_PolyArray_dup(sp_poly_to_poly_array(r));
   SP_GC_ROOT(a);
+  fx_ary_spread_objects(a);
   sp_PolyArray *out = sp_PolyArray_new();
   SP_GC_ROOT(out);
   sp_int m = -1;
@@ -73,8 +101,11 @@ static int fx_array_class(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
     return fx_try_convert_call(argc, argv, "to_ary", "Array", fx_is_array, out);
   if (!k || k->cls_id >= 0 || strcmp(k->name, "Array") || !FX_IS("new")) return 0;
   if (argc > 2) sp_raise_cls("ArgumentError", sp_sprintf("wrong number of arguments (given %d, expected 0..2)", argc));
-  if (argc == 1 && fx_is_array(argv[0])) {
-    *out = sp_box_poly_array(sp_PolyArray_dup(sp_poly_to_poly_array(argv[0])));
+  /* (an object with a to_ary is an Array here, ahead of a size) */
+  sp_RbVal from = argc == 1 && !fx_is_integer(argv[0]) ? fx_try_convert_by(argv[0], "to_ary", "Array", fx_is_array) : sp_box_nil();
+  if (L.ctl != FX_CTL_NONE) { *out = sp_box_nil(); return 1; }
+  if (from.tag != SP_TAG_NIL) {
+    *out = sp_box_poly_array(sp_PolyArray_dup(sp_poly_to_poly_array(from)));
     return 1;
   }
   sp_PolyArray *a = sp_PolyArray_new();
@@ -195,6 +226,7 @@ static int fx_array_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv,
     /* the bang forms answer nil when nothing changes */
     if (FX_IS("compact!") || FX_IS("flatten!")) {
       w = sp_poly_array_recv(r, name, 1);
+      if (name[0] == 'f') { SP_GC_ROOT(w); fx_ary_spread_objects(w); }
       sp_RbVal c = name[0] == 'c' ? sp_PolyArray_compact_bangq(w) : sp_PolyArray_flatten_bangq(w);
       sp_poly_arr_writeback(r, w);
       *out = c.tag == SP_TAG_NIL ? c : r;
@@ -276,6 +308,8 @@ static int fx_array_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv,
     }
     if (FX_IS("flatten!")) {
       w = sp_poly_array_recv(r, name, 1);
+      SP_GC_ROOT(w);
+      if (sp_poly_arg_int_chk(a) != 0) fx_ary_spread_objects(w);
       sp_RbVal c = sp_PolyArray_flatten_bangq_depth(w, sp_poly_arg_int_chk(a));
       sp_poly_arr_writeback(r, w);
       *out = c.tag == SP_TAG_NIL ? c : r;
@@ -448,7 +482,11 @@ static int fx_array_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv,
   if (argc >= 1 && FX_IS("union")) { *out = fx_ary_setop(r, '|', argc, argv); return 1; }
   if (argc >= 1 && FX_IS("intersection")) { *out = fx_ary_setop(r, '&', argc, argv); return 1; }
   if (argc >= 1 && FX_IS("difference")) { *out = fx_ary_setop(r, '-', argc, argv); return 1; }
-  if (argc >= 2 && FX_IS("dig")) { *out = sp_poly_dig_n(r, argc, argv); return 1; }
+  if (argc >= 2 && FX_IS("dig")) {
+    SP_GC_ROOT_RBVAL(r);
+    *out = fx_dig_rest(sp_poly_dig_n(r, 1, argv), argc - 1, argv + 1);
+    return 1;
+  }
   if (argc >= 1 && FX_IS("values_at")) { *out = sp_poly_values_at_n(r, argc, argv); return 1; }
   /* zip(*others): a Range or an Enumerator operand gives its first
      members, as many as the receiver has (it can be endless) */
@@ -457,7 +495,8 @@ static int fx_array_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv,
     SP_GC_ROOT(ops);
     sp_int n = sp_poly_length(r);
     for (sp_int i = 0; i < ops->len; i++) {
-      sp_RbVal o = ops->data[i];
+      sp_RbVal o = fx_to_ary_of(ops->data[i]);
+      sp_PolyArray_set(ops, i, o);
       if (!fx_is_range(o) && !(o.tag == SP_TAG_OBJ && o.cls_id == SP_BUILTIN_ENUMERATOR && o.v.p)) continue;
       w = sp_PolyArray_new();
       FxSeq s;
@@ -484,7 +523,8 @@ static int fx_array_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv,
    NULL: the runtime asks whether the class has the method. */
 static FxMethod *fx_hook_method(sp_RbVal v, const char *name) {
   if (v.tag != SP_TAG_OBJ || v.cls_id < FX_CLS_BASE) return NULL;
-  FxClass *k = fx_class_by_id(v.cls_id);
+  FxClass *k = fx_singletons ? fx_singleton_of(v, 0) : NULL;
+  if (!k) k = fx_class_by_id(v.cls_id);
   return k ? fx_find_method(k, sp_sym_intern(name)) : NULL;
 }
 
@@ -503,9 +543,9 @@ static sp_int fx_hook_cmp_u(sp_RbVal a, sp_RbVal b, sp_bool *comparable) {
   if (!m || !a.v.p) return 0;
   SP_GC_ROOT_RBVAL(a);
   SP_GC_ROOT_RBVAL(b);
-  sp_RbVal c = fx_invoke(m, a, 1, &b);
+  sp_RbVal c = fx_class_cmp_int(fx_invoke(m, a, 1, &b));
   *comparable = c.tag == SP_TAG_INT;
-  return *comparable ? (c.v.i > 0) - (c.v.i < 0) : 0;
+  return *comparable ? c.v.i : 0;
 }
 
 static sp_int fx_hook_cmp(sp_RbVal a, sp_RbVal b, sp_bool *comparable) {
@@ -531,6 +571,17 @@ static sp_RbVal fx_hook_to_ary(sp_RbVal v) {
     return fx_kernel_hooks.to_ary(v);
   sp_RbVal r;
   FX_HOOKED(r = fx_hook_to_ary_u(v));
+  return r;
+}
+
+/* Whether v answers a public to_ary, which Array#== asks of an operand that
+   is no Array (sp_obj_has_to_ary_fn). It does not call to_ary. */
+static int fx_hook_has_to_ary(sp_RbVal v) {
+  if (v.tag == SP_TAG_OBJ && fx_kernel_cls(v.cls_id))
+    return fx_kernel_hooks.has_to_ary ? fx_kernel_hooks.has_to_ary(v) : 0;
+  int r;
+  SP_GC_ROOT_RBVAL(v);
+  FX_HOOKED(r = fx_responds_to_conv(v, "to_ary"));
   return r;
 }
 
@@ -641,6 +692,24 @@ static sp_RbVal fx_hook_class_text(sp_Class c, const char *name, int *found) {
 static sp_RbVal fx_hook_class_to_s(sp_Class c, int *found) { return fx_hook_class_text(c, "to_s", found); }
 static sp_RbVal fx_hook_class_inspect(sp_Class c, int *found) { return fx_hook_class_text(c, "inspect", found); }
 
+/* The == of a class or module that the program defines, for the searches and
+   comparisons of an Array or a Hash (sp_class_eq_fn). The same class is
+   equal to itself with no call, as in CRuby. */
+static int fx_hook_class_eq(sp_RbVal a, sp_RbVal b, sp_bool *eq) {
+  int found = 0;
+  FX_HOOKED({
+    FxClass *k = fx_class_value(a);
+    int undef = 0;
+    if (k && k != fx_class_value(b) && (fx_module_method(k, sp_sym_intern("=="), &undef) || undef)) {
+      SP_GC_ROOT_RBVAL(a);
+      SP_GC_ROOT_RBVAL(b);
+      *eq = sp_poly_truthy(fx_send(a, "==", 1, &b));
+      found = 1;
+    }
+  });
+  return found;
+}
+
 /* The answer of a class's <=> as sort reads it (rb_cmpint): nil stays nil, an Integer or a Bignum by its sign, any
    other value by its > 0 and < 0 (a Float, a Rational; a NaN is 0), which raises for a value with no such order. */
 static sp_RbVal fx_class_cmp_int(sp_RbVal c) {
@@ -697,6 +766,7 @@ static sp_RbVal fx_hook_class_cmp(sp_RbVal a, sp_RbVal b) {
   return r;
 }
 
+static const char *fx_conv_name(sp_RbVal v);   /* iter.c */
 /* to_path, for a path argument (sp_poly_arg_path): NULL for a class with
    no to_path, which then takes to_str. */
 static const char *fx_hook_to_path_u(int cls_id, void *p) {
@@ -705,11 +775,7 @@ static const char *fx_hook_to_path_u(int cls_id, void *p) {
   if (!m) return NULL;
   SP_GC_ROOT_RBVAL(v);
   sp_RbVal s = fx_invoke(m, v, 0, NULL);
-  if (!fx_is_string(s)) {
-    const char *cn = sp_poly_class_name(v);
-    sp_raise_cls("TypeError", sp_sprintf("can't convert %s to String (%s#to_path gives %s)", cn, cn,
-                                         sp_poly_class_name(s)));
-  }
+  if (!fx_is_string(s)) sp_raise_cls("TypeError", sp_sprintf("no implicit conversion of %s into String", fx_conv_name(s)));
   return sp_poly_recv_s(s, "to_path");
 }
 
@@ -723,11 +789,13 @@ static const char *fx_hook_to_path(int cls_id, void *p) {
 /* The conversions of a program object that the runtime asks for by number
    (sp_obj_conv): 0 to_int, 1 to_i, 2 to_f, 3 to_str, 4 to_f of a Numeric
    of the program (TypeError when it has none), 5 to_hash. Answers 0 when
-   the class has no such method; with out, the answer of the call. */
+   the class has no such method; with out, the answer of the call. 10 asks
+   whether the object answers a public to_hash, for Hash#==, and calls none. */
 static int fx_hook_conv_u(int cls_id, void *p, int which, sp_RbVal *out) {
   static const char *const names[] = { "to_int", "to_i", "to_f", "to_str", "to_f", "to_hash" };
   sp_RbVal v = sp_box_obj(p, cls_id);
   SP_GC_ROOT_RBVAL(v);
+  if (which == 10) return fx_responds_to_conv(v, "to_hash");
   if (which == 4 && !fx_is_a(v, fx_builtin("Numeric"))) return 0;
   FxMethod *m = fx_hook_method(v, names[which]);
   if (!m && which == 4)
@@ -738,7 +806,7 @@ static int fx_hook_conv_u(int cls_id, void *p, int which, sp_RbVal *out) {
 }
 
 static int fx_hook_conv(int cls_id, void *p, int which, sp_RbVal *out) {
-  if (which < 0 || which > 5 || fx_kernel_cls(cls_id)) return 0;
+  if (which < 0 || (which > 5 && which != 10) || fx_kernel_cls(cls_id)) return 0;
   int r;
   FX_HOOKED(r = fx_hook_conv_u(cls_id, p, which, out));
   return r;
@@ -753,12 +821,14 @@ static void fx_array_init(void) {
   sp_obj_cmp_hook = fx_hook_cmp;
 #endif
   sp_obj_to_ary_fn = fx_hook_to_ary;
+  sp_obj_has_to_ary_fn = fx_hook_has_to_ary;
   sp_obj_to_a_fn = fx_hook_to_a;
   sp_obj_to_int_fn = fx_hook_to_int;
   sp_obj_to_str_fn = fx_hook_to_str;
   sp_class_user_to_str_fn = fx_hook_class_to_str;
   sp_class_user_to_s_fn = fx_hook_class_to_s;
   sp_class_user_inspect_fn = fx_hook_class_inspect;
+  sp_class_eq_fn = fx_hook_class_eq;
   sp_class_cmp_fn = fx_hook_class_cmp;
   sp_obj_to_path_fn = fx_hook_to_path;
   sp_bm_desc_fn = fx_method_desc_hook;
