@@ -139,7 +139,7 @@ static const PolyFace ty_poly_face_tbl[] = {
      helpers that dispatch on the box's kind (sp_poly_shift,
      sp_poly_replace_any); the bang transforms are `replace` calls by the
      time codegen sees them (analyze.c), so they reach it too. */
-  {"rehash", PF_HASH | PF_MUT | PF_VAL_SELF, 0, 0, 0},
+  {"rehash", PF_HASH | PF_MUT | PF_VAL_SELF, 0, 0, 0}, {"compare_by_identity", PF_HASH | PF_MUT | PF_VAL_SELF, 0, 0, 0},
   {"default=", PF_HASH | PF_MUT, 1, 1, 0}, {"default_proc=", PF_HASH | PF_MUT | PF_VAL_SELF, 1, 1, 0},
   {"assoc", PF_ARRAY, 1, 1, 0}, {"assoc", PF_HASH, 1, 1, 0},
   {"rassoc", PF_ARRAY, 1, 1, 0}, {"rassoc", PF_HASH, 1, 1, 0},

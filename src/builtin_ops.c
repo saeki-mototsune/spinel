@@ -1760,6 +1760,8 @@ static const BuiltinOp bop_rows[] = {
   { TY_FLOAT_RANGE, "chunk_while", 0, 0, BF_NONE, TY_POLY, BOPE_TEMPLATE, "({ (void)($r); sp_raise_cls(\"ArgumentError\", \"tried to create Proc object without a block\"); sp_box_nil(); })" },
   { TY_FLOAT_RANGE, "slice_when", 0, 0, BF_NONE, TY_POLY, BOPE_TEMPLATE, "({ (void)($r); sp_raise_cls(\"ArgumentError\", \"tried to create Proc object without a block\"); sp_box_nil(); })" },
   { TY_FLOAT_RANGE, "each",             0, 127, BF_ANY,      TY_POLY,        BOPE_TEMPLATE, "({ sp_frange_iter_raise($r, 0); sp_box_nil(); })" },
+  { TY_FLOAT_RANGE, "each_entry",       0, 127, BF_ANY,      TY_POLY,        BOPE_TEMPLATE, "({ sp_frange_iter_raise($r, 0); sp_box_nil(); })" },
+  { TY_FLOAT_RANGE, "reverse_each",     0, 127, BF_ANY,      TY_POLY,        BOPE_TEMPLATE, "({ sp_frange_iter_raise($r, 2); sp_box_nil(); })" },
   { TY_FLOAT_RANGE, "map",              0, 127, BF_ANY,      TY_POLY,        BOPE_TEMPLATE, "({ sp_frange_iter_raise($r, 0); sp_box_nil(); })" },
   { TY_FLOAT_RANGE, "collect",          0, 127, BF_ANY,      TY_POLY,        BOPE_TEMPLATE, "({ sp_frange_iter_raise($r, 0); sp_box_nil(); })" },
   { TY_FLOAT_RANGE, "select",           0, 127, BF_ANY,      TY_POLY,        BOPE_TEMPLATE, "({ sp_frange_iter_raise($r, 0); sp_box_nil(); })" },
@@ -1870,10 +1872,21 @@ static const BuiltinOp bop_rows[] = {
   { TY_ENUMERATOR, "map",             0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"map\"))", 0 },
   { TY_ENUMERATOR, "collect",         0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"collect\"))", 0 },
   { TY_ENUMERATOR, "sort_by",         0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"sort_by\"))", 0 },
-  /* ...and a blockless search, whose Enumerator has no size (sp_enum_meth_sizeless) */
-  { TY_ENUMERATOR, "find",            0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"find\"))", 0 },
-  { TY_ENUMERATOR, "detect",          0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"detect\"))", 0 },
-  { TY_ENUMERATOR, "take_while",      0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"take_while\"))", 0 },
+  /* (a blockless search has no size: sp_enum_meth_sizeless) */
+  { TY_ENUMERATOR, "find",           0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"find\"))", 0 },
+  { TY_ENUMERATOR, "detect",         0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"detect\"))", 0 },
+  { TY_ENUMERATOR, "find_index",     0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"find_index\"))", 0 },
+  { TY_ENUMERATOR, "take_while",     0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"take_while\"))", 0 },
+  { TY_ENUMERATOR, "drop_while",     0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"drop_while\"))", 0 },
+  { TY_ENUMERATOR, "group_by",       0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"group_by\"))", 0 },
+  { TY_ENUMERATOR, "partition",      0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"partition\"))", 0 },
+  { TY_ENUMERATOR, "min_by",         0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"min_by\"))", 0 },
+  { TY_ENUMERATOR, "max_by",         0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"max_by\"))", 0 },
+  { TY_ENUMERATOR, "minmax_by",      0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"minmax_by\"))", 0 },
+  { TY_ENUMERATOR, "flat_map",       0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"flat_map\"))", 0 },
+  { TY_ENUMERATOR, "collect_concat", 0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"collect_concat\"))", 0 },
+  { TY_ENUMERATOR, "each_entry",      0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"each_entry\"))", 0 },
+  { TY_ENUMERATOR, "filter_map",     0,   0, BF_NONE,     TY_ENUMERATOR,  BOPE_TEMPLATE, "sp_enum_reenum_named($r, SPL(\"filter_map\"))", 0 },
   { TY_ENUMERATOR, "reject",          0,   0, BF_REQUIRED, TY_POLY_ARRAY,  BOPE_NONE },
   { TY_ENUMERATOR, "select",          0,   0, BF_REQUIRED, TY_POLY_ARRAY,  BOPE_NONE },
   { TY_ENUMERATOR, "filter",          0,   0, BF_REQUIRED, TY_POLY_ARRAY,  BOPE_NONE },
@@ -2205,6 +2218,12 @@ static const BuiltinOp bop_rows[] = {
   { TY_IO, "fcntl",          1,   1, BF_ANY, TY_INT,      BOPE_TEMPLATE, "sp_File_fcntl($r, $i0, 0)", TY_UNKNOWN },
   { TY_IO, "fcntl",          2, 127, BF_ANY, TY_INT,      BOPE_TEMPLATE, "sp_File_fcntl($r, $i0, $i1)", TY_UNKNOWN },
   { TY_IO, "fcntl",          0, 127, BF_ANY, TY_INT,      BOPE_NONE },
+  { TY_IO, "ioctl",          1,   1, BF_ANY, TY_INT,      BOPE_IO_IOCTL_LIST, NULL, 0, 0, BOPF_SPREAD },
+  { TY_IO, "ioctl",          2,   2, BF_ANY, TY_INT,      BOPE_IO_IOCTL_LIST, NULL, 0, 0, BOPF_SPREAD },
+  { TY_IO, "ioctl",          3, 127, BF_ANY, TY_INT,      BOPE_IO_IOCTL_LIST, NULL, 0, 0, BOPF_SPREAD },
+  { TY_IO, "ioctl",          1,   1, BF_ANY, TY_INT,      BOPE_TEMPLATE, "sp_File_ioctl($r, $b0, sp_box_nil())", TY_UNKNOWN },
+  { TY_IO, "ioctl",          2,   2, BF_ANY, TY_INT,      BOPE_TEMPLATE, "sp_File_ioctl($r, $b0, $b1)", TY_UNKNOWN },
+  { TY_IO, "ioctl",          0, 127, BF_ANY, TY_INT,      BOPE_NONE },
   { TY_IO, "pwrite",         0, 127, BF_ANY, TY_INT,      BOPE_NONE },
   { TY_IO, "chown",          2,   2, BF_ANY, TY_INT,      BOPE_NONE },  /* #3104 */
   { TY_IO, "flock",          1,   1, BF_ANY, TY_POLY,     BOPE_TEMPLATE, "sp_File_flock($r, $i0)", TY_UNKNOWN },
@@ -2666,6 +2685,7 @@ static const BuiltinOp bop_rows[] = {
   { TY_INT,   "gcd",         0, 127, BF_ANY,      TY_INT,         BOPE_NONE },
   { TY_INT,   "lcm",         1,   1, BF_ANY,      TY_INT,         BOPE_INT_GCD_LCM, "lcm", 0, 0, BOPF_INFERRED },
   { TY_INT,   "lcm",         0, 127, BF_ANY,      TY_INT,         BOPE_NONE },
+  { TY_INT,   "gcdlcm",      1,   1, BF_ANY,      TY_POLY_ARRAY,  BOPE_TEMPLATE, "sp_poly_int_gcdlcm(sp_box_int($r), $b0)", BOP_K(TY_BIGINT) | BOP_K(TY_POLY), 0, BOPF_INFERRED },
   { TY_INT,   "gcdlcm",      1,   1, BF_ANY,      TY_INT_ARRAY,   BOPE_INT_GCDLCM, NULL, 0, 0, BOPF_INFERRED },
   { TY_INT,   "digits",      0,   0, BF_ANY,      TY_INT_ARRAY,   BOPE_TEMPLATE, "sp_int_digits($r, 10)" },
   { TY_INT,   "digits",      1,   1, BF_ANY,      TY_INT_ARRAY,   BOPE_INT_DIGITS, NULL, 0, 0, BOPF_INFERRED },
@@ -3711,18 +3731,56 @@ static int bop_sort_cmp(const void *a, const void *b) {
   return i - j;
 }
 
-int bop_is_zero_template(const BuiltinOp *row, int *uses_handle_out) {
-  if (!row || row->emit != BOPE_TEMPLATE || !row->arg || row->argc_min != 0) return 0;
-  int uses_r = 0, uses_S = 0;
+int bop_is_plain_template(const BuiltinOp *row, BopPlainTmpl *out) {
+  if (!row || row->emit != BOPE_TEMPLATE || !row->arg) return 0;
+  int uses_r = 0, uses_S = 0, uses_arr = 0, uses_hash = 0, nargs = 0;
+  char ak[2] = { 0, 0 };
   for (const char *p = row->arg; *p; p++) {
     if (*p != '$') continue;
-    if (p[1] == 'r') { uses_r++; p++; }
-    else if (p[1] == 'S') { uses_S++; p++; }
-    else return 0;
+    char c1 = p[1];
+    if (c1 == 'r') { uses_r++; p++; }
+    else if (c1 == 'S') {
+      if (nargs > 0 || row->recv != TY_STRING) return 0;
+      uses_S++; p++;
+    }
+    else if (c1 == 'A') {
+      if (row->recv != BOP_ANY_ARRAY && !ty_is_array(row->recv)) return 0;
+      uses_arr = 1; p++;
+    }
+    else if (c1 == 'H') {
+      if (row->recv != BOP_ANY_HASH && !ty_is_hash(row->recv)) return 0;
+      uses_hash = 1; p++;
+    }
+    else if ((c1 == 'i' || c1 == 's' || c1 == 'f' || c1 == 'b') &&
+             (p[2] == '0' || p[2] == '1')) {
+      int idx = p[2] - '0';
+      if ((uses_r == 0 && uses_S == 0) || idx != nargs) return 0;
+      ak[nargs++] = c1;
+      p += 2;
+    }
+    else {
+      return 0;
+    }
   }
   if ((uses_r == 0) == (uses_S == 0)) return 0;
-  if (uses_S && (row->recv != TY_STRING || uses_S > 1)) return 0;
-  if (uses_handle_out) *uses_handle_out = (uses_S > 0);
+  if (uses_S > 1 || nargs > row->argc_max) return 0;
+  if (out) {
+    out->uses_handle = (unsigned char)(uses_S > 0);
+    out->uses_arr = (unsigned char)uses_arr;
+    out->uses_hash = (unsigned char)uses_hash;
+    out->nargs = (unsigned char)nargs;
+    out->arg_kind[0] = ak[0];
+    out->arg_kind[1] = ak[1];
+  }
+  return 1;
+}
+
+int bop_is_zero_template(const BuiltinOp *row, int *uses_handle_out) {
+  BopPlainTmpl pt;
+  if (!row || row->argc_min != 0 || !bop_is_plain_template(row, &pt) ||
+      pt.nargs != 0 || pt.uses_arr || pt.uses_hash)
+    return 0;
+  if (uses_handle_out) *uses_handle_out = pt.uses_handle;
   return 1;
 }
 
@@ -4619,6 +4677,7 @@ static const BopShareRow bop_share_rows[] = {
   { TY_IO, "readpartial",  BSH_FILL1 },
   { TY_IO, "sysread",      BSH_FILL1 },
   { TY_IO, "read_nonblock", BSH_FILL1 },
+  { TY_IO, "ioctl",        BSH_FILL1 },
   { TY_IO, "pread",        BSH_FILL2 },
   { TY_IO, "<<",           BSH_RECV },
   { TY_IO, "flush",        BSH_RECV },

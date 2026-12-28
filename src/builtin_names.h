@@ -190,6 +190,8 @@ BlockUse builtin_method_block_use(const char *cls, const char *m, int *nyield, c
 /* Does some builtin class's instance method m leave a block it is given unused, and none of them run or keep it? */
 int builtin_name_ignores_block(const char *m);
 int builtin_kernel_fn_span(const char *name, int with_block, int *lo, int *hi);
+int kernel_fn_few_counts(const char *name, int *lo, int *hi);   /* the counts of exit, abort, sleep .., which that table lacks */
+int kernel_fn_few_refuses(const char *name, int argc, char *exp, size_t n);
 int builtin_super_cmethod_known(const char *cls, const char *name);
 void builtin_cmethod_each(const char *cls, void (*fn)(void *, const char *), void *ud);
 int builtin_io_method_known(const char *m);
@@ -556,6 +558,7 @@ int is_method_missing_name(const char *n); /* method_missing respond_to_missing?
 extern const char METHOD_MISSING_NAME[];   /* "method_missing", the name a lookup of that method asks */
 int is_method_missing_method(const char *n);   /* method_missing itself, not respond_to_missing? (is_method_missing_name) */
 extern const char RESPOND_TO_MISSING_NAME[];   /* "respond_to_missing?", what a Method capture asks of a name it finds no method by */
+extern const char MISSING_TO_STR_NAME[];   /* "__missing to_str", to_str by a class's method_missing (desugar_missing_to_ary) */
 int is_respond_to_missing_method(const char *n);   /* respond_to_missing? itself */
 int definition_form_hooks(const char *form, int sg, const char **out); /* the hooks a definition form fires: included and append_features for include, method_added for attr_accessor, ... (up to 2) */
 static inline int is_const_missing_name(const char *n) { return n && sp_streq(n, "const_missing"); } /* const_missing */
@@ -649,6 +652,7 @@ const char *builtin_super_owner(const char *root, const char *m, int after_root)
 typedef enum { BOWN_NONE, BOWN_KERNEL, BOWN_STRUCT, BOWN_OTHER } BownKind;
 BownKind builtin_owner_kind(const char *owner);
 int builtin_table_known(const char *name);   /* CRuby's method tables hold the class or module, in a library the program has */
+int builtin_methods_named(const char *cls);   /* may builtin_method_answers find a method of cls? */
 const char *builtin_ancestor_at(const char *cls, int i);   /* the i-th ancestor (0: cls) in CRuby's lookup order, NULL past the last */
 int builtin_owns_instance_method(const char *cls, const char *m);   /* cls's own instance method m, any visibility (CRuby's tables) */
 int builtin_core_method_name(const char *m);   /* some builtin class or module has an instance method m, of any visibility, with no library loaded */
@@ -703,6 +707,7 @@ int builtin_class_id_lowest(void);            /* the lowest cls_id a builtin's c
 static inline int is_comparable_module_method(const char *name) { return bn_has(name, BN_COMPARABLE_MODULE_METHOD); } /* < <= == > >= between? clamp: Comparable's own */
 int builtin_comparable_owns(const char *cls, const char *name); /* Comparable's, on a class including it */
 static inline int builtin_comparable_arity(const char *m) { return sp_streq(m, "between?") ? 2 : sp_streq(m, "clamp") ? -1 : 1; }
+int kernel_fn_takes_block(const char *name); /* a function of Kernel's that calls the block it is given */
 int builtin_enumerable_owns(const char *cls, const char *name); /* Enumerable's, on Array or Hash, not the class's own */
 int builtin_enumerable_arity(const char *name, int *out);
 const char *builtin_enumerable_arity_name(int i);
@@ -1020,7 +1025,8 @@ enum {
   LR_BT_LOCATIONS,     /* desugar_backtrace_locations */
   LR_PRODUCE_SIZE,     /* desugar_enumerator_produce_at: a size: it converts at run time */
   LR_GETIFADDRS,       /* none: builtins/socket_ifaddr.rb defines Socket.getifaddrs itself */
-  LR_RANDOM_DRAWS      /* desugar_random_draws */
+  LR_RANDOM_DRAWS,     /* desugar_random_draws */
+  LR_RECVMSG           /* none: the runtime makes and reads the Socket::AncillaryData of the message calls */
 };
 /* the receiver: no condition, none, one, the constant recv_name, or a call
    named recv_name (on the constant recv_const when that is not NULL) */
@@ -1051,6 +1057,10 @@ typedef struct {
   const char *lib;                 /* the library that defines target, as a require names it */
 } LowerRow;
 const LowerRow *lower_row_at(int i);              /* the i-th row, NULL past the last */
+int sp_feature_required(const char *name);        /* spinel_parse.c */
+/* Does row `r` apply to the program? #recvmsg or #sendmsg is a socket's only where the
+   program requires that library: any class may have a method of the name. */
+static inline int lower_row_loaded(const LowerRow *r) { return r->family != LR_RECVMSG || sp_feature_required("socket"); }
 /* SPINEL_LOWER_ROWS_CHECK: the rows a call's parse matched travel on its node
    as a mask of row indices (`lr_rows`), so only this many rows are checked */
 #define LOWER_ROWS_MASK_BITS 63
@@ -1101,6 +1111,7 @@ const PackageFact *package_fact_at(int i);   /* the i-th row, NULL past the last
 typedef struct { const char *name; int id; unsigned flags; } BuiltinClass;
 const BuiltinClass *builtin_class_at(int i);   /* the i-th row, NULL past the last */
 int is_native_class_name(const char *n);       /* any row: a class Spinel has without a library */
+int builtin_class_id_has(int id, const char *m);   /* has the builtin class of cls_id `id` a method m? */
 int is_plain_builtin_superclass(int id);       /* BC_PLAIN or an exception: gives a program's subclass no method of an Enumerable walk */
 int builtin_singleton_at_boot(int slot);      /* BC_SG_BOOT of row slot (CORE_*): the module's singleton class exists before the program runs */
 int builtin_empty_new(const char *name);       /* BC_EMPTY_NEW of the class named name */
