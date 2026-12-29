@@ -50,6 +50,7 @@ sp_bool sp_open_rb_equal(sp_RbVal a, sp_RbVal b) {
     if (a.tag == SP_TAG_BOOL && a.v.b == b.v.b) return TRUE;
     if ((a.tag == SP_TAG_INT || a.tag == SP_TAG_SYM) && a.v.i == b.v.i) return TRUE;
     if (a.tag == SP_TAG_FLT && memcmp(&a.v.f, &b.v.f, sizeof a.v.f) == 0) return TRUE;
+    if (a.tag == SP_TAG_CLASS && sp_class_eq(sp_unbox_class(a), sp_unbox_class(b))) return TRUE;
     if (a.tag == SP_TAG_OBJ && a.cls_id == b.cls_id && a.v.p && a.v.p == b.v.p) return TRUE;
   }
   if (!sp_open_asks(a) && !sp_open_asks(b)) return sp_poly_rb_equal(a, b);
@@ -123,6 +124,7 @@ sp_bool sp_open_own_eq(sp_RbVal a, sp_RbVal b) {
   sp_RbVal u;
   if (sp_open_container_eq_by(a, b, &r, 1)) return r;
   if (a.tag != SP_TAG_OBJ || !sp_poly_is_user_obj(b) || !b.v.p) return FALSE;
+  SP_GC_ROOT_RBVAL(a); SP_GC_ROOT_RBVAL(b);
   int conv = sp_poly_is_array_kind(a.cls_id)
     ? sp_obj_to_ary_fn && sp_obj_to_ary_fn((sp_RbVal){ .tag = SP_TAG_OBJ, .cls_id = b.cls_id }).tag == SP_TAG_BOOL
     : sp_obj_conv_fn && sp_obj_conv_fn((int)b.cls_id, b.v.p, 10, NULL);
@@ -411,6 +413,12 @@ sp_bool sp_open_hash_subset(sp_RbVal a, sp_RbVal b, int strict) {
 int sp_open_enum_find_index_val(sp_RbVal v, sp_RbVal x, sp_oint *out) {
   if (v.tag != SP_TAG_OBJ || sp_poly_io_lines_p(v)) return sp_poly_enum_find_index_val(v, x, out);
   SP_GC_ROOT_RBVAL(x);
+  /* (an endless Range has no list of its members) */
+  if (sp_poly_range_endless(v)) {
+    SP_GC_ROOT_RBVAL(v);
+    for (sp_int i = 0; ; i++)
+      if (sp_open_rb_equal(sp_poly_each_elem(v, i), x)) { *out = sp_oint_of(i); return 1; }
+  }
   sp_PolyArray *items = NULL;
   if (sp_poly_is_hash_kind(v.cls_id) || v.cls_id == SP_BUILTIN_RANGE || v.cls_id == SP_BUILTIN_STR_RANGE ||
       v.cls_id == SP_BUILTIN_OBJ_RANGE || v.cls_id == SP_BUILTIN_ENUMERATOR)

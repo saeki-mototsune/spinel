@@ -110,4 +110,23 @@ extern int g_dump_order;
 /* --dump-order: one sorted line per row, taken once the analysis is final */
 char *order_dump(Compiler *c);
 
+/* A builtin reading a value of kind t runs no program code (numbers, Strings,
+   Symbols, their ranges and typed Arrays). */
+int ty_runs_no_code(TyKind t);
+/* Can evaluating node / subtree store into an ivar, class variable or global,
+   or run Ruby code it does not show? */
+int node_may_reassign_state(Compiler *c, int id);
+int subtree_may_reassign_state(Compiler *c, int id);
+/* Builtin scalar operator predicates shared by ordering and codegen. */
+int call_is_scalar_op(Compiler *c, int id);
+int scalar_op_over_scalars(Compiler *c, int id);
+int scalar_op_over_numbers(Compiler *c, int id);
+int scalar_op_runs_no_code(Compiler *c, int id);
+/* Can evaluating the subtree run a proc or block of the program's? A
+   yield, a super, a block, a call of a method the program defines (or of a
+   name it defines on any class), and a builtin handed anything but numbers,
+   Strings, Symbols, their ranges and typed Arrays can; a builtin over those
+   alone, with no block, cannot: `total + i.to_s`. */
+int subtree_may_run_proc(Compiler *c, int id);
+
 #endif

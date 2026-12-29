@@ -131,6 +131,7 @@ extern SP_TLS unsigned char sp_pending_exc_flags;
 extern SP_TLS const char *sp_pending_exc_name;
 extern sp_RbVal (*sp_missing_name_fn)(sp_int);
 void sp_exc_stage_name_id(sp_int id);
+void sp_exc_stage_name_str(const char *nm);   /* NameError#name, a String */
 
 int sp_exc_cls_matches(const char *raised, const char *target);
 /* Does the builtin exception class `cid` descend from the builtin exception
@@ -373,5 +374,27 @@ SP_NORETURN void sp_raise_kw_error(const char *kind, sp_int count, const char *n
 sp_int sp_exc_is_a(volatile sp_Exception *ve, const char *cn);
 /* A fixed-depth handler stack overflowed: CRuby's words on stderr, then exit. */
 SP_NORETURN SP_COLD void sp_stack_too_deep(void);
+
+struct sp_Proc;
+int sp_at_exit_is_armed(void);
+struct sp_Proc *sp_at_exit_push(struct sp_Proc *p);
+SP_COLD int sp_at_exit_run(int status);
+#ifdef SP_THREADS
+void sp_publish_worker_roots(void);
+#endif
+
+/* Shared cross-TU counters and singleton catch-tag sentinels (lib/sp_exc.c). */
+extern sp_int sp_catch_seq;
+extern const char sp_catch_nil_tag, sp_catch_true_tag, sp_catch_false_tag;
+extern sp_int sp_brk_seq;
+extern sp_int sp_proc_home_seq;
+
+/* Non-local jump and lazy break-stack initialization helpers (lib/sp_exc.c). */
+const char *sp_catch_tag_of(sp_RbVal v, unsigned char *kind);
+SP_NORETURN void sp_throw_boxed(sp_RbVal tagv, sp_RbVal val);
+SP_NORETURN void sp_throw(const char *tag, int kind, sp_RbVal val);
+SP_NOINLINE SP_COLD void sp_brk_stack_init(size_t cap);
+SP_NORETURN void sp_brk_throw(sp_int serial, sp_RbVal v);
+SP_NORETURN void sp_proc_return(sp_int id, sp_RbVal v);
 
 #endif

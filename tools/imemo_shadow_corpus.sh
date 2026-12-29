@@ -15,18 +15,15 @@
 # known: a program whose kept answer differs for a reason understood and left,
 # so that the check still fails on any other. A name here that no longer
 # differs fails it too: take it out.
-#   yield_in_replaced_method_reopened_callee: a yield whose value is the
-#   answer of the proc-form clone that holds the same yield. Where inference
-#   cuts that circle, the type is poly_array or poly by the side it enters
-#   from; the program answers right with either.
-known="test/yield_in_replaced_method_reopened_callee.rb"
+known=""
 set -u
-jobs=${1:-$(nproc)}
+. "$(dirname "$0")/lib_test.sh"
+jobs=${1:-$(sp_nproc)}
 spinel=${SPINEL:-./bin/spinel}
 out=$(mktemp -d "${TMPDIR:-/tmp}/spinel-imemo-corpus.XXXXXX")
 trap 'rm -rf "${out:?}"' EXIT
 export spinel
-ls test/*.rb | xargs -P "$jobs" -n 1 sh -c '
+tools/corpus.sh test | xargs -P "$jobs" -n 1 sh -c '
   o=$(SPINEL_IMEMO=shadow timeout 300 "$spinel" -c -o /dev/null "$1" 2>&1)
   r=$(printf "%s\n" "$o" | sed -n "s/^imemo-shadow: [0-9]* kept answers, \([0-9]*\) differ$/\1/p")
   echo "$1 ${r:-none}"' sh > "$out/res"

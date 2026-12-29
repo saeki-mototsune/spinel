@@ -257,6 +257,10 @@ ScopeParams repr_scope_params(const Compiler *c, int si);
 ScopeSelfKind repr_self_kind_for(const Compiler *c, int cls_id, int mi);
 /* Settled C-ABI contract for method scope `si` (0 <= si < c->nscopes). */
 ScopeAbi repr_scope_abi(Compiler *c, int si);
+/* Attribute/native-assignment handle queries and ivar node slot lookup (repr.c). */
+int user_assign_handle(Compiler *c, int id);
+const NativeMethod *native_assign_keeps(Compiler *c, int id);
+int ivar_node_slot(Compiler *c, int node, int *cid, int *iv);
 /* repr_of_slot(c, lv).kind alone, without the rest (dyn_cls scans the
    classes): what inference asks of a global's or constant's slot on every
    read. */
@@ -294,6 +298,7 @@ TyKind comp_recv_type(Compiler *c, int recv);
 int one_str_elem_call(Compiler *c, int v, TyKind rt);
 /* Can this element handle be read like a variable slot? */
 int repr_string_element_slot(Compiler *c, int v);
+int nil_method_result_fits(Scope *s, Repr want);
 
 /* R1 (--repr-check): the form a boxer gave a value, recorded at each of
    emit_boxed's and emit_boxed_text's returns, and the form repr_of predicts
@@ -400,6 +405,9 @@ const char *repr_array_widen_fn(TyKind from);
    (`TY_INT_ARRAY` / `TY_FLOAT_ARRAY` / `TY_STR_ARRAY`), as one its holder
    keeps widened to the general `PolyArray` (`box_lift_arr`)? */
 int repr_array_box_lift(const Compiler *c, int node, TyKind t);
+/* Did the analysis mark `node`, a new typed Hash of kind `t`, as one its
+   box keeps as the general Hash (`box_lift_arr`, sp_PolyPolyHash_lift)? */
+int repr_hash_box_lift(const Compiler *c, int node, TyKind t);
 /* Runtime conversion helper from a typed Array (`Int`/`Float`/`Str`) to a
    general `PolyArray` (NULL for other kinds). When `str_handles` is nonzero,
    `TY_STR_ARRAY` uses `sp_StrArray_to_poly_handles`; otherwise

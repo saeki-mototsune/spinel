@@ -82,7 +82,12 @@ static FxSource *fx_source_of(const pm_node_t *n) {
 
 static int fx_line(const pm_node_t *n) {
   const pm_parser_t *p = &fx_source_of(n)->parser;
-  return pm_newline_list_line_column(&p->newline_list, n->location.start, p->start_line).line;
+  const uint8_t *at = n->location.start;
+  if (PM_NODE_TYPE_P(n, PM_CALL_NODE)) {
+    const pm_call_node_t *c = (const pm_call_node_t *)n;
+    if (c->message_loc.start) at = c->message_loc.start;
+  }
+  return pm_newline_list_line_column(&p->newline_list, at, p->start_line).line;
 }
 
 static void fx_unsupported(const pm_node_t *n, const char *what) {
@@ -691,6 +696,7 @@ static void fx_define(FxFrame *f, const pm_def_node_t *def) {
     if (!single && fx_singleton_frozen(rv)) fx_raise_frozen(rv);
     if (!k) k = fx_singleton_of(rv, 1);
     if (!k) sp_raise_cls("TypeError", "can't define singleton");
+    fx_redefines_compiled(k, single, name, &def->base, FX_OVER_ALL);
     FxMethod *sm = fx_method_new(FX_M_DEF, name, def, 0, k);
     sm->lexical = f->cref;
     sm->nest = fx_frame_nest(f);
@@ -703,6 +709,7 @@ static void fx_define(FxFrame *f, const pm_def_node_t *def) {
     int own_class = f->self.tag == SP_TAG_NIL || f->self.tag == SP_TAG_BOOL;
     FxClass *sk = own_class ? fx_class_of(f->self) : fx_singleton_of(f->self, 1);
     if (!sk) sp_raise_cls("TypeError", "can't define singleton");
+    fx_redefines_compiled(sk, 0, name, &def->base, FX_OVER_ALL);
     FxMethod *sm = fx_method_new(FX_M_DEF, name, def, 0, sk);
     sm->lexical = f->cref;
     sm->nest = fx_frame_nest(f);
@@ -713,6 +720,7 @@ static void fx_define(FxFrame *f, const pm_def_node_t *def) {
   /* in class << obj of a frozen object */
   sp_RbVal of;
   if (k->singleton && !k->attached && fx_singleton_owner(k, &of) && fx_singleton_frozen(of)) fx_raise_frozen(of);
+  fx_redefines_compiled(k, f->singleton_defs == 1 || f->singleton_defs == 4, name, &def->base, FX_OVER_ALL);
   FxMethod *m = fx_method_new(FX_M_DEF, name, def, 0, k);
   m->lexical = f->cref;
   m->nest = fx_frame_nest(f);
@@ -1417,11 +1425,14 @@ static int fx_eval_block(sp_RbVal r, const char *name, int argc, sp_RbVal *argv,
 /* Calls a block as a compiled instance_eval or instance_exec of *r does:
    self is *r, and the definee is that of fx_eval_block (a def defines a
    singleton method of an object, and a class method of a class or a
-   module). mblk goes to the block parameter of b. */
-static sp_RbVal fx_yield_instance(const FxBlock *b, const sp_RbVal *r, int argc, sp_RbVal *argv, const FxBlock *mblk) {
+   module). mod is set for a compiled class_eval, module_eval, class_exec
+   or module_exec (sp_ie_bind_class): a def is then an instance method of
+   the class. mblk goes to the block parameter of b. */
+static sp_RbVal fx_yield_instance(const FxBlock *b, const sp_RbVal *r, int mod, int argc, sp_RbVal *argv,
+                                  const FxBlock *mblk) {
   FxClass *k = fx_class_value(*r);
   FxClass *definee = k ? k : fx_class_of(*r);
-  int sdefs = k ? 4 : 3;
+  int sdefs = mod && k ? 0 : k ? 4 : 3;
   if (k && k->attached) {
     definee = k->attached;
     sdefs = 1;
@@ -1471,10 +1482,11 @@ static void fx_proc_scan(void *p) {
   /* (and the $~ box of the frame it was written in, which outlives it) */
   if (b->re_home) sp_gc_mark(b->re_home);
   /* the Proc of a Method keeps the Method, the Proc of a block of native
-     code keeps the Proc of the runtime, and the Proc of the block of
-     with_index keeps its context */
+     code keeps the Proc of the runtime, and the Proc of a with_index or
+     slice callback keeps its context */
   if (b->cfn == fx_method_value_step || b->cfn == fx_curry_step || b->cfn == fx_compose_step ||
-      b->cfn == fx_hash_proc_step || b->cfn == fx_native_block_step || b->cfn == fx_with_index_step)
+      b->cfn == fx_hash_proc_step || b->cfn == fx_native_block_step || b->cfn == fx_with_index_step ||
+      b->cfn == fx_slice_step || b->cfn == fx_slice_collect_step)
     sp_gc_mark(b->ctx);
   /* a dup keeps its origin, by which the runtime compares two Procs */
   if (((FxProc *)p)->p.origin) sp_gc_mark(((FxProc *)p)->p.origin);
@@ -1501,11 +1513,11 @@ static FxProc *fx_proc_dup(FxProc *src) {
    of the caller (blk, or NULL for none). A jump that the call leaves
    pending goes to *ctl. */
 static sp_RbVal fx_proc_fn_call(FxProc *p, int argc, sp_RbVal *argv, int kw, const FxBlock *blk, const sp_RbVal *self,
-                                FxCtl *ctl) {
+                                int mod, FxCtl *ctl) {
   L.kwhash = kw == 2 && argc > 0 && fx_is_hash(argv[argc - 1]) ? argv[argc - 1].v.p : NULL;
   /* self: the receiver of a compiled instance_eval or instance_exec, or
      NULL */
-  sp_RbVal r = self ? fx_yield_instance(&p->b, self, argc, argv, blk) : fx_yield_xb(&p->b, argc, argv, blk);
+  sp_RbVal r = self ? fx_yield_instance(&p->b, self, mod, argc, argv, blk) : fx_yield_xb(&p->b, argc, argv, blk);
   *ctl = L.ctl;
   L.ctl = FX_CTL_NONE;
   return r;
@@ -1537,6 +1549,8 @@ static sp_int fx_proc_fn(void *cap, sp_int argc, sp_int *args) {
   /* the self that a compiled instance_eval bound (sp_ie_bind): taken
      first, before anything enters another Proc */
   const int bound = sp_ie_rself_bound();
+  /* (set when the binding is that of a compiled class_eval) */
+  const int mod = sp_ie_class_take();
   sp_RbVal iself = sp_ie_rself(sp_box_nil());
   SP_GC_ROOT_RBVAL(iself);  const int kw = _sp_proc_kwpos;
   _sp_proc_kwpos = 0;
@@ -1577,7 +1591,7 @@ static sp_int fx_proc_fn(void *cap, sp_int argc, sp_int *args) {
   sp_RbVal r = sp_box_nil();
   SP_GC_ROOT_RBVAL(r);
   FxCtl ctl = FX_CTL_NONE;
-  FX_HOOKED(r = fx_proc_fn_call(p, n, argv, kw, blk, bound ? &iself : NULL, &ctl));
+  FX_HOOKED(r = fx_proc_fn_call(p, n, argv, kw, blk, bound ? &iself : NULL, mod, &ctl));
   if (ctl == FX_CTL_RETURN) sp_raise_cls("LocalJumpError", "unexpected return");
   if (ctl != FX_CTL_NONE) sp_raise_cls("LocalJumpError", "break from proc-closure");
   sp_proc_ret_set(r);
@@ -1665,7 +1679,7 @@ static const FxBlock *fx_make_block(FxFrame *f, const pm_node_t *bn, FxBlock *li
      for it. A to_proc of the program is called; a value with none is a
      TypeError, as is a to_proc that answers no Proc. A Hash's to_proc
      is the lambda of fx_hash_core. */
-  if (fx_find_method(fx_lookup_class(v), fx_name_sym("to_proc")) || fx_is_hash(v)) {
+  if (fx_find_hook(v, "to_proc") || fx_is_hash(v)) {
     sp_RbVal pv = fx_send(v, "to_proc", 0, NULL);
     if (L.ctl != FX_CTL_NONE) return NULL;
     pv = fx_proc_in(pv);
@@ -4308,6 +4322,26 @@ static sp_RbVal fx_singleton_class(FxFrame *f, const pm_singleton_class_node_t *
   return v;
 }
 
+static sp_RbVal fx_const_missed_marked(const FxClass *scope, sp_sym name) {
+  FxFrameStack *fs = fx_fs();
+  const FxClass *prev = fs->const_private_ref;
+  const int depth = fs->depth;
+  sp_RbVal v = sp_box_nil();
+  FX_TRY_PUSH();
+  fs->const_private_ref = scope;
+  if (setjmp(sp_exc_stack[sp_exc_top - 1]) == 0) {
+    v = fx_const_missed(scope, name);
+    sp_exc_top--;
+    fs->const_private_ref = prev;
+  } else {
+    FX_TRY_LANDED(depth);
+    fs->const_private_ref = prev;
+    if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();
+    fx_reraise(fx_caught());
+  }
+  return v;
+}
+
 static sp_RbVal fx_const_read(FxFrame *f, const pm_node_t *n) {
   sp_RbVal v;
   if (PM_NODE_TYPE_P(n, PM_CONSTANT_READ_NODE)) {
@@ -4325,14 +4359,16 @@ static sp_RbVal fx_const_read(FxFrame *f, const pm_node_t *n) {
     if (!scope) sp_raise_cls("TypeError", sp_sprintf("%s is not a class/module", sp_poly_inspect(pv)));
   }
   /* a private constant goes to the const_missing of the program too, as an absent one */
-  if (fx_const_private(scope, name) && fx_find_smethod((FxClass *)scope, sp_sym_intern("const_missing"))) {
-    fx_const_private_ref = scope;
-    v = fx_const_missed(scope, name);
-    fx_const_private_ref = NULL;
-    return v;
-  }
+  if (fx_const_private(scope, name) && fx_find_smethod((FxClass *)scope, sp_sym_intern("const_missing")))
+    return fx_const_missed_marked(scope, name);
   fx_const_check_private(scope, name);
-  if (!fx_const_path(scope, name, &v)) return fx_const_missed(scope, name);
+  const FxClass *priv_owner = NULL;
+  if (!fx_const_path_checked(scope, name, &v, &priv_owner)) return fx_const_missed(scope, name);
+  if (priv_owner) {
+    if (fx_find_smethod((FxClass *)scope, sp_sym_intern("const_missing")))
+      return fx_const_missed_marked(scope, name);
+    fx_const_raise_private(priv_owner, name);
+  }
   return v;
 }
 
@@ -4395,7 +4431,16 @@ static sp_RbVal fx_const_logic_write(FxFrame *f, const pm_node_t *n, int share) 
     if (L.ctl != FX_CTL_NONE) return sp_box_nil();
     /* ||= takes a private constant as undefined, as its defined? does */
     if (kind != 1) fx_const_check_private(scope, name);
-    hit = !fx_const_private(scope, name) && fx_const_path(scope, name, &cur);
+    const FxClass *priv_owner = NULL;
+    hit = !fx_const_private(scope, name) && fx_const_path_checked(scope, name, &cur, &priv_owner);
+    if (hit && priv_owner) {
+      if (fx_find_smethod((FxClass *)scope, sp_sym_intern("const_missing"))) {
+        cur = fx_const_missed_marked(scope, name);
+        if (L.ctl != FX_CTL_NONE) return sp_box_nil();
+      } else {
+        fx_const_raise_private(priv_owner, name);
+      }
+    }
   } else {
     scope = f->cref, name = fx_sym(id);
     hit = fx_const_lookup_frame(f, name, &cur);

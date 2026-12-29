@@ -81,6 +81,8 @@ static SP_NOINLINE sp_RbVal sp_dsend_miss(const sp_DsendTable *t, sp_RbVal recv,
                                           const sp_RbVal *argv, int why) {
   SP_GC_SAVE();
   SP_GC_ROOT_RBVAL(recv);
+  sp_RbVal ans;
+  if (why == SP_DSEND_MISS_UNDEFINED && sp_OpenStruct_send_missing(recv, name, argc, argv, &ans)) return ans;
   sp_stage_args_msg(NULL, argc, (sp_RbVal *)argv);
   return t->miss(recv, name, why);
 }
@@ -98,9 +100,14 @@ sp_RbVal sp_dsend_dyn(sp_RbVal recv, sp_sym name, int argc, const sp_RbVal *argv
   if (!t) sp_raise_cls("NotImplementedError", "spinel: no method table for a send by a run-time name");
   const sp_DsendClass *tab = NULL;
   int32_t ci = -1;
-  /* an object's class (its singleton class after `def obj.m`), a class's
-     own class methods; any other value holds none of the program's */
-  if (recv.tag == SP_TAG_OBJ && recv.v.p) { tab = t->inst; ci = recv.cls_id; }
+  /* an object's class (its singleton class after `def obj.m`), the class
+     an object of one under a builtin holds (it is boxed as the builtin's
+     value), a class's own class methods; any other value holds none of the
+     program's */
+  if (recv.tag == SP_TAG_OBJ && recv.v.p) {
+    tab = t->inst;
+    ci = recv.cls_id >= 0 || !sp_bsub_cls_fn ? recv.cls_id : sp_bsub_cls_fn(recv);
+  }
   else if (recv.tag == SP_TAG_CLASS) { tab = t->meta; ci = recv.cls_id; }
   if (!tab || ci < 0 || ci >= t->ncls) return sp_dsend_miss(t, recv, name, argc, argv, SP_DSEND_MISS_UNDEFINED);
 

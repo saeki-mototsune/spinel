@@ -10,8 +10,11 @@
    fusion, or a chain held somewhere the compiler cannot splice (#9160). */
 void refuse_unfused_lazy(Compiler *c, int id, TyKind rt) {
   const NodeTable *nt = c->nt;
-  if (nt_ref(nt, id, "receiver") < 0 || nt_ref(nt, id, "block") >= 0 ||
-      nt_ref(nt, id, "arguments") >= 0 || diag_user_defines(c, id, "lazy")) return;
+  int an = 0;
+  nt_call_args(nt, id, &an);
+  if (nt_ref(nt, id, "receiver") < 0 || an > 0) return;
+  /* (a super in the program's own lazy calls Enumerable's, which takes no notice of the block a bare one hands on) */
+  if (!nt_pass_flag(nt, id, NT_PF_ENUM_SUPER) && (nt_ref(nt, id, "block") >= 0 || diag_user_defines(c, id, "lazy"))) return;
   if (!(ty_is_array(rt) || ty_is_hash(rt) || rt == TY_RANGE || rt == TY_FLOAT_RANGE ||
         rt == TY_STR_RANGE || rt == TY_ENUMERATOR)) return;
   if (!g_unsup.probe) lazy_retry_note(g_diag.n, nt_file_path(c->nt, (int)nt_int(c->nt, id, "node_file", 0)), (int)nt_int(c->nt, id, "node_line", 0));
@@ -50,25 +53,6 @@ void refuse_unfused_lazy(Compiler *c, int id, TyKind rt) {
   unsupported(c, id, "a lazy chain held in an instance, class or global variable or a "
                      "constant (an Enumerator::Lazy is fused into the call that forces it; "
                      "keep the chain in a local or force it where it is built)");
-}
-
-/* Returns 1 if `id` is a `Float::INFINITY` / `nil` / absent range endpoint. */
-int lazy_endpoint_is_infinite(Compiler *c, int right) {
-  const NodeTable *nt = c->nt;
-  if (right < 0) return 1;
-  NodeKind rk = nt_kind(nt, right);
-  if (rk == NK_NilNode) return 1;
-  if (rk == NK_ConstantPathNode) {
-    const char *cpnm = nt_str(nt, right, "name");
-    if (cpnm && sp_streq(cpnm, "INFINITY")) {
-      int par = nt_ref(nt, right, "parent");
-      const char *parnm = (par >= 0 &&
-                           nt_kind(nt, par) == NK_ConstantReadNode)
-                          ? nt_str(nt, par, "name") : NULL;
-      if (parnm && sp_streq(parnm, "Float")) return 1;
-    }
-  }
-  return 0;
 }
 
 /* The lazy stages emit_lazy_pipeline_expr fuses, as tables. lazy_stage_name
@@ -923,8 +907,8 @@ static void lazy_pipe_emit_src_reads(LazyPipeCtx *P) {
 
 /* Emit prelude temporaries: result PolyArray, per-stage counters/sets/zip
    walks and the terminal count limit, each count checked for its sign. */
-static void lazy_pipe_emit_stage_inits(LazyPipeCtx *P, int ie_cnt, int ie_sw,
-                                       const CgSelfState *ie_in, const CgSelfState *ie_out, int *ie_mv) {
+static void lazy_pipe_emit_stage_inits(LazyPipeCtx *P, int ie_cnt, int ie_sw, int ie_tsw,
+                                       const CgSelfState *ie_cnt_self, const CgSelfState *ie_out, int *ie_mv) {
   Compiler *c = P->c;
   const NodeTable *nt = P->nt;
   /* prelude temps. The pipeline is poly-typed: lazy block params infer poly, so
@@ -999,9 +983,17 @@ static void lazy_pipe_emit_stage_inits(LazyPipeCtx *P, int ie_cnt, int ie_sw,
   if (P->has_count) {
     P->tn = ++g_tmp; emit_indent(g_pre, g_indent);
     if (P->count_node >= 0) {
-      if (ie_cnt) { g_cg.self = *ie_in; ie_frame_scope(c, ie_sw, 0, ie_mv); }
+      if (ie_cnt) {
+        g_cg.self = *ie_cnt_self;
+        ie_frame_scope(c, ie_sw, 0, ie_mv);
+        if (ie_tsw) ie_frame_scope(c, ie_tsw, 1, ie_mv);
+      }
       Buf nb = lazy_count_buf(c, P->count_node);
-      if (ie_cnt) { g_cg.self = *ie_out; ie_frame_scope(c, ie_sw, 1, ie_mv); }
+      if (ie_cnt) {
+        if (ie_tsw) ie_frame_scope(c, ie_tsw, 0, ie_mv);
+        g_cg.self = *ie_out;
+        ie_frame_scope(c, ie_sw, 1, ie_mv);
+      }
       buf_printf(g_pre, "sp_int _t%d = %s;\n", P->tn, nb.p ? nb.p : "0"); free(nb.p);
     }
     else buf_printf(g_pre, "sp_int _t%d = 1;\n", P->tn);   /* bare first */
@@ -1072,8 +1064,9 @@ static const char *lazy_pipe_emit_loop_head(LazyPipeCtx *P) {
       buf_printf(g_pre, "for (sp_int _t%d = %s; _t%d %s _t%d%s; _t%d++) {\n",
                  P->tloop, lo_b.p ? lo_b.p : "0", P->tloop, P->excl ? "<" : "<=", P->thi, limit, P->tloop);
     else
-      buf_printf(g_pre, "for (sp_int _t%d = %s; _t%d <= _t%d - _t%d.excl%s; _t%d++) {\n",
-                 P->tloop, lo_b.p ? lo_b.p : "0", P->tloop, P->thi, P->trange, limit, P->tloop);
+      /* (the limit first: with no member to read, an end at the least Integer is not stepped below) */
+      buf_printf(g_pre, "for (sp_int _t%d = %s; 1%s && _t%d <= _t%d - _t%d.excl; _t%d++) {\n",
+                 P->tloop, lo_b.p ? lo_b.p : "0", limit, P->tloop, P->thi, P->trange, P->tloop);
     /* a loop that may not end takes the polls `loop` takes */
     if (P->endless) {
       int chunk = lazy_pipe_chunks(P);
@@ -1317,7 +1310,8 @@ static void lazy_pipe_emit_stage_body(LazyPipeCtx *P, const LazyOp *op, const ch
     return;
   }
 
-  emit_lazy_item_binds(c, blk, P->vbuf, op->kind == OP_FILTER ? "0" : *pair, g_indent + 1);
+  /* (a filter's and a uniq's block takes the values of a step as the one Array) */
+  emit_lazy_item_binds(c, blk, P->vbuf, op->kind == OP_FILTER || op->kind == OP_UNIQ ? "0" : *pair, g_indent + 1);
   int bn = 0; const int *bb = NULL;
   int carrier = lazy_pipe_run_stage_lead(c, blk, g_indent + 1, &bn, &bb);
   if (bn < 1) return;
@@ -1461,11 +1455,13 @@ static int emit_lazy_pipeline_expr_1(Compiler *c, int id, Buf *b) {
      resolve the alias to its lazy chain and fuse it inline (#2932) */
   int recv = lazy_resolve_chain(c, recv0);
   /* a chain held in a local built outside the instance_eval block this
-     terminal is in reads the self it was built under; the count is the
-     block's own, unless the terminal is outside the block too (ie_self_outside) */
+     terminal is in reads the self it was built under; the count reads the
+     self where the terminal is written (ie_self_outside) */
   CgSelfState ie_in = g_cg.self, ie_out = {0}, ie_tout = {0};
   int ie_sw = recv != recv0 ? ie_self_outside(c, recv, &ie_out) : 0, ie_mv = 0;
-  int ie_cnt = ie_sw && !ie_self_outside(c, id, &ie_tout);
+  int ie_tsw = ie_sw ? ie_self_outside(c, id, &ie_tout) : 0;
+  int ie_cnt = ie_sw && ie_tsw != ie_sw;
+  CgSelfState ie_cnt_self = ie_tsw ? ie_tout : ie_in;
   if (ie_sw) { g_cg.self = ie_out; ie_frame_scope(c, ie_sw, 1, &ie_mv); }
 
   /* bare `first` is first(1) unwrapped to the single element (#2994) */
@@ -1479,7 +1475,7 @@ static int emit_lazy_pipeline_expr_1(Compiler *c, int id, Buf *b) {
   lazy_pipe_bind_hoisted_src(&P);
   if (!lazy_pipe_classify_src(&P)) return 0;
   lazy_pipe_emit_src_reads(&P);
-  lazy_pipe_emit_stage_inits(&P, ie_cnt, ie_sw, &ie_in, &ie_out, &ie_mv);
+  lazy_pipe_emit_stage_inits(&P, ie_cnt, ie_sw, ie_tsw, &ie_cnt_self, &ie_out, &ie_mv);
 
   const char *pair = lazy_pipe_emit_loop_head(&P);
   /* A stage's block runs when the chain is forced, after the call that

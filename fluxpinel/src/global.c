@@ -797,8 +797,11 @@ static void fx_global_init(void) {
     fx_const_set(io, sp_sym_intern(waits[i]), fx_class_box(m));
   }
   /* EWOULDBLOCK is EAGAIN, so its two classes are those of EAGAIN */
-  fx_const_set(fx_builtin("IO"), sp_sym_intern("EWOULDBLOCKWaitReadable"), fx_class_box(fx_builtin("IO::EAGAINWaitReadable")));
-  fx_const_set(fx_builtin("IO"), sp_sym_intern("EWOULDBLOCKWaitWritable"), fx_class_box(fx_builtin("IO::EAGAINWaitWritable")));
+  fx_const_set(io, sp_sym_intern("EWOULDBLOCKWaitReadable"), fx_class_box(fx_builtin("IO::EAGAINWaitReadable")));
+  fx_const_set(io, sp_sym_intern("EWOULDBLOCKWaitWritable"), fx_class_box(fx_builtin("IO::EAGAINWaitWritable")));
+  fx_const_set(io, sp_sym_intern("READABLE"), sp_box_int(1));
+  fx_const_set(io, sp_sym_intern("PRIORITY"), sp_box_int(2));
+  fx_const_set(io, sp_sym_intern("WRITABLE"), sp_box_int(4));
 }
 
 /* ---- IO ---- */
@@ -837,7 +840,8 @@ static sp_RbVal fx_io_select(int argc, sp_RbVal *argv) {
   SP_GC_ROOT(sets[0]);
   SP_GC_ROOT(sets[1]);
   SP_GC_ROOT(sets[2]);
-  double timeout = argc < 4 || argv[3].tag == SP_TAG_NIL ? -1.0 : sp_io_select_interval(argv[3]);
+  double timeout = argc < 4 || argv[3].tag == SP_TAG_NIL ? -1.0 : fx_time_interval(argv[3], 1);
+  if (L.ctl != FX_CTL_NONE) return sp_box_nil();
   sp_RbVal r;
   FX_UNLOCKED_ROOT(r = sp_io_select(sets[0], sets[1], sets[2], timeout), SP_GC_ROOT_RBVAL(r));
   return r;
@@ -986,6 +990,7 @@ static sp_RbVal fx_popen_close(sp_RbVal io) {
   SP_GC_ROOT_RBVAL(io);
   sp_RbVal pid = fx_popen_pid(io);
   sp_File *f = (sp_File *)io.v.p;
+  if (pid.tag == SP_TAG_INT) SP_STACK_ASK(2048);   /* (the wait below) */
   if (!sp_File_closed_p(f)) FX_UNLOCKED(sp_File_close(f));
   if (pid.tag == SP_TAG_INT) {
     sp_PolyPolyHash_delete((sp_PolyPolyHash *)L.popens.v.p, io);
@@ -1248,26 +1253,99 @@ static int fx_io_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, sp
     *out = s ? sp_box_str_new(s) : sp_box_nil();
     return 1;
   }
-  /* wait_readable(t), wait_writable(t), wait_priority(t) and wait(t, kind),
-     as codegen emits them (emit_io_wait): the IO when it is ready, nil at
-     the timeout */
-  if (!kw && argc <= 2 && (FX_IS("wait_readable") || FX_IS("wait_writable") || FX_IS("wait_priority") || FX_IS("wait"))) {
-    if (argc == 2 && !FX_IS("wait")) return 0;
+  if (!kw && FX_IS("timeout=")) {
+    if (argc != 1) fx_arity_error(argc, 1, 0, 0);
+    SP_GC_ROOT_RBVAL(r);
+    SP_GC_ROOT(io);
+    sp_File_set_timeout(io, argv[0]);
+    *out = r;
+    return 1;
+  }
+  if (!kw && FX_IS("wait")) {
+    SP_GC_ROOT(io);
+    sp_PolyArray *a = sp_PolyArray_new();
+    SP_GC_ROOT(a);
+    int masked = argc == 2 && argv[0].tag != SP_TAG_SYM && argv[1].tag != SP_TAG_SYM;
+    if (masked) {
+      sp_RbVal evv = argv[0];
+      if (!fx_is_integer(evv)) {
+        evv = fx_try_convert_by(evv, "to_int", "Integer", fx_is_integer);
+        if (L.ctl != FX_CTL_NONE) { *out = sp_box_nil(); return 1; }
+        if (evv.tag == SP_TAG_NIL)
+          sp_raise_cls("TypeError", argv[0].tag == SP_TAG_NIL
+            ? "no implicit conversion from nil to integer"
+            : sp_sprintf("no implicit conversion of %s into Integer", sp_poly_class_name(argv[0])));
+      }
+      int ev = sp_int_to_cint(sp_poly_arg_int_chk(evv));
+      if (ev <= 0) sp_raise_cls("ArgumentError", "Events must be positive integer!");
+      SP_IO_OPEN(io);
+      int buffered;
+      (void)sp_io_readiness_fd(io, &buffered);
+      if ((ev & 1) && buffered) {
+        *out = sp_box_int(1);
+        return 1;
+      }
+      sp_PolyArray_push(a, sp_box_int(ev));
+      if (argv[1].tag != SP_TAG_NIL) {
+        sp_RbVal tv = sp_box_float(fx_time_interval(argv[1], 0));
+        if (L.ctl != FX_CTL_NONE) { *out = sp_box_nil(); return 1; }
+        sp_PolyArray_push(a, tv);
+      } else {
+        sp_PolyArray_push(a, argv[1]);
+      }
+    } else {
+      int given = 0;
+      for (int i = 0; i < argc; i++) {
+        sp_RbVal v = argv[i];
+        if (v.tag == SP_TAG_SYM) {
+          const char *m = sp_sym_to_s((sp_sym)v.v.i);
+          if (strcmp(m, "r") && strcmp(m, "read") && strcmp(m, "readable") &&
+              strcmp(m, "w") && strcmp(m, "write") && strcmp(m, "writable") &&
+              strcmp(m, "rw") && strcmp(m, "read_write") && strcmp(m, "readable_writable"))
+            sp_raise_cls("ArgumentError", sp_sprintf("unsupported mode: %s", m));
+          sp_PolyArray_push(a, v);
+        } else if (!given) {
+          given = 1;
+          sp_RbVal tv = sp_box_float(fx_time_interval(v, 0));
+          if (L.ctl != FX_CTL_NONE) { *out = sp_box_nil(); return 1; }
+          sp_PolyArray_push(a, tv);
+        } else {
+          sp_PolyArray_push(a, v);
+        }
+      }
+    }
+    FX_UNLOCKED_ROOT(*out = sp_io_wait_args(io, a), SP_GC_ROOT_RBVAL(*out));
+    return 1;
+  }
+  /* wait_readable(t), wait_writable(t) and wait_priority(t), as codegen emits
+     them (emit_io_wait): the IO when it is ready, nil at the timeout */
+  if (!kw && argc <= 1 && (FX_IS("wait_readable") || FX_IS("wait_writable") || FX_IS("wait_priority"))) {
+    SP_GC_ROOT(io);
     sp_RbVal t = argc >= 1 ? argv[0] : sp_box_nil();
     if (FX_IS("wait_writable")) {
+      sp_io_check_writable(io);
+      if (t.tag != SP_TAG_NIL) {
+        t = sp_box_float(fx_time_interval(t, 0));
+        if (L.ctl != FX_CTL_NONE) { *out = sp_box_nil(); return 1; }
+      }
       sp_File *w;
       FX_UNLOCKED_ROOT(w = sp_io_wait_writable_timeout(io, t), SP_GC_ROOT(w));
       *out = sp_box_nullable_obj(w, SP_BUILTIN_IO);
       return 1;
     }
     int ev = FX_IS("wait_priority") ? 2 : 0;
-    if (argc == 2) {
-      if (argv[1].tag != SP_TAG_SYM) return 0;
-      const char *k = sp_sym_to_s((sp_sym)argv[1].v.i);
-      ev = !strcmp(k, "write") ? 1 : !strcmp(k, "priority") ? 2 : !strcmp(k, "read_write") ? 3 : 0;
+    SP_IO_OPEN(io);
+    int buffered;
+    (void)sp_io_readiness_fd(io, &buffered);
+    if (buffered) {
+      *out = sp_box_bool(1);
+      return 1;
     }
-    int plain = FX_IS("wait") && argc > 0;
-    FX_UNLOCKED_ROOT(*out = sp_io_wait_timeout_value(io, t, ev, plain), SP_GC_ROOT_RBVAL(*out));
+    if (t.tag != SP_TAG_NIL) {
+      t = sp_box_float(fx_time_interval(t, 0));
+      if (L.ctl != FX_CTL_NONE) { *out = sp_box_nil(); return 1; }
+    }
+    FX_UNLOCKED_ROOT(*out = sp_io_wait_timeout_value(io, t, ev, 0), SP_GC_ROOT_RBVAL(*out));
     return 1;
   }
   /* pread(len, offset), pwrite(str, offset), readpartial(n), sysread(n)

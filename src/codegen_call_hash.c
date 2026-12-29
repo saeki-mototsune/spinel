@@ -725,6 +725,7 @@ int emit_op_hash_replace(Compiler *c, const BopCtx *x, Buf *b) {
         buf_printf(b, " _t%d->default_nil = _t%d->default_nil;", trp, to);
       if (rt == TY_SYM_POLY_HASH || rt == TY_STR_POLY_HASH || rt == TY_POLY_POLY_HASH)   /* the dproc variants */
         buf_printf(b, " _t%d->dproc = _t%d->dproc; _t%d->dproc_self = _t%d->dproc_self;", trp, to, trp, to);
+      if (rt == TY_SYM_POLY_HASH) buf_printf(b, " _t%d->ident = _t%d->ident;", trp, to);   /* (the general one's _replace copies it) */
       buf_puts(b, " }");
     }
     buf_printf(b, " _t%d; })", trp);
@@ -1505,7 +1506,7 @@ int emit_call_openstruct_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
      block form's test (__ostruct_deletable, desugar_ostruct_delete_field_block)
      raises as delete_field does. A class of the program's own that answers
      the name keeps the poly dispatch. */
-  int odk = recv >= 0 ? ostruct_boxed_delete_call(c, id) : 0;
+  int odk = recv >= 0 ? ostruct_boxed_delete_call(c, id, comp_recv_type(c, recv)) : 0;
   if (odk && repr_of(c, recv).kind == RK_BOXED) {
     int dl = odk == 1;
     int tv = ++g_tmp, tk = ++g_tmp;
@@ -1528,7 +1529,7 @@ int emit_call_openstruct_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
   }
   /* a member writer `o.k = v` on such a value (ostruct_boxed_member_write):
      the value, as an assignment answers it */
-  if (recv >= 0 && repr_of(c, recv).kind == RK_BOXED && ostruct_boxed_member_write(c, id)) {
+  if (recv >= 0 && repr_of(c, recv).kind == RK_BOXED && ostruct_boxed_member_write(c, id, TY_POLY)) {
     const char *mem = NULL;
     if ((mem = setter_base(name)) != NULL) {
       int tv = ++g_tmp, tk = ++g_tmp;
@@ -1553,6 +1554,10 @@ int emit_call_openstruct_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
      it answers with its own, Object's or Kernel's method
      (ostruct_keeps_method) fall through to their generic handlers. */
   if (recv >= 0 && repr_of(c, recv).as_ty == TY_OPENSTRUCT) {
+    if (argc >= 1 && sp_streq(name, "dig")) {
+      BopCtx x = { .id = id, .recv = recv, .name = name };
+      return emit_op_hash_dig(c, &x, b);
+    }
     const OpenStructArm *arm = find_ostruct_arm(name, argc);
     if (arm) {
       switch (arm->op) {
@@ -1604,7 +1609,7 @@ int emit_call_openstruct_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
         int tv = ++g_tmp;
         buf_printf(b, "({ sp_RbVal _v%d = ", tv); emit_boxed(c, argv[0], b);
         buf_printf(b, "; SP_GC_ROOT_RBVAL(_v%d); sp_OpenStruct_set(", tv); emit_expr(c, recv, b);
-        buf_printf(b, ", sp_sym_intern(\"%s\"), _v%d); _v%d; })", mem, tv, tv);
+        buf_printf(b, ", sp_sym_intern(\"%s\"), _v%d); _v%d; })", c_lit_text(mem), tv, tv);
         return 1;
       }
     }
@@ -1612,7 +1617,7 @@ int emit_call_openstruct_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, 
        a method of its own (ostruct_keeps_method) */
     if (argc == 0 && !ostruct_keeps_method(name)) {
       buf_puts(b, "sp_OpenStruct_get("); emit_expr(c, recv, b);
-      buf_printf(b, ", sp_sym_intern(\"%s\"))", name);
+      buf_printf(b, ", sp_sym_intern(\"%s\"))", c_lit_text(name));
       return 1;
     }
   }

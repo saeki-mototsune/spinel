@@ -218,7 +218,7 @@ static void bn_trait_init(void) {
     "__exc_class", "__rself_bound", "__cext_share_new_array", "__ie_bind", "__enum_chain", "__enum_chain_of", "__aseq_step",
     "__enum_pairs", "__enum_item",
     "__enum_count_int", "__enum_named", "__enum_sizeless", "__enum_each_answer",
-    "__enum_as_call");
+    "__enum_as_call", "__enum#boxed");
   BN_ADD(BN_CLASS_ONLY_METHOD, "new", "allocate", "attached_object", "subclasses", "superclass");
   BN_ADD(BN_FRESH_ARRAY_BUILTIN_NAME,
     "map", "collect", "flat_map", "collect_concat", "filter_map", "select", "filter", "reject", "sort",
@@ -361,7 +361,7 @@ static void bn_trait_init(void) {
     "rand", "srand", "sleep", "gets", "readline", "readlines", "loop", "lambda", "proc",
     "block_given?", "catch", "throw", "caller", "binding", "__method__", "global_variables",
     "require", "require_relative", "load", "warn", "system", "exec", "spawn", "fork",
-    "select", "trap",
+    "select", "trap", "open",
     "Integer", "Float", "String", "Array", "Hash", "Rational", "Complex");
   BN_ADD(BN_KERNEL_FN_USES_SELF, "binding", "puts", "print", "printf", "gets", "readline", "readlines");
   BN_ADD(BN_NUMERIC_OWNS,
@@ -1146,6 +1146,14 @@ int builtin_enumerable_arity(const char *m, int *out) {
     if (sp_streq(sp_enumerable_arity_tbl[i].m, m)) { *out = sp_enumerable_arity_tbl[i].a; return 1; }
   return 0;
 }
+/* ...of any of them, for a call on an object: the ones a Method's wrapper does not serve too */
+int builtin_enumerable_call_arity(const char *m, int *out) {
+  static const struct { const char *m; int a; } rest[] = {
+    { "chunk", 0 }, { "collect_concat", 0 }, { "cycle", -1 }, { "drop_while", 0 }, { "lazy", 0 }, { "minmax_by", 0 },
+    { "take_while", 0 }, { NULL, 0 } };
+  for (int i = 0; m && rest[i].m; i++) if (sp_streq(rest[i].m, m)) { *out = rest[i].a; return 1; }
+  return builtin_enumerable_arity(m, out);
+}
 const char *builtin_enumerable_arity_name(int i) {
   int n = (int)(sizeof(sp_enumerable_arity_tbl) / sizeof(sp_enumerable_arity_tbl[0])) - 1;
   return (i >= 0 && i < n) ? sp_enumerable_arity_tbl[i].m : NULL;
@@ -1255,6 +1263,14 @@ int is_builtin_reopen_name(const char *name) {
     if (sp_streq(builtin_reopen_names[brn_slot[h]], name)) return 1;
     h = (h + 1) & (BRN_CAP - 1);
   }
+  return 0;
+}
+
+/* BasicObject's own instance methods (the spinel-relevant surface). */
+int basicobject_own_method(const char *n) {
+  static const char *const B[] = { "==", "!=", "!", "equal?", "instance_eval",
+    "instance_exec", "__send__", "__id__", "initialize", "method_missing", NULL };
+  for (int i = 0; B[i]; i++) if (sp_streq(n, B[i])) return 1;
   return 0;
 }
 
@@ -1512,6 +1528,91 @@ int is_struct_core_name(const char *n, int kind) {
   const BnTraits *t = bn_lookup(n);
   return t && (BN_TEST(*t, BN_STRUCT_CORE_NAMES) || (kind == 1 && BN_TEST(*t, BN_STRUCT_NAMES)));
 }
+
+/* Enumerable's public instance methods, for respond_to? on a user class
+   that includes the module (served through the __enum_to_a redirect). */
+const char *const enumerable_names[] = {
+    "each", "map", "collect", "select", "filter", "reject", "find",
+    "detect", "find_all", "find_index", "reduce", "inject", "to_a",
+    "entries", "sort", "sort_by", "min", "max", "min_by", "max_by",
+    "minmax", "minmax_by", "sum", "count", "include?", "member?",
+    "first", "take", "drop", "take_while", "drop_while", "tally",
+    "each_with_index", "each_with_object", "each_slice", "each_cons",
+    "each_entry", "flat_map", "collect_concat", "group_by", "partition",
+    "zip", "any?", "all?", "none?", "one?", "chunk", "chunk_while",
+    "slice_when", "slice_before", "slice_after", "filter_map", "uniq",
+    "to_h", "lazy", "cycle", "reverse_each", "to_set", NULL };
+int name_is_enumerable_module_method(const char *m) {
+  return str_in(m, enumerable_names);
+}
+
+/* Comparable's instance methods, for respond_to? on a user class that mixes it
+   in (spinel keys the mixin off the presence of a user `<=>`). */
+const char *const comparable_names[] = {
+    "<", ">", "<=", ">=", "==", "between?", "clamp", NULL };
+
+static const char *const core_method_names[] = {
+#include "core_method_names.inc"
+  NULL };
+/* The names every object answers respond_to? true for: Object's public
+   instance methods, as CRuby lists them. */
+const char *const respond_universal[] = {
+#include "object_public_method_names.inc"
+  NULL };
+/* Object's instance methods, public and private (Kernel's puts, exit,
+   raise, ...). */
+const char *const respond_universal_all[] = {
+#include "object_method_names.inc"
+  NULL };
+
+int core_method_name(const char *n) {
+  /* the table is sorted */
+  int lo = 0, hi = (int)(sizeof core_method_names / sizeof core_method_names[0]) - 2;
+  while (lo <= hi) {
+    int mid = (lo + hi) / 2;
+    int r = strcmp(n, core_method_names[mid]);
+    if (r == 0) return 1;
+    if (r < 0) hi = mid - 1; else lo = mid + 1;
+  }
+  return 0;
+}
+
+/* Is `n` one of Object's public instance methods, the face every object
+   answers about itself (respond_universal)? */
+int object_public_method_name(const char *n) {
+  return str_in(n, respond_universal);
+}
+
+/* Is `n` one of Object's instance methods, public or private (Kernel's puts,
+   raise, format ...)? The names an object of a plain class answers
+   (respond_universal_all). */
+int object_instance_method_name(const char *n) {
+  return str_in(n, respond_universal_all);
+}
+
+/* Object's private instance methods (entries of respond_universal_all not
+   in respond_universal), NULL-terminated. */
+const char *const *object_private_method_names(void) {
+  static const char *priv[sizeof respond_universal_all / sizeof respond_universal_all[0]];
+  static int built = 0;
+  if (!built) {
+    int n = 0;
+    for (int u = 0; respond_universal_all[u]; u++) {
+      if (!object_public_method_name(respond_universal_all[u]))
+        priv[n++] = respond_universal_all[u];
+    }
+    priv[n] = NULL;
+    built = 1;
+  }
+  return priv;
+}
+
+/* Is `qm` one of Object's private instance methods? Every object but a
+   BasicObject one has them, so they answer respond_to?(qm, true). */
+int object_private_method_name(const char *qm) {
+  return str_in(qm, object_private_method_names());
+}
+
 /* The calls that may set an ivar by a name they are handed: the send
    family, which can call a writer, and instance_variable_set */
 const char *const dyn_ivar_set_names[] = { "send", "__send__", "public_send", "instance_variable_set", NULL };
@@ -2007,6 +2108,50 @@ int builtin_answers_ahead_of(const char *cls, const char *m, const char *root) {
   for (int i = 0; !below && i < t->nanc; i++) below = !strcmp(t->ancestors[i], root);
   return below && bmt_ancestors_have(t, m, 0, must, 0, root, NULL) != 0;
 }
+
+/* The class-gated readers the poly exception paths answer only for a call
+   exc_user_method_name sends through the boxed dispatch: elsewhere a poly
+   receiver of the name may be no exception at all (Thread#value,
+   Thread#status, File#path, Module#name), whose own arms must keep it. */
+int exc_um_only_acc(const char *name) {
+  static const char *const T[] = {
+    "path", "status", "success?", "reason", "exit_value", "tag", "value", "signo", "signm", "name", NULL };
+  for (int i = 0; T[i]; i++) if (sp_streq(name, T[i])) return 1;
+  return 0;
+}
+
+/* The runtime reader of an exception accessor CRuby defines on one class
+   of the hierarchy (KeyError#key, SystemCallError#errno, LoadError#path,
+   ...): each raises NoMethodError on an exception off that class, judged by
+   the runtime class, so a base-typed receiver and an instance of a program's
+   subclass read the same way. NULL for any other name. */
+const char *exc_gated_acc_fn(const char *name) {
+  static const char *const T[][2] = {
+    {"key", "sp_exc_key_acc"}, {"receiver", "sp_exc_receiver_acc"}, {"matchee", "sp_exc_matchee_acc"},
+    {"args", "sp_exc_args_acc"}, {"reason", "sp_exc_reason_acc"},
+    {"exit_value", "sp_exc_exit_value_acc"}, {"tag", "sp_exc_tag_acc"},
+    {"value", "sp_exc_throw_value_acc"}, {"private_call?", "sp_exc_private_call_acc"},
+    {"status", "sp_exc_status_acc"}, {"success?", "sp_exc_success_acc"},
+    {"signo", "sp_exc_signo_acc"}, {"signm", "sp_exc_signm_acc"},
+    {"errno", "sp_exc_errno_acc"}, {"name", "sp_exc_name_acc"},
+    {"error_code", "sp_exc_error_code_acc"}, {"result", "sp_exc_result_acc"},
+    {"line", "sp_exc_parse_line_acc"}, {"column", "sp_exc_parse_column_acc"},
+    {"source_encoding_name", "sp_exc_enc_src_name_acc"},
+    {"destination_encoding_name", "sp_exc_enc_dst_name_acc"},
+    {"source_encoding", "sp_exc_enc_src_acc"},
+    {"destination_encoding", "sp_exc_enc_dst_acc"},
+    {"error_char", "sp_exc_enc_char_acc"},
+    {"error_bytes", "sp_exc_enc_bytes_acc"},
+    {"readagain_bytes", "sp_exc_enc_readagain_acc"},
+    {"incomplete_input?", "sp_exc_enc_incomplete_acc"},
+    /* LoadError#path: the feature of a require that loaded nothing, and
+       nil for a LoadError raised by hand, as in CRuby */
+    {"path", "sp_exc_path_acc"},
+    {NULL, NULL}
+  };
+  for (int i = 0; T[i][0]; i++) if (sp_streq(name, T[i][0])) return T[i][1];
+  return NULL;
+}
 /* See builtin_names.h. */
 /* (not every table walked per ask: send_kernel_fn_of asks it of the same names on every inference) */
 typedef struct { char *m, *root; unsigned must; signed char ans; } BsaMemo;
@@ -2056,7 +2201,7 @@ int builtin_alias_answers_differ(const char *m, int lazy) {
   return 0;
 }
 /* See builtin_names.h. */
-int builtin_answering_classes_under(const char *m, const char *root, const char *base) {
+int builtin_answering_classes_under(const char *m, const char *root, const char *base, const char *base2) {
   if (!bmt_ht_built) bmt_tables_init();
   size_t n = sizeof BUILTIN_METHOD_TABLES / sizeof *BUILTIN_METHOD_TABLES;
   int any = 0;
@@ -2064,7 +2209,7 @@ int builtin_answering_classes_under(const char *m, const char *root, const char 
     const BuiltinMethodTable *t = &BUILTIN_METHOD_TABLES[i];
     if (t->module || !builtin_answers_ahead_of(t->name, m, root)) continue;
     int under = 0;
-    for (int j = 0; j < t->nanc && !under; j++) under = !strcmp(t->ancestors[j], base);
+    for (int j = 0; j < t->nanc && !under; j++) under = !strcmp(t->ancestors[j], base) || (base2 && !strcmp(t->ancestors[j], base2));
     if (!under) return 0;
     any = 1;
   }
@@ -2652,6 +2797,8 @@ int builtin_method_takes_keywords(const char *owner, const char *m) {
 int builtin_method_hands_keywords(const char *owner, const char *m) {
   /* (Exception's two read theirs from a rest, which the parameters do not name) */
   if (owner && sp_streq(owner, "Exception") && m && (sp_streq(m, "detailed_message") || sp_streq(m, "full_message"))) return 1;
+  /* (so do String's each_line and lines: chomp) */
+  if (owner && sp_streq(owner, "String") && m && is_str_line_method(m)) return 1;
   return builtin_method_takes_keywords(owner, m) || is_send_family(m);
 }
 /* See builtin_names.h. */
@@ -3228,13 +3375,13 @@ int builtin_method_names(const char *cls, const char **out, int cap) {
   return n;
 }
 /* The counts a builtin class or module's own class method cls.name takes
-   (Math.sqrt, Integer.sqrt), blockless: 1 where the table proves a bounded
-   range */
-int builtin_cmethod_span(const char *cls, const char *name, int *lo, int *hi) {
+   (Math.sqrt, Integer.sqrt), blockless or with a block (Dir.each_child's
+   are proved with one only): 1 where the table proves a bounded range */
+int builtin_cmethod_span(const char *cls, const char *name, int with_block, int *lo, int *hi) {
   const SpAritySpec *r = bi_cspec_core(cls, name);
   if (!r) return 0;
-  *lo = r->min; *hi = r->max;
-  return r->min >= 0 && r->max >= 0;
+  *lo = with_block ? r->blk_min : r->min; *hi = with_block ? r->blk_max : r->max;
+  return *lo >= 0 && *hi >= 0;
 }
 /* See builtin_names.h. (cls's own row where the probe called cls.name itself, else the row of the class on
    its singleton chain that has the method) */
@@ -3388,7 +3535,6 @@ const char *builtin_next_class_answering(int *i, const char *m) {
   }
   return NULL;
 }
-static int self_fact_cmp(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
 /* See builtin_names.h. Kernel's module functions and Object's surface
    answer on every self; the facts' Object, BasicObject and Kernel methods
    too, Module's on a module or class, Class's on a class. A binary search
@@ -3408,9 +3554,9 @@ int builtin_self_method_known(const char *name, int kind) {
     n[kind] = 0;
     for (int i = 0; i < N; i++)
       if (builtin_name_in(self_fact_rows[i].cls, owners[kind])) names[kind][n[kind]++] = self_fact_rows[i].m;
-    qsort(names[kind], (size_t)n[kind], sizeof names[kind][0], self_fact_cmp);
+    qsort(names[kind], (size_t)n[kind], sizeof names[kind][0], sp_str_ptr_cmp);
   }
-  return bsearch(&name, names[kind], (size_t)n[kind], sizeof names[kind][0], self_fact_cmp) != NULL;
+  return bsearch(&name, names[kind], (size_t)n[kind], sizeof names[kind][0], sp_str_ptr_cmp) != NULL;
 }
 
 const char EXTEND_NAME[] = "extend";
@@ -4012,12 +4158,13 @@ int synth_stands_for(const char *name, int i, const char **proto) {
   static const char *const enum_to_a[] = { "each", "to_a", "deconstruct" };
   /* a conversion method_missing answers (desugar_conv_method_missing): as live as the conversion */
   static const char *const mmc_to_int[] = { "to_int" }, *const mmc_to_i[] = { "to_i" }, *const mmc_to_f[] = { "to_f" },
-                           *const mmc_to_str[] = { "to_str" }, *const mmc_to_hash[] = { "to_hash" },
+                           *const mmc_to_str[] = { "to_str" }, *const mmc_to_hash[] = { "to_hash" }, *const mmc_to_proc[] = { "to_proc" },
                            *const mmc_to_r[] = { "to_r" }, *const mmc_to_c[] = { "to_c" },
-                           *const mmc_to_sym[] = { "to_sym" };
+                           *const mmc_to_sym[] = { "to_sym" }, *const mmc_to_a[] = { "to_a" },
+                           *const mmc_to_ary[] = { "to_ary" };
   static const char *const missing_to_str[] = { "to_ary" };
   static const char *const to_enum_each[] = {
-    "first", "take", "include?", "member?", "lazy",
+    "first", "take", "find", "detect", "take_while", "include?", "member?", "lazy",
     "each_slice", "each_cons", "each_with_index", "find_index",
   };
   static const struct { const char *name; const char *const *protos; int n; } tbl[] = {
@@ -4031,8 +4178,12 @@ int synth_stands_for(const char *name, int i, const char **proto) {
     { "__mmc to_f",      mmc_to_f,      1 },
     { "__mmc to_str",    mmc_to_str,    1 },
     { "__mmc to_hash",   mmc_to_hash,   1 },
+    { "__mmc to_proc",   mmc_to_proc,   1 },
+    { "__mmc to_hash?",  mmc_to_hash,   1 },
     { "__mmc to_r",      mmc_to_r,      1 },
     { "__mmc to_r?",     mmc_to_r,      1 },
+    { "__mmc to_a",      mmc_to_a,      1 },
+    { "__mmc to_ary",    mmc_to_ary,    1 },
     { "__mmc to_c",      mmc_to_c,      1 },
     { "__mmc to_sym",    mmc_to_sym,    1 },
     { "__to_win_enum#each",  to_enum_each,  (int)(sizeof to_enum_each / sizeof to_enum_each[0]) },
@@ -4323,8 +4474,19 @@ static int core_own_vis(const char *cls, size_t cl, const char *m, const char **
 
 /* CRuby's ancestors of core class or module `cls`, nearest first and
    separated by spaces, or NULL where the table does not hold it */
+/* Set when the program changes the methods of Enumerator, Enumerable or one of Enumerator's own subclasses
+   (cplan_enum_subs_edited): the table then does not hold those subclasses, as the compiler's other answers
+   about them stay as they were before the table had their rows. */
+static int core_enum_subs_hidden;
+void core_enum_subs_hide(int on) { core_enum_subs_hidden = on; }
+static int core_enum_sub_name(const char *cls) {
+  return sp_streq(cls, "Enumerator::ArithmeticSequence") || sp_streq(cls, "Enumerator::Chain") ||
+         sp_streq(cls, "Enumerator::Product");
+}
+
 const char *core_class_ancestors(const char *cls) {
   if (!cls) return NULL;
+  if (core_enum_subs_hidden && core_enum_sub_name(cls)) return NULL;
   if (!core_tables_ready) core_tables_init();
   unsigned h = sp_strhash(cls) & core_anc_mask;
   for (int i; (i = core_anc_ht[h]) >= 0; h = (h + 1) & core_anc_mask)
@@ -4415,7 +4577,8 @@ int core_bit_of_vis(int vis) {
 }
 
 int core_method_undefined(const char *cls, const char *m) {
-  return cls && m && core_own_vis(cls, strlen(cls), m, NULL) == CORE_VIS_UNDEF;
+  return cls && m && !(core_enum_subs_hidden && core_enum_sub_name(cls)) &&
+         core_own_vis(cls, strlen(cls), m, NULL) == CORE_VIS_UNDEF;
 }
 
 int is_pure_numeric_const(const char *mod, const char *name) {
@@ -4424,7 +4587,7 @@ int is_pure_numeric_const(const char *mod, const char *name) {
     return sp_streq(name, "INFINITY") || sp_streq(name, "NAN") || sp_streq(name, "MAX") ||
            sp_streq(name, "MIN") || sp_streq(name, "EPSILON");
   if (sp_streq(mod, "Math"))
-    return sp_streq(name, "PI") || sp_streq(name, "E");
+    return bop_math_const_c_expr(name) != NULL;
   return 0;
 }
 

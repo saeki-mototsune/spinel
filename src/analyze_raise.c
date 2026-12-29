@@ -343,11 +343,11 @@ static int rf_check_user_target(RF *f, int from_scope, int id, int mi,
   const Scope *m = &c->scopes[mi];
   if (f->undef_rt && !m->is_cmethod && m->class_id >= 0) return 1;
   if (!m->name || m->def_node < 0 || m->body < 0 || m->entry != ENTRY_NONE ||
-      m->versioned || m->is_proc_form || m->is_lowered_yield ||
+      m->versioned || scope_yields_by_proc(m) ||
       m->is_ext_entry || m->is_ext_method || m->ret_rbs_cont ||
       rf_scope_has_complex_params(c, m))
     return 1;
-  int check_vis = (nt_str(f->nt, id, "vis_enforce") != NULL) ||
+  int check_vis = (nt_vis_enforce(f->nt, id)) ||
                   (recv >= 0 && !nt_ignore_visibility(f->nt, id));
   /* (a bare call whose visibility the bare-call owner holds for some self, where the record cannot tell the word
      at the call, or leaves to method_missing: that answer may raise) */
@@ -414,7 +414,7 @@ static int rf_call(RF *f, int from_scope, int id, int in_block, int depth) {
   /* (a bare call raises where its owner gives one of its selves the raise, whatever method the plan targets:
      cplan_bare_may_raise) */
   if (cplan_bare_may_raise(c, id) > 0) return 1;
-  if (nt_str(nt, id, "vis_enforce")) return 1;
+  if (nt_vis_enforce(nt, id)) return 1;
   /* (a call from outside where a visibility edit by a run-time name may close the method: NoMethodError where the
      edit ran, emit_dedit_site) */
   if (f->vis_rt && recv >= 0 && nt_kind(nt, recv) != NK_SelfNode && !dedit_call_vis_exempt(nt, id)) return 1;
@@ -426,7 +426,7 @@ static int rf_call(RF *f, int from_scope, int id, int in_block, int depth) {
     return 1;
 
   if (pl.dispatch == CP_DIRECT || pl.dispatch == CP_SWITCH || pl.dispatch == CP_PER_ARM) {
-    int check_vis = (nt_str(nt, id, "vis_enforce") != NULL) ||
+    int check_vis = (nt_vis_enforce(nt, id)) ||
                     (recv >= 0 && !nt_ignore_visibility(nt, id));
     /* Verify receiver cannot hit a runtime NoMethodError/NameError (nil, boxed,
        partial builtin reopening like TrueClass/FalseClass, private class method,
@@ -1062,7 +1062,7 @@ void an_raise_facts(Compiler *c) {
   for (int s = 0; s < ns; s++) {
     Scope *sc = &c->scopes[s];
     if (f.uses_finalizers || !sc->name || sc->def_node < 0 || sc->body < 0 ||
-        sc->entry != ENTRY_NONE || sc->is_proc_form || sc->is_lowered_yield ||
+        sc->entry != ENTRY_NONE || scope_yields_by_proc(sc) ||
         sc->is_ext_entry || sc->is_ext_method || sc->ret_rbs_cont ||
         rf_scope_has_complex_params(c, sc)) {
       f.scope_mr[s] = 1;

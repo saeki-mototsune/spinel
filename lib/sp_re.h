@@ -209,15 +209,18 @@ typedef struct {
   uint64_t last_gen;   /* and that match's generation in the registers */
   uint64_t hv, kept_gen;
   int kept_bin;
+  const char *snap;    /* the copy of the String `$~` holds, for the next match over the same bytes: rooted by the scan */
 } sp_re_scan_it;
 static inline void sp_re_scan_begin(sp_re_scan_it *it, struct sp_String_s *h) {
   it->h = h; it->data = NULL; it->len = 0; it->pos = 0; it->started = 0; it->found = 0;
   it->last_pos = 0; it->last_gen = 0;
-  it->hv = 0; it->kept_gen = 0; it->kept_bin = 0;
+  it->hv = 0; it->kept_gen = 0; it->kept_bin = 0; it->snap = NULL;
 }
 const char *sp_re_scan_next(mrb_regexp_pattern *pat, sp_re_scan_it *it);
+const char *sp_re_scan_next_lit(sp_String *pat, sp_re_scan_it *it);
 sp_PolyArray *sp_re_scan_next_row(mrb_regexp_pattern *pat, sp_re_scan_it *it);
 int sp_re_scan_next_box(mrb_regexp_pattern *pat, sp_re_scan_it *it, sp_RbVal *out);
+int sp_re_scan_next_boxed(sp_RbVal pat, sp_re_scan_it *it, sp_RbVal *out);
 /* gsub and scan with a block leave `$~` at their own last match, whatever
    the block matched. sp_re_keep_match copies the match in the registers, if
    any, and sp_re_put_back_match writes it back unless it is the one still
@@ -255,6 +258,7 @@ const char *sp_re_source(void *pat);
 uint32_t sp_re_source_len(void *pat);   /* its byte length (may hold a NUL) */
 sp_int sp_re_source_hash(void *pat);    /* the hash of its bytes, as a String's (lib/sp_re.c) */
 sp_bool sp_re_src_linear_time(const char *src);   /* Regexp.linear_time? on a source string */
+const char *sp_re_to_s_source(void *pat, uint32_t *lenp, uint32_t *flagsp);   /* what #to_s writes, a leading (?i) read into the flags */
 const char *sp_re_inspect_str(void *pat);
 const char *sp_re_to_s_str(void *pat);
 sp_int sp_re_options(void *pat);

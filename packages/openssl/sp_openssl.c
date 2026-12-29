@@ -466,6 +466,18 @@ const char *sp_openssl_library_version(void) {
   return sp_str_dup_external(OpenSSL_version(OPENSSL_VERSION));
 }
 
+/* OpenSSL::X509's DEFAULT_* constants: where the library looks for
+   certificates and keys, and the variables that name another place. */
+const char *sp_x509_default(sp_int which) {
+  const char *v = which == 0 ? X509_get_default_cert_area() :
+                  which == 1 ? X509_get_default_cert_dir() :
+                  which == 2 ? X509_get_default_cert_file() :
+                  which == 3 ? X509_get_default_cert_dir_env() :
+                  which == 4 ? X509_get_default_cert_file_env() :
+                               X509_get_default_private_dir();
+  return sp_str_dup_external(v);
+}
+
 /* OpenSSL::OPENSSL_VERSION and OPENSSL_VERSION_NUMBER: those of the headers
    the package was compiled with. */
 const char *sp_openssl_header_version(void) {
@@ -1343,6 +1355,24 @@ static sp_int sp_openssl_bn_cmp_bigint_int(sp_Bigint *b, sp_int i) {
   if (sp_bigint_bit_length(b) >= 64) return -1;
   int64_t bv = sp_bigint_to_int(b);
   return (bv > (int64_t)i) - (bv < (int64_t)i);
+}
+
+extern sp_Bigint *sp_bigint_abs_v(sp_Bigint *b);
+
+sp_int sp_openssl_bn_num_bits(sp_RbVal value) {
+  if (value.tag == SP_TAG_INT) {
+    uint64_t mag = value.v.i < 0 ? (uint64_t)0 - (uint64_t)value.v.i : (uint64_t)value.v.i;
+    return mag ? (sp_int)(64 - SP_CLZ64(mag)) : 0;
+  }
+  if (value.tag == SP_TAG_BIGINT && value.v.p) {
+    sp_Bigint *b = (sp_Bigint *)value.v.p;
+    SP_GC_ROOT(b);
+    int sn = sp_bigint_sign(b);
+    if (sn == 0) return 0;
+    if (sn < 0) b = sp_bigint_abs_v(b);
+    return sp_bigint_bit_length(b);
+  }
+  return 0;
 }
 
 sp_int sp_openssl_bn_compare(sp_RbVal left_value, sp_RbVal right_value) {

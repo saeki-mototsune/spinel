@@ -18,7 +18,7 @@
    any other operand "exception class/object expected", as CRuby words them */
 static const char *raise_operand_bad_msg(const NodeTable *nt, int v) {
   v = nt_paren_single(nt, v);
-  return v >= 0 && nt_int(nt, v, "raise_exc_call", 0) ? "exception object expected" : "exception class/object expected";
+  return v >= 0 && nt_pass_flag(nt, v, NT_PF_RAISE_EXC_CALL) ? "exception object expected" : "exception class/object expected";
 }
 static void emit_exc_own_render_raw(Compiler *c, int id, int recv, int xcm, const CallPlan *plan, Buf *b) {
   int own = plan->mi;
@@ -68,6 +68,13 @@ static void emit_exc_answer(Compiler *c, int id, const char *box, Buf *b) {
   if (r.kind == RK_BOXED) buf_puts(b, box);
   else if (oint_kind(t) && repr_opt_producer(c, id)) buf_printf(b, "%s(%s)", oint_unbox(t), box);
   else emit_unbox_repr(c, repr_rendered(c, t, h), box, b);
+}
+
+/* A text the runtime made (its bytes), in the representation selected for this call. */
+static void emit_exc_text_answer(Compiler *c, int id, const char *text, Buf *b) {
+  if (repr_of(c, id).kind == RK_BOXED) buf_printf(b, "sp_box_str_new(%s)", text);
+  else if (native_handle_wanted(c, id) || call_lifted_reads_bytes(c, id)) buf_printf(b, "sp_strface_h_bytes(%s)", text);
+  else buf_puts(b, text);
 }
 
 /* A written send can pass arguments and a block to a Ruby override.
@@ -189,17 +196,23 @@ static int emit_exc_detailed_options(Compiler *c, int id, int recv, int argc, co
   int te = ++g_tmp, th = ++g_tmp;
   g_cgp.uses_symbols = 1;
   int sym = comp_sym_intern(c, "highlight");
+  Buf call = {0};
+  Buf *out = b;
+  b = &call;
   buf_printf(b, "({ sp_Exception *_e%d = sp_exc_detailed_receiver(_t%d); ", te, tr);
   buf_printf(b, "sp_bool _found%d; sp_bool _h%d = sp_exc_highlight_check("
                 "sp_poly_hash_get_pair_val(_t%d, sp_box_sym(%d), &_found%d)); ",
              th, th, kh, sym, th);
   buf_printf(b, "const char *_msg%d = %s(_e%d); ", te,
              exc_has_user_msg_override(c) ? "sp_user_exc_message" : "sp_exc_message", te);
-  int boxed = repr_of(c, id).kind == RK_BOXED;
+  int boxed = repr_of(c, id).kind == RK_BOXED || native_handle_wanted(c, id);
   if (boxed) buf_puts(b, "sp_box_str_new(");
   buf_printf(b, "_h%d ? sp_exc_detailed_highlight(_e%d, _msg%d) : "
                 "sp_exc_detailed_text(_e%d, _msg%d)", th, te, te, te, te);
   buf_puts(b, boxed ? "); })" : "; })");
+  if (boxed) emit_exc_answer(c, id, call.p, out);
+  else buf_puts(out, call.p);
+  free(call.p);
   return 1;
 }
 
@@ -318,6 +331,7 @@ static void emit_full_message_tail(Compiler *c, int id, int kh, Buf *b) {
 static void emit_exc_render_text(Compiler *c, int id, int recv, int is_sub, int full,
                                  int argc, const int *argv, Buf *b) {
   int t;
+  Buf text = {0};
   if (is_sub) {
     t = ++g_tmp;
     Buf rbm = expr_buf(c, recv);
@@ -331,15 +345,19 @@ static void emit_exc_render_text(Compiler *c, int id, int recv, int is_sub, int 
   }
   if (!full) {
     const char *mfn = exc_has_user_msg_override(c) ? "sp_user_exc_message" : "sp_exc_message";
-    buf_printf(b, "sp_exc_detailed_text(_t%d, %s(_t%d))", t, mfn, t);
+    buf_printf(&text, "sp_exc_detailed_text(_t%d, %s(_t%d))", t, mfn, t);
+    emit_exc_text_answer(c, id, text.p, b);
+    free(text.p);
     return;
   }
   /* full_message: its keywords (evaluated after the receiver) and, for an
      exception never raised, the place the call stands; the runtime asks for
      the text (#message, or the program's own detailed_message) */
   int kh = argc == 1 && nt_kind(c->nt, argv[0]) == NK_KeywordHashNode ? emit_full_message_keywords(c, argv[0]) : 0;
-  buf_printf(b, "sp_exc_full_message_kw((sp_Exception *)_t%d, ", t);
-  emit_full_message_tail(c, id, kh, b);
+  buf_printf(&text, "sp_exc_full_message_kw((sp_Exception *)_t%d, ", t);
+  emit_full_message_tail(c, id, kh, &text);
+  emit_exc_text_answer(c, id, text.p, b);
+  free(text.p);
 }
 
 static int exc_poly_acc_known(Compiler *c, const char *m) {
@@ -504,10 +522,12 @@ static int emit_exc_poly_arms(Compiler *c, int id, const NodeTable *nt, const ch
     free(rb.p);
     int kh = emit_full_message_keywords(c, argv[0]);
     int unwrap = repr_of(c, id).as_ty == TY_STRING;
-    if (unwrap) buf_puts(b, "sp_poly_to_s(");
-    buf_printf(b, "sp_poly_exc_full_message(_t%d, ", tr);
-    emit_full_message_tail(c, id, kh, b);
-    if (unwrap) buf_puts(b, ")");
+    Buf call = {0};
+    buf_printf(&call, "%ssp_poly_exc_full_message(_t%d, ", unwrap ? "sp_poly_to_s(" : "", tr);
+    emit_full_message_tail(c, id, kh, &call);
+    if (unwrap) { buf_puts(&call, ")"); emit_exc_text_answer(c, id, call.p, b); }
+    else buf_puts(b, call.p);
+    free(call.p);
     return 1;
   }
   if (argc == 0 && (exc_poly_acc_known(c, name) || (exc_um_skip == id && exc_um_only_acc(name))) &&
@@ -526,24 +546,31 @@ static int emit_exc_poly_arms(Compiler *c, int id, const NodeTable *nt, const ch
     }
     if (mk == EXCM_DETAILED_MESSAGE && exc_has_user_msg_override(c)) {
       int t = ++g_tmp;
-      buf_printf(b, "({ sp_RbVal _t%d = ", t); emit_expr(c, recv, b); buf_puts(b, "; ");
-      emit_gc_root_tmp(c, TY_POLY, t, b);
-      buf_printf(b, " sp_Exception *_e%d = ", t); emit_poly_is_exc_test(t, b);
-      buf_printf(b, " ? (sp_Exception *)_t%d.v.p : NULL; "
+      Buf text = {0};
+      buf_printf(&text, "({ sp_RbVal _t%d = ", t); emit_expr(c, recv, &text); buf_puts(&text, "; ");
+      emit_gc_root_tmp(c, TY_POLY, t, &text);
+      buf_printf(&text, " sp_Exception *_e%d = ", t); emit_poly_is_exc_test(t, &text);
+      buf_printf(&text, " ? (sp_Exception *)_t%d.v.p : NULL; "
                     "_e%d ? sp_exc_detailed_text(_e%d, sp_user_exc_message(_e%d))"
                     " : sp_poly_to_s(sp_poly_exc_acc_m(_t%d, \"%s\")); })",
                  t, t, t, t, t, name);
+      emit_exc_text_answer(c, id, text.p, b);
+      free(text.p);
       return 1;
     }
     int unwrap_s = repr_of(c, id).as_ty == TY_STRING;
-    if (unwrap_s) buf_puts(b, "sp_poly_to_s(");
+    Buf text = {0};
+    if (unwrap_s) buf_puts(&text, "sp_poly_to_s(");
     if (mk == EXCM_FULL_MESSAGE) {
-      buf_puts(b, "sp_poly_exc_full_message("); emit_expr(c, recv, b);
-      buf_puts(b, ", "); emit_full_message_tail(c, id, 0, b);
+      /* the place the call stands, for an exception never raised */
+      buf_puts(&text, "sp_poly_exc_full_message("); emit_expr(c, recv, &text);
+      buf_puts(&text, ", "); emit_full_message_tail(c, id, 0, &text);
     } else {
-      buf_puts(b, "sp_poly_exc_acc_m("); emit_expr(c, recv, b); buf_printf(b, ", \"%s\")", name);
+      buf_puts(&text, "sp_poly_exc_acc_m("); emit_expr(c, recv, &text); buf_printf(&text, ", \"%s\")", name);
     }
-    if (unwrap_s) buf_puts(b, ")");
+    if (unwrap_s) { buf_puts(&text, ")"); emit_exc_text_answer(c, id, text.p, b); }
+    else buf_puts(b, text.p);
+    free(text.p);
     return 1;
   }
   return 0;
@@ -570,25 +597,81 @@ static int emit_exc_user_method_reenter(Compiler *c, int id, const char *name, i
   int opt = exc_attr_written(c, name, argc) && repr_opt_producer(c, id);
   ViewMark vm = view_bind_typed_temp(c, recv, tv, TY_POLY);
   int sv_skip = exc_um_skip; exc_um_skip = id;
-  int sn = nt_safe_nav(c->nt, id);
+  int sn = comp_safe_nav(c, id);
   int sv_sn = g_cg.arm.sn_skip;
   TyKind at = repr_as_ty(c, id);
   int so = oint_kind(at) && (sn ? repr_opt_producer(c, id) : opt);
+  int sn_tok = -1;
   if (sn) {
     const char *nv = nil_value(at);
     buf_printf(b, "_t%d.tag == SP_TAG_NIL ? %s : ", tv,
                so ? oint_nil(at) : nv ? nv : default_value_from_compiler(c, at));
     g_cg.arm.sn_skip = id;
-    nt_set_safe_nav((NodeTable *)c->nt, id, 0);
+    sn_tok = view_push_sn_hide(c, id);
   }
-  if (so) emit_oint_expr(c, id, at, b);
+  if (is_exception_full_message(name)) {   /* (its keywords' setup reads the boxed receiver) */
+    Buf call = {0}, pre = {0};
+    Buf *saved = g_pre;
+    g_pre = &pre;
+    emit_expr(c, id, &call);
+    g_pre = saved;
+    buf_printf(b, "({ %s%s; })", pre.p ? pre.p : "", call.p);
+    free(call.p); free(pre.p);
+  }
+  else if (so) emit_oint_expr(c, id, at, b);
   else emit_expr(c, id, b);
-  if (sn) nt_set_safe_nav((NodeTable *)c->nt, id, 1);
+  if (sn_tok >= 0) view_pop(c, sn_tok);
   g_cg.arm.sn_skip = sv_sn;
   exc_um_skip = sv_skip;
   view_unwind(vm);
   buf_puts(b, "; })");
   return 1;
+}
+
+static void emit_exc_reopen_render_fallback(Compiler *c, int id, ExcMethod mk, int xt,
+                                            int has_kw, int kwnode, Buf *b) {
+  Buf pre = {0}, text = {0};
+  if (mk == EXCM_DETAILED_MESSAGE) {
+    const char *mfn = exc_has_user_msg_override(c) ? "sp_user_exc_message" : "sp_exc_message";
+    if (!has_kw) {
+      buf_printf(&text, "sp_exc_detailed_text(_t%d, %s(_t%d))", xt, mfn, xt);
+    } else {
+      CgPre sv = cg_pre_enter(&pre, 0);
+      int kh = emit_merged_keyword_hash(c, kwnode);
+      cg_pre_leave(sv);
+      int th = ++g_tmp, tm = ++g_tmp;
+      g_cgp.uses_symbols = 1;
+      int sym = comp_sym_intern(c, "highlight");
+      buf_printf(&pre, "sp_bool _found%d; sp_bool _h%d = sp_exc_highlight_check("
+                       "sp_poly_hash_get_pair_val(_t%d, sp_box_sym(%d), &_found%d)); ",
+                 th, th, kh, sym, th);
+      buf_printf(&pre, "const char *_msg%d = %s(_t%d); ", tm, mfn, xt);
+      buf_printf(&text, "(_h%d ? sp_exc_detailed_highlight(_t%d, _msg%d) : sp_exc_detailed_text(_t%d, _msg%d))",
+                 th, xt, tm, xt, tm);
+    }
+  } else {
+    int kh = 0;
+    if (has_kw) {
+      CgPre sv = cg_pre_enter(&pre, 0);
+      kh = emit_full_message_keywords(c, kwnode);
+      cg_pre_leave(sv);
+    }
+    buf_printf(&text, "sp_exc_full_message_kw(_t%d, ", xt);
+    emit_full_message_tail(c, id, kh, &text);
+  }
+  if (pre.len) { buf_puts(b, "({ "); buf_puts(b, pre.p); }
+  Repr r = repr_of(c, id);
+  if (r.kind == RK_BOXED || r.as_ty == TY_STRING)
+    emit_exc_text_answer(c, id, text.p, b);
+  else {
+    Buf bx = {0};
+    buf_printf(&bx, "sp_box_str_new(%s)", text.p);
+    emit_exc_answer(c, id, bx.p, b);
+    free(bx.p);
+  }
+  if (pre.len) buf_puts(b, "; })");
+  free(pre.p);
+  free(text.p);
 }
 
 static int emit_exc_reopened_arms(Compiler *c, int id, const char *name, ExcMethod mk,
@@ -597,20 +680,33 @@ static int emit_exc_reopened_arms(Compiler *c, int id, const char *name, ExcMeth
   int xn;
   CplanExcArm *xr = cplan_exc_arms(c, id, name, EXC_CALL, -1, &xn);
   if (xn <= 0) { free(xr); return 0; }
+  int an = 0; const int *av = nt_call_args(c->nt, id, &an);
+  int has_kw = an > 0 && nt_kind(c->nt, av[an - 1]) == NK_KeywordHashNode;
+  int pos = has_kw ? an - 1 : an;
+  int has_sb = nt_argv_has(c->nt, av, an, NT_ARG_SPLAT | NT_ARG_BLOCK);
+  int xstate = exc_state_reader(c, id, name, argc);
+  int xrender = !xstate && !has_sb && pos == 0 &&
+                (mk == EXCM_DETAILED_MESSAGE || mk == EXCM_FULL_MESSAGE);
   int xt = ++g_tmp;
   buf_printf(b, "({ sp_Exception *_t%d = (sp_Exception *)(", xt);
   emit_expr(c, recv, b);
   buf_puts(b, "); ");
-  if (operand_may_allocate(c, recv)) { emit_gc_root_tmp(c, TY_EXCEPTION, xt, b); buf_puts(b, " "); }
+  if (operand_may_allocate(c, recv) || xrender) { emit_gc_root_tmp(c, TY_EXCEPTION, xt, b); buf_puts(b, " "); }
   buf_printf(b, "if (!_t%d) sp_raise_nomethod(sp_nomethod_msg(\"%s\", sp_box_nil())); ", xt, name);
   char xcls[48]; snprintf(xcls, sizeof xcls, "_t%d->cls_name", xt);
   int pk = emit_exc_reopen_pick_head(c, xr, xn, xcls, b);
   char xv[32]; snprintf(xv, sizeof xv, "_t%d", xt);
-  int xstate = exc_state_reader(c, id, name, argc);
-  if (!xstate) {
-    buf_printf(b, "if (_xi%d < 0) sp_raise_nomethod(sp_nomethod_msg(\"%s\", ", pk, name);
-    emit_boxed_text(c, TY_EXCEPTION, xv, b);
-    buf_puts(b, ")); ");
+  if (!xstate && !xrender) {
+    char exp[32] = "";
+    if (!has_sb &&
+        builtin_arity_spec_row("Exception", name, 0, nt_ref(c->nt, id, "block") >= 0, pos, exp, sizeof exp) && exp[0]) {
+      buf_printf(b, "if (_xi%d < 0) sp_raise_cls(\"ArgumentError\", \"wrong number of arguments (given %d, expected %s)\"); ",
+                 pk, pos, exp);
+    } else {
+      buf_printf(b, "if (_xi%d < 0) sp_raise_nomethod(sp_nomethod_msg(\"%s\", ", pk, name);
+      emit_boxed_text(c, TY_EXCEPTION, xv, b);
+      buf_puts(b, ")); ");
+    }
   }
   int xpoly = repr_of(c, id).kind == RK_BOXED;
   int xread = !xpoly && !native_handle_wanted(c, id) && !call_lifted_reads_bytes(c, id);
@@ -620,6 +716,10 @@ static int emit_exc_reopened_arms(Compiler *c, int id, const char *name, ExcMeth
     if (!xpoly) buf_puts(b, rd);
     else if (mk == EXCM_BACKTRACE) buf_printf(b, "sp_box_nullable_obj((void *)%s, SP_BUILTIN_STR_ARRAY)", rd);
     else buf_printf(b, "sp_box_nullable_obj((void *)%s, SP_BUILTIN_EXCEPTION)", rd);
+    buf_puts(b, " : ");
+  } else if (xrender) {
+    buf_printf(b, "_xi%d < 0 ? ", pk);
+    emit_exc_reopen_render_fallback(c, id, mk, xt, has_kw, has_kw ? av[an - 1] : -1, b);
     buf_puts(b, " : ");
   }
   for (int q = 0; q < xn; q++) {
@@ -753,6 +853,8 @@ int emit_call_exception_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
     return 1;
   }
   ExcMethod mk = exc_method_kind(name);
+  /* (one the class has undefined where the call runs: no method) */
+  if (rr.exc && rt != TY_EXCEPTION && !cplan_builtin_call(c, id) && cplan_undef_proved(c, id, ty_object_class(rt), name)) return 0;
   if (is_exception_message(name) && (argc || nt_ref(nt, id, "block") >= 0) &&
       rr.exc && exc_has_user_msg_override(c) && emit_exc_bound_send(c, id, recv, b)) return 1;
   if (mk == EXCM_DETAILED_MESSAGE && emit_exc_detailed_options(c, id, recv, argc, argv, b)) return 1;
@@ -919,15 +1021,6 @@ static void raise_site_label(Compiler *c, int id, char *out, size_t cap) {
   else if (blocks > 1) snprintf(out, cap, "block (%d levels) in %s", blocks, frame);
   else snprintf(out, cap, "%s", frame);
 }
-static void raise_site_cstr(Buf *b, const char *s) {
-  buf_puts(b, "\"");
-  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-    if (*p == '"' || *p == '\\') buf_printf(b, "\\%c", *p);
-    else if (*p < 0x20 || *p >= 0x7f || *p == '?') buf_printf(b, "\\%03o", *p);
-    else buf_printf(b, "%c", *p);
-  }
-  buf_puts(b, "\"");
-}
 /* The raise point's frame for node id, as `SP_RS(file, line, label)`: label
    is the builtin method's that raises (`Integer#/`), or NULL for the frame the
    code runs in. Answers 0, writing nothing, where none is kept: a --debug
@@ -960,11 +1053,7 @@ int emit_source_site(Compiler *c, int id, const char *label, Buf *b) {
   char lab[512];
   if (label) snprintf(lab, sizeof lab, "%s", label);
   else raise_site_label(c, id, lab, sizeof lab);
-  buf_puts(b, "SP_RS(");
-  raise_site_cstr(b, path);
-  buf_printf(b, ", %d, ", ln);
-  raise_site_cstr(b, lab);
-  buf_puts(b, ")");
+  buf_printf(b, "SP_RS(\"%s\", %d, \"%s\")", c_lit_text(path), ln, c_lit_text(lab));
   return 1;
 }
 /* The opening of Hash#fetch's KeyError raise for the fetch at node id:
@@ -979,16 +1068,21 @@ void emit_key_not_found_open(Compiler *c, int id, Buf *b) {
   else buf_puts(b, "sp_raise_key_not_found(");
   free(s.p);
 }
-/* The opening of the Integer method op (`/`, `%`, `div`, `modulo`,
-   `divmod`) at node id whose divisor may be 0, whose C helper fn is sp_idiv
-   or sp_imod: `sp_idiv_at(<its frame>, `, or plain `fn(` where none is kept
-   (a divisor that is a constant other than 0 raises nothing) */
+/* The frame the Integer method op (`/`, `%`, `div`, `modulo`, `divmod`) at
+   node id raises ZeroDivisionError in, as emit_raise_site writes it. Answers
+   0, writing nothing, where none is kept, as for a divisor that is a constant
+   other than 0, which raises nothing. */
+int emit_int_div_site(Compiler *c, int id, const char *op, int divisor, Buf *b) {
+  char lab[64];
+  snprintf(lab, sizeof lab, "Integer#%s", op);
+  return !(divisor >= 0 && int_divisor_nonzero_const(c, divisor)) && emit_raise_site(c, id, lab, b);
+}
+/* The opening of such a method, whose C helper fn is sp_idiv or sp_imod:
+   `sp_idiv_at(<its frame>, `, or plain `fn(` where none is kept */
 void emit_int_divmod_open(Compiler *c, int id, const char *op, const char *fn, int divisor, Buf *b) {
   Buf s = {0};
   int q = sp_streq(fn, "sp_idiv"), m = sp_streq(fn, "sp_imod");
-  char lab[64];
-  snprintf(lab, sizeof lab, "Integer#%s", op);
-  if ((q || m) && !(divisor >= 0 && int_divisor_nonzero_const(c, divisor)) && emit_raise_site(c, id, lab, &s)) {
+  if ((q || m) && emit_int_div_site(c, id, op, divisor, &s)) {
     buf_printf(b, "%s(", q ? "sp_idiv_at" : "sp_imod_at");
     buf_puts(b, s.p);
     buf_puts(b, ", ");
@@ -1030,6 +1124,13 @@ int emit_op_kernel_raise(Compiler *c, const BopCtx *x, Buf *b) {
 static int emit_op_kernel_raise_call(Compiler *c, const BopCtx *x, Buf *b) {
   const NodeTable *nt = c->nt;
   int id = x->id, recv = x->recv;
+  /* (a method hosted on Object, run on a value of another class: the runtime's error, which names the value) */
+  if (nt_str(nt, id, "miss_name")) {
+    buf_printf(b, "sp_raise_poly_nomethod(\"%s\", ", c_lit_text(nt_str(nt, id, "miss_name")));
+    emit_boxed(c, nt_ref(nt, id, "miss_self"), b);
+    buf_puts(b, ")");
+    return 1;
+  }
   /* `fail` is an exact alias of `Kernel#raise`. */
   if (recv < 0) {
     int args = nt_ref(nt, id, "arguments");
@@ -1525,7 +1626,7 @@ static int nomethod_out_of_line(Compiler *c, int call, int *self, const int **el
   if (call < 0 || !nt_int(nt, call, "disp_nomethod", 0)) return 0;
   int argc = 0;
   const int *argv = call_args(nt, call, &argc);
-  if (argc >= 1 && nt_int(nt, argv[0], "disp_recv_desc", 0)) return 0;
+  if (argc >= 1 && nt_pass_flag(nt, argv[0], NT_PF_DISP_RECV_DESC)) return 0;
   int kn = 0;
   const int *ke = nt_arr(nt, argv[3], "elements", &kn);
   *self = nt_ref(nt, ke[0], "value");
@@ -1584,7 +1685,7 @@ int emit_exc_new_kw(Compiler *c, const char *cn, int argc, const int *argv, Buf 
      takes #private_call? as the fourth positional argument. */
   int named = key < 0 && is_name_error_class(cn);
   int nomethod = named && is_no_method_error_class(cn);
-  int recv_desc = named && argc >= 2 && nt_int(nt, argv[0], "disp_recv_desc", 0);
+  int recv_desc = named && argc >= 2 && nt_pass_flag(nt, argv[0], NT_PF_DISP_RECV_DESC);
   int te = ++g_tmp, tm = argc >= 2 ? ++g_tmp : -1;
   int tn = -1, ta = -1, tp = -1, tr = -1;
   buf_puts(b, "({ ");

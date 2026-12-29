@@ -52,33 +52,17 @@ NT_INLINE unsigned sp_field_disc(const char *k) {
 NT_INLINE int nt_key_eq(const char *a, const char *b) {
   return NT_KEY_EQ(a, b);
 }
-/* A call rename nt_node_swap_str or nt_node_restore_str made: the name it
-   replaced and the one it set, or cut when either did not fit. */
-typedef struct { char from[32], to[32]; unsigned char cut; } NtRename;
-#define NT_RENAME_LOG 64
+typedef struct { char *held, *written; } NtBoundName;
 /* Interned AST symbol identifier owned by a NodeTable (0 = absent/none,
    1..sym_count = arena-backed NUL-terminated strings with exact byte lengths).
    Seeded directly from Prism's pm_constant_pool_t during parsing so repeated
    identifiers bypass hashing/malloc and carry O(1) integer identity. */
 typedef uint32_t SpSymId;
 #define SP_SYM_NONE ((SpSymId)0)
+typedef struct { SpSymId from, to; } NtSofRen;
+#define NT_SOF_LIT_MAX 16
+#define NT_SOF_REN_MAX 32
 
-/* An open temporary string swap made by nt_node_swap_str, popped by
-   nt_node_restore_str. Indices that track (version - str_swap_ver) can skip
-   full rebuilds once nstr_swaps returns to 0, or inspect only the open swaps
-   while one is active. */
-typedef struct {
-  int id;
-  const char *key;
-  const char *old_val;
-  const char *new_val;
-  size_t old_val_len;
-  SpSymId old_sym;
-  int old_const_id;
-  unsigned old_const_id_gen;
-  unsigned char old_pooled;
-} NtStrSwap;
-#define NT_STR_SWAPS_MAX 16
 typedef struct { const char *key; unsigned disc; unsigned char pooled; char *val; size_t val_len; } SpStrField;
 typedef struct { const char *key; unsigned disc; long long val; }    SpIntField;
 typedef struct { const char *key; unsigned disc; int ref; }          SpRefField;
@@ -127,9 +111,8 @@ typedef struct {
   int harr_n;
   unsigned short ns, cs;
   unsigned short ni, ci;
-  /* packed Prism call/literal/desugar boolean int flags (bits 0..13, tracked
-     in cmask for nt_int default and nt_dump; bits 14..15 mirror presence of
-     "vis_enforce" and "send_blind" string fields). */
+  /* packed Prism call/literal/desugar boolean int flags (bits 0..15, tracked
+     in cmask for nt_int default and nt_dump). */
   unsigned short cflags, cmask;
   unsigned char nr, cr;
   unsigned char na, ca;
@@ -146,7 +129,23 @@ _Static_assert(sizeof(void *) == 8 ? sizeof(SpNode) == 128 : sizeof(SpNode) <= 1
    `nd->a[]`, which nt_child_next iterates as child node ids). */
 typedef struct { int node; int *files; int n; } LoadCands;
 
-enum { NT_LOW_UNCHANGED = -1, NT_LOW_REBUILD = -2, NT_LOW_MAX = 128 };
+/* Opaque destructor-bearing side-cache slots attached to a NodeTable so
+   analysis helpers that take only `const NodeTable *` can keep per-table
+   derived indices without exposing their structs or teardown to node_table. */
+typedef enum {
+  NT_CACHE_HOLDERS = 0,
+  NT_CACHE_BUILDERS,
+  NT_CACHE_BLOCK_PARAMS,
+  NT_CACHE_FFI_LIBS,
+  NT_CACHE_COUNT
+} NtCacheSlot;
+
+typedef struct {
+  void *ptr;
+  void (*free_fn)(void *);
+} NtCache;
+
+enum { NT_LOW_UNCHANGED = -1, NT_LOW_REBUILD = -2, NT_LOW_MAX = 128, NT_ELAB_MAX = 256 };
 
 #define NT_EDITED_MAX 4096
 typedef struct {
@@ -205,16 +204,14 @@ typedef struct {
      or retype). Pure appends of new nodes >= cref_mark leave it unchanged. */
   unsigned par_ver;
   int cref_mark;
-  /* The part of version that a call renamed by nt_node_swap_str or
-     nt_node_restore_str bumped (nt_stamp_holds). */
-  unsigned rename_version;
   /* The count the named-call index covers (low_mark) and whether an ID below
      it was edited since nt_low_watch: NT_LOW_UNCHANGED, the last one edited,
      with each of them in low_ids[0..nlow_ids), or NT_LOW_REBUILD past what
      the list holds. Appends leave the watch unchanged. */
   int low_mark;
   int low_edited_id;
-  int low_ids[NT_LOW_MAX], nlow_ids;
+  int *low_ids;
+  int nlow_ids;
   /* The count SelfOnlyFacts (call_plan.c) last scanned to (sof_mark, set by
      nt_sof_watch), whether an edit since mutated a CallNode, AliasMethodNode,
      ArgumentsNode, DefNode, or node kind below it (sof_touched), the
@@ -235,42 +232,37 @@ typedef struct {
   int feat_mark;
   unsigned char feat_touched;
   unsigned char has_nul_str;      /* 1 if any string/symbol value with an embedded NUL was stored */
-  int sof_lit[16];
+  int *sof_lit;
   int nsof_lit;
-  struct { SpSymId from, to; } sof_ren[32];
+  NtSofRen *sof_ren;
   int nsof_ren;
   unsigned char pm_flags_stale;   /* NT_PMF_STALE_* bits: invalidated when a retype occurs without nt->par */
-  /* The count the load record's points were last placed over in full
-     (elab_mark, set by nt_elab_watch), and whether since then a node below
-     it was edited (elab_touched) or became the child of a node at or above
-     it (elab_adopted): without either, the record places only the nodes
-     appended since (lr_points_extend). */
+  /* The count the load record's points were last placed over (elab_mark, set
+     by nt_elab_watch), a version bumped only on elab-relevant mutations
+     (elab_ver), and a bounded log of edited/unlinked/adopted node ids below
+     elab_mark (elab_ids[0..nelab_ids)); overflow or non-local edits set
+     elab_touched = 1, forcing a full elab_points_walk. */
   int elab_mark;
   int elab_low_edit;   /* lowest id >= elab_mark edited since last build/extend, or INT_MAX */
-  unsigned char elab_touched, elab_adopted;
-  /* The last NT_RENAME_LOG of the renames rename_version counts, by that
-     count: the name each replaced and the one it set (nt_renames_spare). */
-  NtRename rename_log[NT_RENAME_LOG];
-  /* Active nt_node_swap_str / nt_node_restore_str stack and tracked swap
-     version bumps. (version - str_swap_ver) is invariant across paired swaps. */
-  NtStrSwap str_swaps[NT_STR_SWAPS_MAX];
-  int nstr_swaps;
-  int str_swap_overflow;
-  unsigned str_swap_ver;
+  unsigned elab_ver;
+  int *elab_ids;
+  int nelab_ids;
+  unsigned char elab_touched;
   /* Bumped by every edit of a node, an int, ref or array field's included,
      which version leaves out. infer_type keeps an earlier query's answers
      only while neither it nor version has moved (#8852). */
   unsigned long edits;
-  /* The part of edits nt_node_set_int made: a cache of what no int field
-     decides (the tree's shape and names) keeps its answer across them, as
-     a re-entry that sets a flag on its call and puts it back makes. */
+  /* The part of edits nt_node_set_int and nt_pass_flag_{set,clear} made:
+     a cache of what no int field or pass flag decides (the tree's shape and
+     names) keeps its answer across them, as a re-entry that sets a flag on
+     its call and puts it back makes. */
   unsigned long int_edits;
   /* The nodes edited since nt_edited_reset, NT_EDITED_MAX at most; past
      that, or an edit no one node of the table names (a version moved from
-     outside, nt_version_bump_unnoted, or a string swapped in for a re-entry
-     and put back, nt_node_swap_str), edited_over. Nodes appended since are
-     in the list too: the reader leaves out what was not there before. */
-  int edited[NT_EDITED_MAX];
+     outside, nt_version_bump_unnoted), edited_over. Nodes appended since are
+     in the list too: the reader leaves out what was not there before.
+     Lazily allocated on first noted edit. */
+  int *edited;
   int nedited, edited_over;
   /* The nodes edited since nt_watch_start, each as edited counts it, for one
      reader that keeps a table over the program (nt_watch_start empties it);
@@ -309,15 +301,8 @@ typedef struct {
      nt_type answered across a call that renames the node */
   char **str_retired;
   int nstr_retired, cstr_retired;
-  /* the class or module body that holds each node (fwd_lex_parent), made as
-     far as its questions need; NULL until the first */
-  struct NtHolders *holders;
-  /* the class builder each constant write holds (class_def_builder), asked
-     node by node; NULL until the first */
-  struct NtBuilders *builders;
-  struct NtBlockParams *block_params;
-  /* the names of the FFI library modules (ffi_library_module); NULL until the first ask */
-  struct NtFfiLibs *ffi_libs;
+  /* opaque per-table side caches owned by analysis passes (freed in nt_free) */
+  NtCache caches[NT_CACHE_COUNT];
   /* the names of each scope's `locals`, split once (nt_scope_locals): node
      id's split is splits[split_at[id] - 1] where split_at[id] is set, few
      nodes being scopes; NULL until the first ask */
@@ -365,60 +350,29 @@ typedef struct {
      next ask. par is NULL until the first ask and after an edit it cannot
      follow. par_ahead is the lowest id past the count a slot names (0:
      none), which the map counts once the node is made. */
-  int *par, *par_nref, par_cap, par_ahead;
+  int *par, *par_nref, par_cap, par_ahead, par_live;
   int **par_old, npar_old, cpar_old;
+  /* Long-identifier bounded-name table (nt_name_bounded / nt_name_written),
+     owned by this NodeTable and freed in nt_free. */
+  NtBoundName *bound_names;
+  size_t bound_n, bound_cap;
+  size_t *bound_slots;   /* the held names' index, of bound_cap * 2 slots */
+  /* the table the last import took names from (its sym_table_id), and how many it had */
+  uint64_t bound_src;
+  size_t bound_src_n;
 } NodeTable;
+_Static_assert(sizeof(NodeTable) <= 1024, "NodeTable stays compact; scratch buffers are lazily allocated");
 
-/* An index of the tree kept on the table it was made of: for each node, the
-   class or module whose body holds it as a statement (or as the def a
-   visibility call wraps), the first such in node order before it. It stays
-   valid while the table's count, version and edits are the ones it saw
-   (ver, edits, cnt), and an entry counts when it carries the stamp `cur`, so
-   an edit clears nothing. The holders are entered in node order, statement by
-   statement, only as far as a question needs: the holders before `hi`, and
-   the first `k` statements of that one's body `bv`, of `bn` statements (-1:
-   not read yet). Freed with the table. */
-struct NtHolders {
-  int *par;
-  unsigned *stamp;
-  int cap;
-  unsigned cur;
-  int hi, k;
-  const int *bv;
-  int bn;
-  unsigned ver;
-  unsigned long edits;
-  int cnt;
-};
-
-/* The class builder call each constant write holds (class_def_builder) and
-   its kind, kept on the table it was asked of: call[id] (-1: none) and
-   module[id] (Module.new) are the answer when stamp[id] is cur, and an entry
-   counts only while the table's count, version and edits are the ones it
-   saw (ver, edits, cnt), so an edit clears nothing. Freed with the table. */
-struct NtBuilders {
-  int *call;
-  unsigned char *module;
-  unsigned *stamp;
-  int cap;
-  unsigned cur;
-  unsigned ver;
-  unsigned long edits;
-  int cnt;
-};
-
-/* Does a def write its own named block parameter (lr_block_param_written)?
-   mark[id] of the parameter's node is cur * 2, plus 1 where it does, and
-   counts only while the table's version and edits are the ones it saw (ver,
-   edits: those of an int field left out, which the answer does not read).
-   Freed with the table. */
-struct NtBlockParams {
-  unsigned *mark;
-  int cap;
-  unsigned cur;
-  unsigned ver;
-  unsigned long edits;
-};
+static inline void *nt_cache_get(const NodeTable *nt, NtCacheSlot slot) {
+  return (nt && (unsigned)slot < (unsigned)NT_CACHE_COUNT) ? nt->caches[slot].ptr : NULL;
+}
+static inline void nt_cache_set(NodeTable *nt, NtCacheSlot slot, void *ptr, void (*free_fn)(void *)) {
+  if (!nt || (unsigned)slot >= (unsigned)NT_CACHE_COUNT) return;
+  if (nt->caches[slot].ptr && nt->caches[slot].ptr != ptr && nt->caches[slot].free_fn)
+    nt->caches[slot].free_fn(nt->caches[slot].ptr);
+  nt->caches[slot].ptr = ptr;
+  nt->caches[slot].free_fn = free_fn;
+}
 
 /* A scope node's `locals` split into names, kept on the table it was asked
    of: entry id holds the names of the string it was split from (src), and
@@ -551,6 +505,7 @@ static inline int nt_is_const_ref_kind(NodeKind k) {
   uint32_t t = nt_kind_traits(k);
   return (t & NTK_CONST_SLOT) != 0 && (t & NTK_READ) != 0;
 }
+int sp_is_fiber_storage_recv(const NodeTable *nt, int recv);
 static inline int nt_is_super_kind(NodeKind k) {
   return (nt_kind_traits(k) & NTK_SUPER) != 0;
 }
@@ -750,8 +705,8 @@ NodeTable *nt_new_table(void);
    bytes and a hash of the whole (the same text always the same name, two texts never one), so every C name made
    of it fits the emitters' buffers. nt_name_written answers the text written for a held name. */
 #define NT_NAME_BOUND 64
-const char *nt_name_bounded(const char *s, size_t len, size_t *olen);
-const char *nt_name_written(const char *held);
+const char *nt_name_bounded(NodeTable *nt, const char *s, size_t len, size_t *olen);
+const char *nt_name_written(const NodeTable *nt, const char *held);
 SpSymId nt_sym_intern(NodeTable *nt, const char *s, size_t len);
 SpSymId nt_sym_lookup(const NodeTable *nt, const char *s, size_t len);
 SpSymId nt_sym_find_raw(const NodeTable *nt, const char *s, size_t len);
@@ -804,6 +759,10 @@ void nt_put_content(NodeTable *nt, int id, const char *content);  /* copied */
 /* Record the source path, or the path of file id `fid` (copied). */
 void nt_put_source_file(NodeTable *nt, const char *path);
 void nt_put_file(NodeTable *nt, int fid, const char *path);
+/* Shift existing file entries at index `>= at` (and nodes' `node_file`
+   references to them) up by `count` to open `count` empty slots at `at`.
+   No-op when `at >= nt->nfiles` (subsequent `nt_put_file` calls append). */
+void nt_insert_file_slots(NodeTable *nt, int at, int count);
 
 /* Print the table in its text form (docs/internals/AST.md): the ROOT,
    SOURCE_FILE and FILE header lines, then each node's N line followed by
@@ -820,6 +779,11 @@ void nt_free(NodeTable *nt);
    Appends nodes and grows nt->count -- parallel per-node arrays must be
    resized to match afterward. */
 int nt_clone_subtree(NodeTable *nt, int root);
+/* The same for the nodes of root's own scope: a block, lambda, def or class body written under it is not copied, the
+   copy holds the written one (root itself, where it is one). */
+int nt_clone_outer(NodeTable *nt, int root);
+/* The one node, whose copy holds the children it has: for a change to a node that another parent may hold too. */
+int nt_clone_node(NodeTable *nt, int id);
 /* Does any node under `root` have kind `k`? (descends every ref and array field) */
 int nt_subtree_has_kind(const NodeTable *nt, int root, NodeKind k);
 /* Does any node under `root` have a kind in ks[0..nk)? */
@@ -871,6 +835,9 @@ void nt_origin_set(NodeTable *nt, int node, int from, char how, int a);
    The face table's rows describe positional calls, and the two halves that
    read it treat the other shapes alike. */
 int nt_call_args_plain(const NodeTable *nt, int id);
+void nt_interp_flatten(const NodeTable *nt, int id, int **out, int *n, int *cap);
+int interp_is_literal_fold(const NodeTable *nt, int id);
+int str_literal_ascii(const NodeTable *nt, int id);
 
 /* ---- synthetic node construction ----
    Append a freshly-typed node and populate its fields, for desugaring AST
@@ -891,14 +858,6 @@ void nt_node_reset(NodeTable *nt, int id, const char *type);
 void nt_node_reset_keep_loc(NodeTable *nt, int id, const char *type);
 void nt_node_set_str(NodeTable *nt, int id, const char *key, const char *val);
 void nt_node_set_name_sym(NodeTable *nt, int id, SpSymId sym);
-/* A temporary rename (an emitter re-entering under another spelling): the
-   swap sets key to a copy of val and answers the string it held, NULL when
-   the node had none, which the restore puts back. Neither, nor any other
-   edit, frees a string a caller may still hold: the replaced one is kept
-   until the table is freed (NodeTable.str_retired), so a name read before a
-   rename stays valid through it and after. */
-char *nt_node_swap_str(NodeTable *nt, int id, const char *key, const char *val);
-void nt_node_restore_str(NodeTable *nt, int id, const char *key, char *held);
 void nt_node_set_int(NodeTable *nt, int id, const char *key, long long val);
 void nt_node_set_ref(NodeTable *nt, int id, const char *key, int child);
 void nt_node_set_arr(NodeTable *nt, int id, const char *key, const int *ids, int n);
@@ -918,6 +877,13 @@ void nt_replace_child(NodeTable *nt, int parent, int old, int with);
    of two holders lets go of replace it (the last three rebuild
    it at the next ask), and the next ask frees the one replaced. */
 const int *nt_parents(NodeTable *nt);
+/* Borrow-counted parent map: pins retired par_old maps until matching
+   nt_parents_unpin so nested nt_parents calls cannot free a borrowed map. */
+const int *nt_parents_pin(const NodeTable *nt);
+void       nt_parents_unpin(const NodeTable *nt);
+/* Fresh heap copy of the maintained parent map (populating nt->par if absent
+   without freeing par_old). Caller frees the returned array. */
+int       *nt_parents_copy(const NodeTable *nt);
 /* Drop the nodes from `count` on, which nothing may hold. */
 void nt_truncate(NodeTable *nt, int count);
 /* Record target node id of a dropped constant path write (self-alias). */
@@ -954,6 +920,36 @@ void nt_sof_watch(NodeTable *nt);
 void nt_mdx_watch(NodeTable *nt);
 /* ...and for the feature-hook scan (feat_mark). */
 void nt_feat_watch(NodeTable *nt, int mark);
+/* True for `@x op= v`, `@x ||= v`, or `@x &&= v`. */
+static inline int nt_is_ivar_compound_write(NodeKind k) {
+  return k == NK_InstanceVariableOperatorWriteNode ||
+         k == NK_InstanceVariableOrWriteNode ||
+         k == NK_InstanceVariableAndWriteNode;
+}
+/* Is node `id` attached to a live program root (not in a detached clone or
+   discarded branch)? */
+static inline int nt_in_program_tree(const NodeTable *nt, const int *par, int id) {
+  if (id < 0 || !par) return 0;
+  int q = id;
+  while (par[q] >= 0) q = par[q];
+  return nt_kind(nt, q) == NK_ProgramNode;
+}
+/* Splice `ins[0..nins)` into array field `key` of node `id`, replacing `del`
+   elements starting at `pos` (`pos < 0` or `pos > len` appends at the end).
+   Uses a stack buffer for <= 64 elements to avoid transient heap allocations. */
+void nt_arr_splice(NodeTable *nt, int id, const char *key, int pos, int del, const int *ins, int nins);
+/* Replace element `pos` of array field `key` on node `id` (no-op if out of bounds). */
+void nt_arr_replace(NodeTable *nt, int id, const char *key, int pos, int elem);
+static inline void nt_arr_prepend(NodeTable *nt, int id, const char *key, int elem) {
+  nt_arr_splice(nt, id, key, 0, 0, &elem, 1);
+}
+static inline void nt_arr_append(NodeTable *nt, int id, const char *key, int elem) {
+  nt_arr_splice(nt, id, key, -1, 0, &elem, 1);
+}
+/* Insert `elem` at `pos` (`pos < 0` is a no-op; `pos > len` appends). */
+static inline void nt_arr_insert(NodeTable *nt, int id, const char *key, int pos, int elem) {
+  if (pos >= 0) nt_arr_splice(nt, id, key, pos, 0, &elem, 1);
+}
 /* Start watching the nodes below the count for the load record (elab_mark). */
 void nt_elab_watch(NodeTable *nt);
 /* Reset elab_low_edit after an incremental lr_points_extend. */
@@ -968,18 +964,10 @@ void nt_elab_ext_watch(NodeTable *nt);
 int  nt_new_const_path(NodeTable *nt, int like, const char *name, int parent);
 /* ...and a new ConstantReadNode `name`, on the same terms. */
 int  nt_new_const_read(NodeTable *nt, const char *name);
-/* The table's version when an index was built, with its rename count.
-   nt_stamp_holds answers whether every version bump since was, with renames,
-   a call's name swapped or restored: an index that reads no call's name (or
-   no affected name, nt_renames_spare) is then still the index of the table. */
-typedef struct { unsigned version, renames; } NtStamp;
+/* The table's version when an index was built. */
+typedef struct { unsigned version; } NtStamp;
 NtStamp nt_stamp(const NodeTable *nt);
-int  nt_stamp_holds(const NodeTable *nt, NtStamp s, int renames);
-/* nt_stamp_holds with renames, where each rename since also replaced and
-   set names `reads` answers 0 for: an index that reads a call's name only
-   through `reads` is then still the index of the table. 0 as well when the
-   renames since outran the log. */
-int  nt_renames_spare(const NodeTable *nt, NtStamp s, int (*reads)(const char *name));
+int  nt_stamp_holds(const NodeTable *nt, NtStamp s);
 
 /* Accessors. id must be in [0, nt->count). Out-of-range ids return the
    given defaults so callers can walk freely without bounds checks. */
@@ -1021,17 +1009,12 @@ static inline const char *nt_type(const NodeTable *nt, int id) {
 #define NT_CF_STANDS_WRITTEN  (1u << 11)
 #define NT_CF_ALIAS_FORWARDER (1u << 12)
 #define NT_CF_IMPLICIT_IT     (1u << 13)
-#define NT_CF_COUNT           14
 #define NT_CF_VIS_ENFORCE     (1u << 14)
 #define NT_CF_SEND_BLIND      (1u << 15)
+#define NT_CF_COUNT           16
 extern const char *const NT_CFLAG_KEYS[NT_CF_COUNT];
 static inline unsigned short nt_cflags(const NodeTable *nt, int id) {
   return (id >= 0 && id < nt->count) ? nt->nodes[id].cflags : 0;
-}
-NT_INLINE unsigned short nt_str_cflag(const char *key) {
-  if (nt_key_eq(key, "vis_enforce")) return NT_CF_VIS_ENFORCE;
-  if (nt_key_eq(key, "send_blind")) return NT_CF_SEND_BLIND;
-  return 0;
 }
 NT_INLINE int nt_is_name_key(const char *key) {
   return nt_key_eq(key, "name");
@@ -1049,8 +1032,6 @@ NT_INLINE const char *nt_str(const NodeTable *nt, int id, const char *key) {
     SpSymId sid = nd->name_sym;
     return sid ? nt->sym_cstr[sid] : NULL;
   }
-  unsigned short cf = nt_str_cflag(key);
-  if (cf && !(nd->cflags & cf)) return NULL;
   return nd->ns ? nt_str_cold(nd, key, sp_field_disc(key)) : NULL;
 }
 /* Overwrite an existing string field's value (no-op if the key is absent).
@@ -1068,8 +1049,6 @@ NT_INLINE size_t nt_str_len(const NodeTable *nt, int id, const char *key) {
     SpSymId sid = nd->name_sym;
     return sid ? nt->sym_len[sid] : 0;
   }
-  unsigned short cf = nt_str_cflag(key);
-  if (cf && !(nd->cflags & cf)) return 0;
   return nd->ns ? nt_str_len_cold(nd, key, sp_field_disc(key)) : 0;
 }
 /* Whether the string field `key` is `lit` over its whole stored length: a
@@ -1103,6 +1082,8 @@ NT_INLINE int nt_cflag_slot(const char *key) {
   if (nt_key_eq(key, "stands_written")) return 11;
   if (nt_key_eq(key, "alias_forwarder")) return 12;
   if (nt_key_eq(key, "implicit_it")) return 13;
+  if (nt_key_eq(key, "vis_enforce")) return 14;
+  if (nt_key_eq(key, "send_blind")) return 15;
   return -1;
 }
 NT_COLD long long nt_int_cold(const SpNode *nd, const char *key, unsigned d, long long dflt) {
@@ -1160,6 +1141,18 @@ static inline int nt_param_repeated(const NodeTable *nt, int id) {
 #define NT_RE_ASCII_8BIT 128       /* PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT */
 #define NT_RE_WINDOWS_31J 256      /* PM_REGULAR_EXPRESSION_FLAGS_WINDOWS_31J */
 #define NT_RE_UTF_8 512            /* PM_REGULAR_EXPRESSION_FLAGS_UTF_8 */
+/* Map NT_RE_* Prism option flags to the regexp engine's bitmask. */
+static inline int nt_regexp_engine_flags(int pf) {
+  int f = 0;
+  if (pf & NT_RE_IGNORE_CASE) f |= 1;
+  if (pf & NT_RE_EXTENDED) f |= 8;
+  if (pf & NT_RE_MULTI_LINE) f |= 6;
+  if (pf & NT_RE_UTF_8) f |= 16;
+  if (pf & NT_RE_EUC_JP) f |= 16 | 64;
+  if (pf & NT_RE_WINDOWS_31J) f |= 16 | 128;
+  if (pf & NT_RE_ASCII_8BIT) f |= 32;
+  return f;
+}
 /* A range literal that excludes its end (`a...b`). */
 static inline int nt_range_excl(const NodeTable *nt, int id) {
   return nt_kind(nt, id) == NK_RangeNode && (nt_int(nt, id, "flags", 0) & NT_RANGE_EXCLUDE_END) != 0;
@@ -1223,6 +1216,27 @@ static inline int nt_ignore_visibility(const NodeTable *nt, int id) {
 static inline void nt_set_ignore_visibility(NodeTable *nt, int id, int on) {
   nt_node_set_int(nt, id, "ignore_visibility", on ? 1 : 0);
 }
+/* Visibility-enforcing rewrite (e.g., `recv.public_send(:m)`): enforces
+   public visibility even on implicit/explicit `self`. */
+static inline int nt_vis_enforce(const NodeTable *nt, int id) {
+  return nt_int(nt, id, "vis_enforce", 0) != 0;
+}
+static inline void nt_set_vis_enforce(NodeTable *nt, int id, int on) {
+  if (on || nt_vis_enforce(nt, id)) nt_node_set_int(nt, id, "vis_enforce", on ? 1 : 0);
+}
+/* Visibility-bypassing rewrite (e.g., `recv.send(:m)`): reaches private
+   methods on explicit receivers and routes through send-blind dispatch. */
+static inline int nt_send_blind(const NodeTable *nt, int id) {
+  return nt_int(nt, id, "send_blind", 0) != 0;
+}
+/* Any of the marks of `mask` (NT_CF_SEND_BLIND, NT_CF_VIS_ENFORCE), read in one
+   step: for the paths that ask it of every value or call. */
+static inline int nt_send_marks(const NodeTable *nt, int id, unsigned mask) {
+  return id >= 0 && id < nt->count && (nt->nodes[id].cflags & mask) != 0;
+}
+static inline void nt_set_send_blind(NodeTable *nt, int id, int on) {
+  if (on || nt_send_blind(nt, id)) nt_node_set_int(nt, id, "send_blind", on ? 1 : 0);
+}
 /* A synthesized implicit-self call spells its receiver explicitly while
    retaining the private-call permission of the receiverless form. An
    explicit denial from a public_send rewrite stays denied. The call is
@@ -1267,6 +1281,53 @@ static inline void nt_set_attr_write(NodeTable *nt, int id, int on) {
 #define NT_PF_DIR_AREF            (UINT64_C(1) << 13)  /* a Dir.glob call written as Dir[] */
 #define NT_PF_YIELDER_WAIT        (UINT64_C(1) << 14)  /* recheck << after constructor registration */
 #define NT_PF_TO_H_PAIRS          (UINT64_C(1) << 15)  /* a to_h lowered from a Hash's, a Range's or an Enumerator's block form */
+#define NT_PF_PUBLIC_CAPTURE      (UINT64_C(1) << 16)
+#define NT_PF_RT_PROBE            (UINT64_C(1) << 17)
+#define NT_PF_MM_SPLIT            (UINT64_C(1) << 18)
+#define NT_PF_COND_LONE_DISP      (UINT64_C(1) << 19)
+#define NT_PF_IE_SELF             (UINT64_C(1) << 20)
+#define NT_PF_DISP_MADE           (UINT64_C(1) << 21)
+#define NT_PF_MIXIN_BY_RECORD     (UINT64_C(1) << 22)
+#define NT_PF_COND_DISPATCH       (UINT64_C(1) << 23)
+#define NT_PF_ENUM_SUPER          (UINT64_C(1) << 24)
+#define NT_PF_COND_ARM            (UINT64_C(1) << 25)
+#define NT_PF_STP_ARITY           (UINT64_C(1) << 26)
+#define NT_PF_IE_USITE            (UINT64_C(1) << 27)
+#define NT_PF_RSELF_VCALL         (UINT64_C(1) << 28)
+#define NT_PF_COND_LONE           (UINT64_C(1) << 29)
+#define NT_PF_SYM_PROC_BLOCK      (UINT64_C(1) << 30)
+#define NT_PF_BAM_ACCESSOR        (UINT64_C(1) << 31)
+#define NT_PF_FWD_YIELD            (UINT64_C(1) << 32)
+#define NT_PF_CMX_BI               (UINT64_C(1) << 33)
+#define NT_PF_NIL_SPLIT_KEPT       (UINT64_C(1) << 34)
+#define NT_PF_IMPLIED_CONV         (UINT64_C(1) << 35)
+#define NT_PF_BODY_MIXIN_DECLINED  (UINT64_C(1) << 36)
+#define NT_PF_ENUM_OWN_DEF         (UINT64_C(1) << 37)
+#define NT_PF_RSELF_MAKER          (UINT64_C(1) << 38)
+#define NT_PF_BX_OPAQUE            (UINT64_C(1) << 39)
+#define NT_PF_ALIAS_RECV           (UINT64_C(1) << 40)
+#define NT_PF_KERNEL_MOD_CALL      (UINT64_C(1) << 41)
+#define NT_PF_DSEND_MM             (UINT64_C(1) << 42)
+#define NT_PF_BLOCK_MADE_BODY      (UINT64_C(1) << 43)
+#define NT_PF_COND_RAISE_ELS       (UINT64_C(1) << 44)
+#define NT_PF_ENUM_STREAM_SPLIT    (UINT64_C(1) << 45)
+#define NT_PF_COND_DEF_REFL        (UINT64_C(1) << 46)
+#define NT_PF_SELF_REBOUND         (UINT64_C(1) << 47)
+#define NT_PF_ATTR_NAME            (UINT64_C(1) << 48)
+#define NT_PF_ATTR_SPLAT           (UINT64_C(1) << 49)
+#define NT_PF_DYN_CBT              (UINT64_C(1) << 50)
+#define NT_PF_CLASS_TEST           (UINT64_C(1) << 51)
+#define NT_PF_BS_LOWERED           (UINT64_C(1) << 52)
+#define NT_PF_BODY_EXTEND_DECLINED (UINT64_C(1) << 53)
+#define NT_PF_MM_SUPER_RAISE       (UINT64_C(1) << 54)
+#define NT_PF_OSTRUCT_KEPT         (UINT64_C(1) << 55)
+#define NT_PF_RTM_OR               (UINT64_C(1) << 56)
+#define NT_PF_DTB_INNER            (UINT64_C(1) << 57)
+#define NT_PF_ENV_KEY              (UINT64_C(1) << 58)
+#define NT_PF_DYN_SEND_COMPLETE    (UINT64_C(1) << 59)
+#define NT_PF_DISP_RECV_DESC       (UINT64_C(1) << 60)
+#define NT_PF_RAISE_EXC_CALL       (UINT64_C(1) << 61)
+#define NT_PF_FWD_NIL_TESTED       (UINT64_C(1) << 62)
 void nt_pass_flag_set(NodeTable *nt, int id, uint64_t flag);
 void nt_pass_flag_clear(NodeTable *nt, int id, uint64_t flag);
 /* Gives dst every pass flag src has, for a copy made field by field. */
@@ -1295,7 +1356,7 @@ static inline void nt_mark_builtin_call(NodeTable *nt, int id) {
    self leaves it, and `def warn(m) = Kernel.warn(m)` did not call itself). */
 static inline void nt_set_kernel_fn_call(NodeTable *nt, int id) {
   nt_node_set_ref(nt, id, "receiver", -1);
-  nt_node_set_int(nt, id, "kernel_mod_call", 1);
+  nt_pass_flag_set(nt, id, NT_PF_KERNEL_MOD_CALL);
   nt_node_set_int(nt, id, "kernel_recv", 1);
   nt_mark_builtin_call(nt, id);
 }
@@ -1392,6 +1453,10 @@ NT_INLINE const int *nt_arr(const NodeTable *nt, int id, const char *key, int *o
 static inline const int *nt_call_args(const NodeTable *nt, int id, int *out_n) {
   return nt_arr(nt, nt_ref(nt, id, "arguments"), "arguments", out_n);
 }
+static inline const int *call_args(const NodeTable *nt, int id, int *argc) {
+  return nt_call_args(nt, id, argc);
+}
+void const_path_written(const NodeTable *nt, int id, char *out, size_t cap);
 /* The jump (nt_is_jump) that ends the body of the literal block `blk`, or -1:
    a block ending so never hands its call a value of the body's own. */
 static inline int nt_block_tail_jump(const NodeTable *nt, int blk) {
@@ -1570,6 +1635,16 @@ static inline int nt_argv_has_forwarding(const NodeTable *nt, const int *argv, i
 static inline int nt_argv_kwh(const NodeTable *nt, const int *argv, int argc) {
   return argv && argc > 0 && nt_kind(nt, argv[argc - 1]) == NK_KeywordHashNode ? argv[argc - 1] : -1;
 }
+/* Value node for keyword `kname` inside a KeywordHashNode, the last when the
+   key is written twice, or -1. */
+int kwh_lookup(const NodeTable *nt, int kwh, const char *kname);
+/* 1 when MatchData#named_captures(kwh) asks for String keys (literal false or
+   nil symbolize_names: with no later `**` splat). */
+int kwh_named_captures_string_keys(const NodeTable *nt, int kwh);
+/* 1 when `kwh` is a KeywordHashNode made solely of `**` spreads (`m(**a)`). */
+int kwh_only_spreads(const NodeTable *nt, int kwh);
+/* 1 when the subtree rooted at `id` reads a local variable named `name`. */
+int subtree_reads_local(const NodeTable *nt, int id, const char *name);
 /* Is the argument list exactly `(...)`? */
 static inline int nt_argv_only_forwarding(const NodeTable *nt, const int *argv, int argc) {
   return argv && argc == 1 && nt_kind(nt, argv[0]) == NK_ForwardingArgumentsNode;
@@ -1621,6 +1696,12 @@ static inline int nt_call_block_arg(const NodeTable *nt, int call) {
 static inline int nt_call_has_block_arg(const NodeTable *nt, int call) {
   return nt_call_block_arg(nt, call) >= 0;
 }
+/* Is the Symbol key of element `at` of the n keyword elements `els` given
+   again by a later one? (the last one stands) */
+int kw_key_again(const NodeTable *nt, const int *els, int at, int n);
+/* Does statement list `stmts` read local `nm` before unconditionally writing
+   it (1), unconditionally write it first (0), or neither (-1)? */
+int stmts_read_local_first(const NodeTable *nt, int stmts, const char *nm);
 /* The expression inside a run of parentheses that each hold exactly one
    statement: `((x))` is x. It answers the syntactic question, "is this one
    wrapped expression, and which?", so parentheses holding anything else
@@ -1722,8 +1803,32 @@ int        nt_nodes_equal(const NodeTable *nt, int a, int b);
 
 /* Generic child iteration (for structural walks that don't know field
    names). Ref fields and array-field elements are the node's children. */
-int        nt_num_refs(const NodeTable *nt, int id);
-int        nt_ref_at(const NodeTable *nt, int id, int i);   /* ref value, may be -1 */
+static inline int nt_node_ref_count(const SpNode *nd) {
+  return __builtin_popcount((unsigned)nd->rmask) + (int)nd->nr;
+}
+/* Locate the i-th ref in exact insertion order: returns hot slot 0..NT_HREF_COUNT-1
+   or -(cold_idx + 1) for nd->r[cold_idx]. */
+static inline int nt_node_ref_locate(const SpNode *nd, int i) {
+  int hbefore = 0;
+  for (unsigned m = nd->rmask; m; m &= m - 1) {
+    int k = __builtin_ctz(m);
+    int p = nd->hpos[k];
+    if (p == i) return k;
+    if (p < i) hbefore++;
+  }
+  return -(i - hbefore + 1);
+}
+static inline int nt_num_refs(const NodeTable *nt, int id) {
+  if (id < 0 || id >= nt->count) return 0;
+  return nt_node_ref_count(&nt->nodes[id]);
+}
+static inline int nt_ref_at(const NodeTable *nt, int id, int i) {
+  if (id < 0 || id >= nt->count || i < 0) return -1;
+  const SpNode *nd = &nt->nodes[id];
+  if (i >= nt_node_ref_count(nd)) return -1;
+  int loc = nt_node_ref_locate(nd, i);
+  return loc >= 0 ? nd->href[loc] : nd->r[-loc - 1].ref;
+}
 const char *nt_ref_key_at(const NodeTable *nt, int id, int i);
 void       nt_set_ref_at(NodeTable *nt, int id, int i, int child);
 void       nt_copy_refs(NodeTable *nt, int dst_id, int src_id);
@@ -1922,6 +2027,13 @@ void nt_decl_in(NodeTable *nt, int id, int scope);
    each takes the name the program wrote (nt_wname) and `to` as its decl. */
 void nt_rekey_scope(NodeTable *nt, int id, int from, int to);
 
+/* Is e the read of the temp a boxed `&x`'s conversion is held in ahead of its call (`__tpconv_`): a Proc, or nil for a
+   nil x, which nothing converts again? */
+static inline int nt_held_block_conv(const NodeTable *nt, int e) {
+  const char *n = nt_kind(nt, e) == NK_LocalVariableReadNode ? nt_str(nt, e, "name") : NULL;
+  return n && strncmp(n, "__tpconv_", 9) == 0;
+}
+
 /* The name a class or module header's constant path is keyed by: the one
    elab_prov_apply gave a colliding header ("qc_name"), else the one the
    program wrote. */
@@ -1942,4 +2054,6 @@ extern int sp_builtin_enum_names_n;
 int sp_builtin_extra_names_n(int idx);
 int sp_builtin_extra_name_index(int idx, const char *name);
 NodeTable *sp_parse_file(const char *source_file, const char *argv0);
+int sp_splice_lazy_boot(NodeTable *nt, const char *argv0);
+int sp_path_lookup(const char *name, char *out, size_t outsz);
 #endif

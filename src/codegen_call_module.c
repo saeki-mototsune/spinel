@@ -178,6 +178,7 @@ static int emit_mod_simple_arm(Compiler *c, const ModArm *arm, const int *argv, 
    resolved, so a grouped filename is opened once and the slots share one
    file offset. */
 static void emit_spawn_fd_options(Buf *b, int tkv, int tfd, int tth, int topts, int town) {
+  buf_puts(b, " sp_command_ask(); ");
   for (int i = 0; i < 3; i++) {
     buf_printf(b,
       "{ sp_RbVal _t%d; sp_bool _t%d; int _prior; sp_RbVal _o = _t%d; int *_ow = _t%d; "
@@ -1709,13 +1710,6 @@ int emit_io_select(Compiler *c, int argc, const int *argv, Buf *b) {
   buf_printf(b, "sp_io_select(_t%d, _t%d, _t%d, _t%d); })", arrays[0], arrays[1], arrays[2], timeout);
   return 1;
 }
-/* May a Math argument be a Bignum at run time? An Integer slot, a Float and
-   a Rational convert to a double in range; a Bignum or a boxed value may be
-   past it. */
-static int math_arg_may_be_big(Compiler *c, int node) {
-  Repr r = repr_of(c, node);
-  return r.big || r.as_ty == TY_POLY;
-}
 
 static int emit_encoding_cmethod_arms(Compiler *c, const NodeTable *nt, const char *name,
                                       int argc, const int *argv, Buf *b) {
@@ -1998,7 +1992,7 @@ static int emit_integer_cmethod_arms(Compiler *c, int id, const NodeTable *nt, c
 }
 
 static int emit_marshal_cmethod_arms(Compiler *c, const NodeTable *nt, const char *name,
-                                     int argc, const int *argv, Buf *b) {
+                                     int argc, const int *argv, int dump_limit, Buf *b) {
   enum { MAROP_DUMP2 = MOD_OP_BASE, MAROP_LOAD };
   static const ModArm k_marshal_arms[] = {
     {"dump", MOD_BOXED1,  1, 1, "sp_marshal_dump", 0},
@@ -2010,6 +2004,13 @@ static int emit_marshal_cmethod_arms(Compiler *c, const NodeTable *nt, const cha
   if (emit_mod_simple_arm(c, arm, argv, b)) return 1;
   switch (arm->op) {
   case MAROP_DUMP2:
+    /* (desugar_marshal_dump_to's call of a depth limit) */
+    if (dump_limit) {
+      buf_puts(b, "({ ");
+      int to = hold_operand(c, argv[0], TY_POLY, 1, ++g_tmp, 1, " ", b);
+      buf_printf(b, "sp_marshal_dump_limit(_t%d, ", to); emit_boxed(c, argv[1], b); buf_puts(b, "); })");
+      return 1;
+    }
     /* Marshal.dump(obj, io): evaluate obj before io in Ruby order, GC-rooting both
        across sp_marshal_dump (which allocates and may run user _dump/marshal_dump). */
     if (repr_as_ty(c, argv[1]) == TY_IO) {
@@ -2134,11 +2135,13 @@ static int emit_math_cmethod_arms(Compiler *c, int id, const char *name,
       return 1;
     }
     case MOP_LOG2: {
+      CplanMathCall mc;
+      if (!cplan_math_op(c, name, argc, argv, &mc)) return 0;
       int t0 = ++g_tmp, t1 = ++g_tmp;
       int ts[2] = { t0, t1 };
-      if (math_arg_may_be_big(c, argv[0]) || math_arg_may_be_big(c, argv[1])) {
+      if (mc.poly_big_log) {
         for (int i = 0; i < 2; i++) ts[i] = hold_operand_pre(c, argv[i], TY_POLY, 1, ts[i], 1);
-        buf_printf(b, "sp_poly_math_log_base(_t%d, _t%d)", ts[0], ts[1]);
+        buf_printf(b, "%s(_t%d, _t%d)", mc.poly_c_fn, ts[0], ts[1]);
         return 1;
       }
       for (int i = 0; i < 2; i++) {
@@ -2147,7 +2150,7 @@ static int emit_math_cmethod_arms(Compiler *c, int id, const char *name,
         buf_printf(g_pre, "sp_float _t%d = %s;\n", ts[i], ai.p ? ai.p : "0");
         free(ai.p);
       }
-      buf_printf(b, "%s(_t%d, _t%d)", bop_math_c_fn(BMATH_LOG_BASE), ts[0], ts[1]);
+      buf_printf(b, "%s(_t%d, _t%d)", mc.c_fn, ts[0], ts[1]);
       return 1;
     }
     case MOP_LDEXP:
@@ -2165,16 +2168,18 @@ static int emit_math_cmethod_arms(Compiler *c, int id, const char *name,
     default: break;
     }
   }
-  BopMathOp mop = bop_math_lookup(name, argc);
-  const char *mfn = mop != BMATH_NONE ? bop_math_c_fn(mop) : NULL;
-  if ((mop == BMATH_LOG || mop == BMATH_LOG2 || mop == BMATH_LOG10) && math_arg_may_be_big(c, argv[0])) {
-    buf_printf(b, "sp_poly_math_%s(", name); emit_boxed(c, argv[0], b); buf_puts(b, ")");
-    return 1;
-  }
-  if (mfn) {
-    buf_printf(b, "%s(", mfn);
+  CplanMathCall mc;
+  if (cplan_math_op(c, name, argc, argv, &mc)) {
+    if (mc.poly_big_log) {
+      buf_printf(b, "%s(", mc.poly_c_fn);
+      emit_boxed(c, argv[0], b);
+      if (mc.argc == 2) { buf_puts(b, ", "); emit_boxed(c, argv[1], b); }
+      buf_puts(b, ")");
+      return 1;
+    }
+    buf_printf(b, "%s(", mc.c_fn);
     emit_math_arg(c, argv[0], b);
-    if (argc == 2) { buf_puts(b, ", "); emit_math_arg(c, argv[1], b); }
+    if (mc.argc == 2) { buf_puts(b, ", "); emit_math_arg(c, argv[1], b); }
     buf_puts(b, ")");
     return 1;
   }
@@ -2212,7 +2217,7 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
   case CORE_GC:       if (emit_gc_cmethod_arms(c, nt, name, argc, argv, b)) return 1; break;
   case CORE_PROCESS:  if (emit_process_mod_arms(c, id, nt, name, argc, argv, b)) return 1; break;
   case CORE_INTEGER:  if (emit_integer_cmethod_arms(c, id, nt, name, argc, argv, b)) return 1; break;
-  case CORE_MARSHAL:  if (emit_marshal_cmethod_arms(c, nt, name, argc, argv, b)) return 1; break;
+  case CORE_MARSHAL:  if (emit_marshal_cmethod_arms(c, nt, name, argc, argv, (int)nt_int(nt, id, "dump_limit", 0), b)) return 1; break;
   case CORE_WARNING:  if (emit_warning_cmethod_arms(c, nt, name, argc, argv, b)) return 1; break;
   case CORE_MATH:     if (emit_math_cmethod_arms(c, id, name, argc, argv, b)) return 1; break;
   case CORE_DIR:
@@ -2447,6 +2452,16 @@ static int emit_addrinfo_cmethod(Compiler *c, const char *name, int argc, const 
   if (!arm) return 0;
   switch (arm->op) {
   case AIOP_TCP_UDP:
+    /* (a port that is no Integer: a service's name, digits or nil. The host's bytes are read after the port's
+       expression, which may change the String) */
+    if (repr_as_ty(c, argv[1]) != TY_INT || nt_kind(c->nt, argv[1]) != NK_IntegerNode) {
+      int th = ++g_tmp, tp = ++g_tmp;
+      buf_puts(b, "({ ");
+      emit_root_boxed_node(c, argv[0], th, " ", b);
+      emit_root_boxed_node(c, argv[1], tp, " ", b);
+      buf_printf(b, "sp_addrinfo_resolve_port(sp_poly_arg_str_chk(_t%d), _t%d, sp_sock_const(\"%s\")); })", th, tp, arm->fn);
+      return 1;
+    }
     buf_puts(b, "sp_addrinfo_resolve("); emit_str_expr(c, argv[0], b); buf_puts(b, ", ");
     emit_int_expr(c, argv[1], b);
     buf_printf(b, ", sp_sock_const(\"%s\"))", arm->fn);
@@ -2946,7 +2961,7 @@ int emit_call_enum_random_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
       const char *view = nt_str(nt, id, "enum_yield_view");
       if (view) {
         buf_puts(b, "sp_Enumerator_to_a_yielded("); emit_expr(c, recv, b);
-        buf_printf(b, ", %d)", sp_streq(view, "args")); return 1;
+        buf_printf(b, ", %d)", !sp_streq(view, "first")); return 1;
       }
       buf_puts(b, "sp_Enumerator_to_a("); emit_expr(c, recv, b); buf_puts(b, ")"); return 1;
     }
@@ -3044,6 +3059,7 @@ int emit_call_enum_random_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
   if (ercore == CORE_ENUMERATOR && sp_streq(name, "product")) {
     int tf = ++g_tmp;
     buf_puts(b, "({ "); emit_root_new(b, "sp_PolyArray", tf, "");
+    if (an_user_defines_method(c, "each_entry")) buf_puts(b, " sp_product_own_entry = 1;");
     for (int i = 0; i < argc; i++) {
       if (nt_kind(nt, argv[i]) == NK_KeywordHashNode) {
         buf_puts(b, " sp_enum_product_kw_check("); emit_boxed(c, argv[i], b); buf_puts(b, ");");
@@ -3072,7 +3088,7 @@ int emit_call_enum_random_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
   if (recv >= 0 && repr_as_ty(c, recv) == TY_RANDOM) {
     /* state is private: a send reaches it, an explicit receiver's call
        raises CRuby's NoMethodError, after the receiver is read */
-    if (sp_streq(name, "state") && argc == 0 && !nt_str(nt, id, "send_blind") && nt_kind(nt, recv) != NK_SelfNode) {
+    if (sp_streq(name, "state") && argc == 0 && !nt_send_blind(nt, id) && nt_kind(nt, recv) != NK_SelfNode) {
       int tv = ++g_tmp;
       buf_printf(b, "({ sp_Random *_t%d = ", tv); emit_expr(c, recv, b);
       buf_printf(b, "; (void)_t%d; sp_raise_nomethod(\"private method 'state' called for an instance of Random\"); (sp_int)0; })", tv);

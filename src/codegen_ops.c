@@ -530,7 +530,7 @@ static TyKind bop_seed_ntype(const void *ud, int i) {
                  (a yield's value, read per call site), and inference keeps
                  the last copy's answer */
 static void plan_check_observe(Compiler *c, int id, TyKind rt, const BuiltinOp *op) {
-  if (view_depth() > 0 || id < 0 || id >= c->node_cap) return;
+  if (view_depth() > 0 || !comp_node_plain(c, id) || id < 0 || id >= c->node_cap) return;
   const BuiltinOp *inf = c->bop_inf[id];
   /* A call on a yield's value is emitted once per site of the yield, its
      receiver typed per site, and inference keeps the last site's row (or
@@ -887,6 +887,7 @@ static int emit_builtin_op_ex(Compiler *c, int id, int recv, TyKind rt, const ch
 
 /* See codegen_internal.h. */
 int emit_kernel_fn(Compiler *c, int id, int recv, const char *name, int stage, Buf *b) {
+  if (sn_guard_pending(c, id)) return 0;
   int argc;
   call_args(c->nt, id, &argc);
   const BuiltinOp *op = bop_kernel_fn(name, argc, nt_ref(c->nt, id, "block") >= 0, stage);

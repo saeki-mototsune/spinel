@@ -374,8 +374,7 @@ int new_sets_ivar(Compiler *c, int k, const char *ivn) {
   NF f;
   memset(&f, 0, sizeof f);
   f.c = c; f.nt = c->nt; f.rj = elab_return_jumps(c); f.leaf = k;
-  int mi = call_target(c, -1, k, "initialize", 0, NULL);
-  return mi >= 0 && c->scopes[mi].body >= 0 && nf_ivar_def_list(&f, c->scopes[mi].body, ivn, mi, 0);
+  return nf_init_sets(&f, k, ivn);
 }
 
 /* A write of ivar `ivn` into an instance of class k may store nil: a write
@@ -1092,7 +1091,7 @@ static int nf_unwrap_lowered_enum_call(const NodeTable *nt, int id, const char *
                                        int *recv_out, int *argc_out, char *name_buf, size_t buf_sz);
 
 /* an Array whose elements are pointers, NULL for nil (an Integer or Float
-   Array holds the sentinel instead: analyze.c's nullable_int_elem) */
+   Array holds the sentinel instead: analyze_nullable.c's nullable_int_elem) */
 static int nf_elem_tracked(TyKind t) {
   return (ty_is_array(t) || ty_is_obj_array(t)) && nil_fact_tracked(ty_array_elem(t));
 }
@@ -1891,7 +1890,7 @@ static void nf_bind_params(NF *f, int id, int mi, const int *av, int an) {
        argument's Array */
     if (nf_elem_tracked(p->type) || p->type == TY_POLY) {
       int a = from == ARG_NODE ? layout_plain_arg(c, m, av, &L, k) : from == ARG_DEFAULT ? dflt
-              : from == ARG_BY_NAME ? ie_kwhash_value(c, kwh, lv_wname(p)) : -1;
+              : from == ARG_BY_NAME ? ie_kwhash_value(c, kwh, lv_wname(c->nt, p)) : -1;
       if (a >= 0 && p->type != TY_POLY && !(p->obj_elem_may_nil & NF_EL_HOLDS) && nf_elem(f, a, 0))
         nf_elem_add(f, &p->obj_elem_may_nil, NF_EL_HOLDS);
       if (a >= 0 && (p->obj_elem_may_nil & NF_EL_STORED)) nf_elem_mark_back(f, a, 0);
@@ -1904,7 +1903,7 @@ static void nf_bind_params(NF *f, int id, int mi, const int *av, int an) {
     }
     else if (from == ARG_DEFAULT) why = dflt >= 0 ? nf_expr(f, dflt) : NFW_OPAQUE;
     else if (from == ARG_BY_NAME) {
-      int a = ie_kwhash_value(c, kwh, lv_wname(p));
+      int a = ie_kwhash_value(c, kwh, lv_wname(c->nt, p));
       why = a >= 0 ? nf_expr(f, a) : dflt >= 0 ? nf_expr(f, dflt) : NFW_OPAQUE;
     }
     else if (from == ARG_REST) continue;   /* the rest Array the layout gathers is never nil */
@@ -2470,7 +2469,7 @@ void an_nil_facts(Compiler *c) {
     m->ret_obj_may_nil = 0;
     int unseen = mi > 0 && m->def_node >= 0 && nf_unseen_callers(&f, m);
     /* a block from a caller not seen: a dynamic call, a proc-form clone's */
-    if (unseen || m->is_proc_form || m->is_lowered_yield) nf_set(&f, &f.yield_nil[mi], NFW_CALLER);
+    if (unseen || scope_yields_by_proc(m)) nf_set(&f, &f.yield_nil[mi], NFW_CALLER);
     for (int k = 0; k < m->nlocals; k++) m->locals[k].obj_may_nil = m->locals[k].obj_elem_may_nil = 0;
     for (int k = 0; k < m->nlocals; k++) {
       LocalVar *lv = &m->locals[k];
