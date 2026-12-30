@@ -1,0 +1,1 @@
+Compile the default signal handler and the root-marking hook's body once in the runtime
