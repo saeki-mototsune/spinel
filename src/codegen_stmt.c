@@ -5025,6 +5025,18 @@ static void emit_pm_eq(Compiler *c, int t, TyKind pt, int valnode, Buf *b) {
 
 static int emit_pm_subcond_expr(Compiler *c, PmCx *px, int spat, const char *elem, Buf *b);
 
+static void emit_pm_keys_raise(const char *msg, Buf *b);
+/* Arms for the classes below Array or Hash that undefine the protocol's method
+   `name`: an object boxed in _t answers nil there, which no pattern of the
+   kind matches. */
+static void emit_pm_undef_arms(Compiler *c, const char *name, int t, Buf *b) {
+  for (int k = 0; k < c->nclasses; k++) {
+    CplanCells live;
+    if (c->classes[k].ary_root <= 0 || !c->classes[k].instantiated ||
+        !cplan_undefined(c, k, 0, name) || cplan_conv_live_cells(c, k, name, &live)) continue;
+    buf_printf(b, "if (sp_bsub_cls_of(_t%d) == %d) _t%d = sp_box_nil(); else ", t, k, t);
+  }
+}
 /* The boxed value `v` as array pattern pat reads it: a user object (a Struct,
    a Data, a class with its own #deconstruct) as what its #deconstruct
    answers, a MatchData as its captures (a no-match one is nil, and no array),
@@ -5042,11 +5054,15 @@ static void pm_deconstructed(Compiler *c, int pat, const char *v, int may_md, Bu
   int *ks = sp_xmalloc(sizeof(int) * (size_t)(c->nclasses + 1)), *mis = sp_xmalloc(sizeof(int) * (size_t)(c->nclasses + 1));
   int n = cplan_boxed_implied_arms(c, pat, NTI_MATCHED, "deconstruct", ks, mis, c->nclasses + 1);
   char tv[24]; snprintf(tv, sizeof tv, "_t%d", t);
+  emit_pm_undef_arms(c, "deconstruct", t, b);
   for (int i = 0; i < n; i++) {
     const ClassInfo *k = &c->classes[ks[i]];
+    /* (one that needs an argument raises, as the typed call of it does) */
+    char msg[512];
+    int bad = k->ary_root > 0 && arity_count_error(c, &c->scopes[mis[i]], 0, msg, sizeof msg);
     /* (a version that yields runs its proc-form clone with no block, scope_unspliced_fn) */
     int fn = scope_unspliced_fn(c, mis[i]);
-    if (!k->instantiated || k->is_native_class || fn < 0 || !comp_deconstruct_callable(c, fn)) continue;
+    if (!k->instantiated || k->is_native_class || (!bad && (fn < 0 || !comp_deconstruct_callable(c, fn)))) continue;
     if (k->ary_root > 0)
       buf_printf(b, "if (sp_bsub_cls_of(_t%d) == %d", t, ks[i]);
     else
@@ -5054,6 +5070,12 @@ static void pm_deconstructed(Compiler *c, int pat, const char *v, int may_md, Bu
     /* (where its def may not have run yet: the dispatcher's answer, which finds none there) */
     CplanCells dc;
     if (cplan_conv_live_cells(c, ks[i], "deconstruct", &dc)) { buf_puts(b, " && "); emit_cells_answer(c, &dc, b); }
+    if (bad) {
+      buf_puts(b, ") ");
+      emit_pm_keys_raise(msg, b);
+      buf_puts(b, "; else ");
+      continue;
+    }
     buf_printf(b, ") _t%d = ", t);
     buf_puts(b, "sp_pm_deconstructed_chk(");
     emit_obj_deconstruct_call(c, fn, c->scopes[fn].class_id, tv, b);
@@ -5267,6 +5289,13 @@ static void pm_keyed(Compiler *c, int pat, const char *v, Buf *b) {
     free(call.p);
   }
   free(ks); free(mis);
+  Buf un = {0};
+  emit_pm_undef_arms(c, "deconstruct_keys", t < 0 ? g_tmp + 1 : t, &un);
+  if (un.p) {
+    if (t < 0) { t = ++g_tmp; buf_puts(b, "({ "); emit_root_rbval(b, t, v, " "); }
+    buf_puts(b, un.p);
+    free(un.p);
+  }
   if (t < 0) buf_printf(b, "sp_poly_pat_keyed(%s)", v);
   else buf_printf(b, "_t%d = sp_poly_pat_keyed(_t%d); _t%d; })", t, t, t);
 }

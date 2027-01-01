@@ -17,3 +17,12 @@ tick
 :list
 asked
 NoMatchingPatternError
+:none
+:none
+:raw
+:own
+:none
+:own
+[:none, :array, :none, :none, :hash, :array, :array, :hash]
+wrong number of arguments (given 0, expected 1)
+wrong number of arguments (given 0, expected 1)

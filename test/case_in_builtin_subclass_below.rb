@@ -78,3 +78,47 @@ begin
 rescue NoMatchingPatternError => e
   p e.class
 end
+
+# a class that undefines the method matches no pattern of the kind
+class Bare < Array
+  undef_method :deconstruct
+  def look
+    case self
+    in [1] then :raw
+    else :none
+    end
+  end
+end
+class Again < Bare; def deconstruct = [1]; end
+class NoList < List; undef_method :deconstruct; end
+class NoOpts < Opts; undef_method :deconstruct_keys; end
+def any(v)
+  case v
+  in [1] then :array
+  in { x: 1 } then :hash
+  else :none
+  end
+end
+bare = Bare.new([1])
+case bare
+in [1] then p :array
+else p :none
+end
+p bare.look, Again.new([3]).look, NoList.new([1]).look
+none = NoOpts.new
+none[:x] = 1
+case none
+in { x: 1 } then p :hash
+else p :none
+end
+p none.look
+p [bare, Again.new([3]), NoList.new([1]), none, opts, list, [1], { x: 1 }].map { |v| any(v) }
+
+# and one whose method needs an argument raises
+class Needs < List; def deconstruct(x) = [x]; end
+needs = Needs.new([1])
+[-> { needs.look }, -> { any(needs) }].each do |run|
+  p run.call
+rescue ArgumentError => e
+  puts e.message
+end
