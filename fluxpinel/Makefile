@@ -507,9 +507,9 @@ $(BUILD)/prelude.inc: src/prelude.rb tools/prelude_gen.rb
 	mkdir -p $(BUILD)
 	$(RUBY) tools/prelude_gen.rb src/prelude.rb > $@
 
-$(BUILD)/responds.inc: tools/responds_gen.rb src/fx_tu.c
+$(BUILD)/responds.inc: tools/responds_gen.rb $(SPINEL)/lib/sp_builtin_classes.h src/fx_tu.c
 	mkdir -p $(BUILD)
-	$(RUBY) --disable-gems tools/responds_gen.rb src/fx_tu.c > $@
+	$(RUBY) --disable-gems tools/responds_gen.rb $(SPINEL)/lib/sp_builtin_classes.h src/fx_tu.c > $@
 else
 $(BUILD)/prelude.inc: $(PREGEN)/prelude.inc
 	mkdir -p $(BUILD)
@@ -731,8 +731,8 @@ host: $(HOST)/$(HOST_NAME)
 HOST_REQUIRES = --require kernel/fluxpinel_cruby.rb --require $(KERNEL)
 
 test-host: $(HOST)/fluxpinel ensure-kit
-	ruby test/run.rb $(HOST_REQUIRES) $(HOST)/fluxpinel $(TEST_DIRS) test/host
-	SPINEL_GC_STRESS=2 SPINEL_GC_VERIFY=1 ruby test/run.rb $(HOST_REQUIRES) $(HOST)/fluxpinel $(TEST_DIRS) test/host
+	ruby test/run.rb $(HOST_REQUIRES) --refused test/host_refused.txt $(HOST)/fluxpinel $(TEST_DIRS) test/host
+	SPINEL_GC_STRESS=2 SPINEL_GC_VERIFY=1 ruby test/run.rb $(HOST_REQUIRES) --refused test/host_refused.txt $(HOST)/fluxpinel $(TEST_DIRS) test/host
 	# a kernel with no entry
 	$(MAKE) host HOST=$(BUILD)/host_bare KERNEL=test/kernel/bare.rb
 	ruby test/run.rb --require kernel/fluxpinel_cruby.rb --require test/kernel/bare.rb \

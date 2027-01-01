@@ -173,6 +173,19 @@ static const sp_ext_name *fx_host_row(sp_int id, int singleton, const char *name
   return row && row->name ? row : NULL;
 }
 
+/* Whether k is a builtin class or module: one of the runtime, a native one,
+   or one that Fluxpinel or spinel writes in Ruby. A class that a script
+   makes is none, also under the name of one. */
+static int fx_host_is_builtin(const FxClass *k) {
+  if (k->singleton || k->refined || fx_kernel_cls(k->cls_id)) return 0;
+  return k->cls_id < 0 || (fx_rs_has_row(k->name) && fx_library_class(k));
+}
+
+/* A hook that does nothing in CRuby, with the name it has in Class and Module. */
+static int fx_host_idle_hook(const char *name) {
+  return fx_class_hook_name(L.object, name) || !strcmp(name, "const_added") || !strncmp(name, "singleton_method_", 17);
+}
+
 /* Whether a class or a module of the kernel has the method of the name from
    a builtin class. The hooks that do nothing are left out: a script that
    defines one hears of its own classes and methods. */
@@ -192,26 +205,76 @@ static int fx_host_from_builtin(const FxClass *k, int singleton, const char *nam
 
 /* How class k has the compiled method of the name: 2 for its own, 1 for one
    of a superclass, a module, the top level or a builtin class, 0 for none.
-   Of a builtin class, only the methods that the kernel gives it count. */
+   A builtin class has the methods that the kernel gives it, and those that
+   CRuby has (fx_rs_redefines): whether the kernel calls one does not count,
+   so the script alone tells what is an error. */
 static int fx_host_has(const FxClass *k, int singleton, const char *name) {
   const sp_int id = fx_host_class_id(k);
   const sp_ext_name *row = id < 0 ? NULL : fx_host_row(id, singleton, name);
   if (row) return row->owner == (int)id ? 2 : 1;
-  if (k == L.object) return !singleton && fx_host_row(-1, 0, name) ? 2 : 0;
+  if (k == L.object && !singleton && fx_host_row(-1, 0, name)) return 2;
+  if (fx_host_is_builtin(k)) return fx_host_idle_hook(name) ? 0 : fx_rs_redefines(k, singleton, name);
   if (id < 0 || !fx_kernel_cls(k->cls_id)) return 0;
   if (!singleton && !k->is_module && (fx_host_row(-1, 0, name) || fx_host_has(L.object, 0, name))) return 1;
   return fx_host_from_builtin(k, singleton, name);
 }
 
+/* Whether the bytes of s are those of a file of a kernel that `xpin
+   compile --select` made: spinel read a changed copy of some of them, and
+   the binary has them all as the user wrote them. */
+static int fx_host_kernel_file(const FxSource *s) {
+#ifdef FX_KERNEL_SOURCES
+  const size_t n = (size_t)(s->end - s->start);
+  for (const char *const *f = fx_kernel_sources; *f; f++) {
+    size_t len = 0;
+    const char *bytes = fx_embed_bytes(*f, &len);
+    if (bytes && len == n && !memcmp(bytes, s->start, n)) return 1;
+  }
+#else
+  (void)s;
+#endif
+  return 0;
+}
+
 /* Whether the code at is the kernel's own, which defines again what is
    compiled: a file the kernel was compiled from, read as it is (a file that
    changed is a script), a text the kernel handed over, and the libraries
-   of spinel and of Fluxpinel. */
+   of spinel and of Fluxpinel, with those of --irb. */
 static int fx_host_own_code(const pm_node_t *at) {
   if (!at) return 1;
   FxSource *s = fx_source_of(at);
-  if (!s->of_kernel) s->of_kernel = sp_ext_compiled_source(s->start, (size_t)(s->end - s->start)) ? 2 : 3;
-  return s->of_kernel != 3 || fx_library_code(at);
+  if (!s->of_kernel) s->of_kernel = sp_ext_compiled_source(s->start, (size_t)(s->end - s->start)) || fx_host_kernel_file(s) ? 2 : 3;
+  return s->of_kernel != 3 || fx_library_code(at) || fx_irb_library(s->real);
+}
+
+/* Whether the call at, of the kernel's own code, takes the name of the
+   method or the module from a script: an argument is no literal and no
+   constant (`define_method(option)`, `include(m)`), and a script called
+   the method of the kernel that has the call. The frame of that script is
+   the first one below those of the kernel. A file of the kernel that a
+   script loads gives its own names. */
+static int fx_host_given(const pm_node_t *at) {
+  if (!at || !PM_NODE_TYPE_P(at, PM_CALL_NODE)) return 0;
+  const pm_call_node_t *c = (const pm_call_node_t *)at;
+  const char *name = sp_sym_to_s(fx_sym(c->name));
+  const size_t from = !strcmp(name, "send") || !strcmp(name, "__send__") || !strcmp(name, "public_send");
+  const int first = !strcmp(name, "define_method") || !strcmp(name, "define_singleton_method") || !strcmp(name, "alias_method");
+  int given = 0;
+  for (size_t i = from; c->arguments && i < c->arguments->arguments.size && !given && !(first && i > from); i++) {
+    const pm_node_t *a = c->arguments->arguments.nodes[i];
+    given = !PM_NODE_TYPE_P(a, PM_SYMBOL_NODE) && !PM_NODE_TYPE_P(a, PM_STRING_NODE) &&
+            !PM_NODE_TYPE_P(a, PM_CONSTANT_READ_NODE) && !PM_NODE_TYPE_P(a, PM_CONSTANT_PATH_NODE);
+  }
+  if (!given) return 0;
+  const FxFrameStack *s = fx_fs();
+  for (int i = s->depth - 1; i >= 0; i--) {
+    const FxTrace *t = &s->tr[i];
+    const pm_node_t *n = t->at ? t->at : t->body;
+    if (!n) continue;
+    if (!fx_host_own_code(n)) return 1;
+    if (t->kind != FX_TR_METHOD && t->kind != FX_TR_BLOCK && t->kind != FX_TR_BUILTIN && fx_source_of(n)->of_kernel != 1) return 0;
+  }
+  return 0;
 }
 
 /* (of Object and a builtin class, the method alone is compiled) */
@@ -219,6 +282,19 @@ static __attribute__((noreturn)) void fx_host_refuse(const char *cls, int compil
   sp_raise_cls("NotImplementedError",
                sp_sprintf("cannot redefine %s%s%s: %s is compiled, and compiled code keeps the old method", cls,
                           singleton ? "." : "#", name, compiled ? cls : "it"));
+}
+
+static __attribute__((noreturn)) void fx_host_refuse_builtin(const FxClass *k, int singleton, const char *name) {
+  sp_raise_cls("NotImplementedError",
+               sp_sprintf("cannot redefine %s%s%s: it is a builtin method, and compiled code keeps the old one. "
+                          "Give the method another name", k->name, singleton ? "." : "#", name));
+}
+
+/* Whether the method that fx_host_has found in k is one of CRuby, not one of the kernel. */
+static int fx_host_builtin_method(const FxClass *k, int singleton, const char *name) {
+  const sp_int id = fx_host_class_id(k);
+  if (id >= 0 && fx_host_row(id, singleton, name)) return 0;
+  return fx_host_is_builtin(k) && !(k == L.object && !singleton && fx_host_row(-1, 0, name));
 }
 
 /* The compiled class whose method a new method of the name in the module k
@@ -260,7 +336,7 @@ static void fx_redefines_compiled(const FxClass *k, int singleton, sp_sym name, 
     singleton = 1;
   } else if (k->singleton) {   /* of an object: in front of its class */
     sp_RbVal of;
-    if (!fx_singleton_owner(k, &of) || of.tag != SP_TAG_OBJ) return;
+    if (!fx_singleton_owner(k, &of)) return;
     if (over != FX_OVER_OWN) over = FX_OVER_ALL;
     k = of.v.p == L.main.v.p ? L.object : fx_class_of(of);
     if (k == L.object && of.v.p != L.main.v.p) return;
@@ -272,8 +348,9 @@ static void fx_redefines_compiled(const FxClass *k, int singleton, sp_sym name, 
   if (has && (over == FX_OVER_ALL || (over == FX_OVER_BEHIND) == (has == 1))) cls = k->name;
   else if (over != FX_OVER_OWN && k->is_module && !singleton && fx_kernel_cls(k->cls_id)) cls = fx_host_hides_in(k, nm);
   if (cls) {
-    if (!fx_host_own_code(at)) fx_host_refuse(cls, cls != k->name || fx_kernel_cls(k->cls_id), singleton, nm);
-    return;
+    if (fx_host_own_code(at) && !fx_host_given(at)) return;
+    if (cls == k->name && fx_host_builtin_method(k, singleton, nm)) fx_host_refuse_builtin(k, singleton, nm);
+    fx_host_refuse(cls, cls != k->name || fx_kernel_cls(k->cls_id), singleton, nm);
   }
   /* the classes and the objects that a script gave the module k */
   for (int i = 0; over != FX_OVER_OWN && k->is_module && !singleton && i < k->nuses; i++) {
@@ -284,10 +361,14 @@ static void fx_redefines_compiled(const FxClass *k, int singleton, sp_sym name, 
   }
 }
 
-/* The same for a module m that a script puts in k: each method of m, and of
-   the modules in m, counts as a definition. */
+/* The same for a module m that is put in k: each method of m, and of the
+   modules in m, counts as a definition. A script puts it there, itself or
+   by a method of the kernel (fx_host_given), or the kernel does alone (an
+   `include(m)` that `xpin compile --select` gave to the interpreter): then
+   the methods that a script wrote count. */
 static void fx_mixes_compiled(const FxClass *k, const FxClass *m, const pm_node_t *at, int over) {
-  if (fx_fill || fx_host_own_code(at)) return;
+  if (fx_fill) return;
+  const int own = fx_host_own_code(at) && !fx_host_given(at);
   const FxClass *c = k->singleton && k->attached ? k->attached : k;
   const int singleton = c != k;
   if (over == FX_OVER_BEHIND && !k->singleton && fx_kernel_cls(k->cls_id)) {   /* one that k has already stays where it is */
@@ -300,7 +381,9 @@ static void fx_mixes_compiled(const FxClass *k, const FxClass *m, const pm_node_
     const FxClass *x = e->mod;
     if (e->bare) continue;
     for (int i = 0; i < x->methods.n; i++)
-      if (x->methods.items[i]->kind != FX_M_UNDEF) fx_redefines_compiled(k, 0, x->methods.items[i]->name, at, over);
+      if (x->methods.items[i]->kind != FX_M_UNDEF)
+        fx_redefines_compiled(k, 0, x->methods.items[i]->name, own ? x->methods.items[i]->at : at, over);
+    if (own) continue;
     const sp_int xid = fx_host_class_id(x);
     for (const sp_ext_name *r = xid < 0 ? NULL : sp_ext_names((int)xid); r && r->name; r++)
       if (!r->singleton) fx_redefines_compiled(k, 0, sp_sym_intern(r->name), at, over);
@@ -540,9 +623,10 @@ static sp_RbVal fx_extm_invoke(const FxMethod *m, sp_RbVal self, int argc, sp_Rb
      argument. */
   sp_RbVal kw = sp_box_nil();
 #ifdef FX_EXT_KW
-  const void *kwp = L.kwhash;
-  L.kwhash = NULL;
+  const void *kwp = L.kwhash, *none = L.kwnone;
+  L.kwhash = L.kwnone = NULL;
   if (kwp && argc > 0 && argv[argc - 1].tag == SP_TAG_OBJ && argv[argc - 1].v.p == kwp) kw = argv[--argc];
+  else if (none) kw = sp_box_obj((void *)none, SP_BUILTIN_POLY_POLY_HASH);
 #endif
   return fx_extm_invoke_landed(self, name, argc, argv, kw, blk);
 }
@@ -811,10 +895,15 @@ static const FxNest *fx_api_scope(const char *scope) {
    from each of them, the last one first. The code reads the locals of the
    place: names has their names, and values their values at the call. A
    write of one of them in the code stays in the code. path and line name
-   the place in a backtrace. */
+   the place in a backtrace. blk is the block of the method of the place,
+   a Proc or nil: a yield of the code calls it. */
 static sp_RbVal fx_api_eval_with_run(sp_RbVal recv, const char *scope, const char *src, sp_RbVal names,
-                                     sp_RbVal values, const char *path, sp_RbVal line) {
+                                     sp_RbVal values, const char *path, sp_RbVal line, sp_RbVal blk) {
   SP_GC_SAVE();
+  SP_GC_ROOT_RBVAL(blk);
+  if (blk.tag != SP_TAG_NIL && !fx_is_rt_proc(blk))
+    sp_raise_cls("TypeError", sp_sprintf("no implicit conversion of %s into Proc", sp_poly_class_name(blk)));
+  blk = fx_proc_in(blk);
   const FxNest *nest = fx_api_scope(scope);
   FxClass *k = nest ? nest->klass : L.object;
   if (names.tag != SP_TAG_NIL && !fx_is_array(names))
@@ -834,6 +923,7 @@ static sp_RbVal fx_api_eval_with_run(sp_RbVal recv, const char *scope, const cha
   ctx.definee = k;
   ctx.vis = FX_VIS_PUBLIC;
   ctx.vis_scope = 1;
+  ctx.block = blk.tag == SP_TAG_NIL ? NULL : &((FxProc *)blk.v.p)->b;
   FX_FRAME(vars, list, recv, k);
   fx_frame_context(&vars, &ctx);
   for (int i = 0; i < n; i++) vars.locals[i] = sp_poly_arr_get(values, i);
@@ -841,11 +931,13 @@ static sp_RbVal fx_api_eval_with_run(sp_RbVal recv, const char *scope, const cha
   return fx_eval_in(&vars, &ctx, src, path, at, NULL);
 }
 
-sp_RbVal fx_api_eval_with(sp_RbVal recv, const char *scope, const char *src, sp_RbVal names, sp_RbVal values,
-                          const char *path, sp_RbVal line) {
+/* Fluxpinel.eval_with_block: eval_with, and the code has the block blk */
+sp_RbVal fx_api_eval_with_block(sp_RbVal recv, const char *scope, const char *src, sp_RbVal names, sp_RbVal values,
+                                const char *path, sp_RbVal line, sp_RbVal blk) {
   SP_GC_ROOT_RBVAL(recv);
   SP_GC_ROOT_RBVAL(names);
   SP_GC_ROOT_RBVAL(values);
+  SP_GC_ROOT_RBVAL(blk);
   SP_GC_ROOT_STR(scope);
   SP_GC_ROOT_STR(src);
   SP_GC_ROOT_STR(path);
@@ -853,9 +945,14 @@ sp_RbVal fx_api_eval_with(sp_RbVal recv, const char *scope, const char *src, sp_
   sp_RbVal r;
   FxApiJump j = { FX_CTL_NONE, NULL, sp_box_nil(), 0 };
   SP_GC_ROOT_RBVAL(j.val);
-  FX_LOCKED(r = fx_api_end(fx_api_eval_with_run(recv, scope, src, names, values, path, line), &j));
+  FX_LOCKED(r = fx_api_end(fx_api_eval_with_run(recv, scope, src, names, values, path, line, blk), &j));
   fx_api_jump(&j);
   return r;
+}
+
+sp_RbVal fx_api_eval_with(sp_RbVal recv, const char *scope, const char *src, sp_RbVal names, sp_RbVal values,
+                          const char *path, sp_RbVal line) {
+  return fx_api_eval_with_block(recv, scope, src, names, values, path, line, sp_box_nil());
 }
 
 #else

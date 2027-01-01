@@ -936,6 +936,8 @@ module Net
   end
 
   class HTTP
+    HTTPVersion = "1.1".freeze
+
     # CRuby builds requests as Net::HTTP::Get.new(path) and friends. Same
     # spelling here, so the same code compiles.
     class Get < HTTPRequest
@@ -1690,6 +1692,7 @@ module Net
       @proxy_from_env = value
       @proxy_uri = nil
       @proxy_uri_found = false
+      value
     end
 
     def send_request(name, path, body = nil, headers = nil)

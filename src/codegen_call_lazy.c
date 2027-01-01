@@ -1,6 +1,7 @@
 /* codegen_call_lazy.c -- Enumerator::Lazy source and alias handling,
    size and class queries, and fused pipeline emission. */
 
+#define SP_CODEGEN_ALLOW_UNSUPPORTED
 #include "codegen_internal.h"
 #include "repr.h"
 #include "call_plan.h"
@@ -334,10 +335,10 @@ int emit_lazy_size_expr(Compiler *c, int id, Buf *b) {
   while (cur >= 0 && nt_kind(nt, cur) == NK_CallNode) {
     const char *nm = nt_str(nt, cur, "name");
     if (!nm) return 0;
-    if (sp_streq(nm, "lazy") && nt_ref(nt, cur, "block") < 0) { lazy_src = nt_paren_single(c->nt, nt_ref(nt, cur, "receiver")); break; }
+    if (is_lazy_name(nm) && nt_ref(nt, cur, "block") < 0) { lazy_src = nt_paren_single(c->nt, nt_ref(nt, cur, "receiver")); break; }
     int blk = nt_ref(nt, cur, "block");
     if (nops >= 32) return 0;
-    if ((is_take_drop(nm)) && blk < 0) {
+    if (is_take_drop(nm) && blk < 0) {
       int ar = nt_ref(nt, cur, "arguments"); int ac = 0; const int *av = ar >= 0 ? nt_arr(nt, ar, "arguments", &ac) : NULL;
       if (ac != 1 || !av) return 0;
       ops[nops].kind = sp_streq(nm, "take") ? LK_TAKE : LK_DROP; ops[nops].arg = av[0]; nops++;
@@ -435,7 +436,7 @@ int emit_lazy_size_expr(Compiler *c, int id, Buf *b) {
 int emit_lazy_class_expr(Compiler *c, int id, Buf *b) {
   const NodeTable *nt = c->nt;
   const char *nm = nt_str(nt, id, "name");
-  if (!nm || !sp_streq(nm, "class") || nt_ref(nt, id, "block") >= 0) return 0;
+  if (!nm || !is_class_query(nm) || nt_ref(nt, id, "block") >= 0) return 0;
   { int ar = nt_ref(nt, id, "arguments"); int ac = 0;
     if (ar >= 0) nt_arr(nt, ar, "arguments", &ac);
     if (ac != 0) return 0; }
@@ -594,6 +595,7 @@ typedef struct {
   int src_is_range, src_is_intarr, src_is_enum, src_is_poly, src_is_srange, src_is_frange, src_is_arr;
   int excl, endless, right, left_n, src_range_literal, trange;
   int tres, tn, tlo, lo_bind, thi, hi_bind, tsrc, tesrc, src_bind, tloop, tv, tenum, tenum_fib;
+  PolyWalkRegion region;   /* (around the loop, where a run is closed however a block leaves it) */
   char vbuf[24];
   char cbuf[64];
   char source_pair[24];
@@ -624,7 +626,7 @@ static int lazy_pipe_collect_ops(LazyPipeCtx *P, int recv) {
   while (cur >= 0 && nt_kind(nt, cur) == NK_CallNode) {
     const char *nm = nt_str(nt, cur, "name");
     if (!nm) return 0;
-    if (sp_streq(nm, "lazy") && nt_ref(nt, cur, "block") < 0) {
+    if (is_lazy_name(nm) && nt_ref(nt, cur, "block") < 0) {
       int lrcv = nt_paren_single(nt, nt_ref(nt, cur, "receiver"));
       /* re-lazy on an already-lazy chain (`...lazy.each_cons(2).lazy.select`)
          is transparent: keep walking the underlying chain (#3318) */
@@ -650,10 +652,10 @@ static int lazy_pipe_collect_ops(LazyPipeCtx *P, int recv) {
        its block's answer) it has not passed before; zip pairs each element
        with the next of each argument's own walk (arg: the call, its
        arguments read at the emission) */
-    else if ((sp_streq(nm, "compact") || sp_streq(nm, "uniq") || sp_streq(nm, "zip")) &&
+    else if ((sp_streq(nm, "compact") || sp_streq(nm, "uniq") || is_zip_name(nm)) &&
              (sp_streq(nm, "uniq") || nt_ref(nt, cur, "block") < 0)) {
       int zc; const int *zv = nt_call_args(nt, cur, &zc);
-      if (P->nops >= 16 || (!sp_streq(nm, "zip") && zc > 0)) return 0;
+      if (P->nops >= 16 || (!is_zip_name(nm) && zc > 0)) return 0;
       for (int k = 0; k < zc; k++)
         if (!zv || nt_kind(nt, zv[k]) == NK_SplatNode || nt_kind(nt, zv[k]) == NK_BlockArgumentNode) return 0;
       int ub = nt_ref(nt, cur, "block");
@@ -678,7 +680,8 @@ static int lazy_pipe_collect_ops(LazyPipeCtx *P, int recv) {
     }
     if (!matched) {
       int blk = nt_ref(nt, cur, "block");
-      if (blk < 0 || P->nops >= 16) return 0;
+      /* (a block handed on that desugar_reduce_proc_arg left has no body to splice) */
+      if (blk < 0 || nt_kind(nt, blk) != NK_BlockNode || P->nops >= 16) return 0;
       int bs = -1;
       for (int i = 0; LAZY_BLOCK_STAGE[i].nm; i++)
         if (sp_streq(nm, LAZY_BLOCK_STAGE[i].nm) &&
@@ -753,7 +756,7 @@ static int lazy_pipe_classify_src(LazyPipeCtx *P) {
   P->src_is_intarr = (sr.elem == TY_INT);
   P->src_is_enum = (st == TY_ENUMERATOR);
   /* a boxed source streams as an Enumerator over it (sp_poly_lazy_src) */
-  P->src_is_poly = (st == TY_POLY && !(diag_user_defines(c, P->id, "lazy") && an_lazy_user_live(c)));
+  P->src_is_poly = (st == TY_POLY && !(diag_user_defines(c, P->id, "lazy") && an_lazy_user_live_at(c, P->lazy_src)));
   if (P->src_is_poly) P->src_is_enum = 1;
   /* a String Range streams the same way once boxed, an endless one by succ */
   P->src_is_srange = (st == TY_STR_RANGE);
@@ -1015,15 +1018,48 @@ static void lazy_pipe_emit_stage_inits(LazyPipeCtx *P, int ie_cnt, int ie_sw, in
   }
 }
 
+/* See codegen_internal.h. */
+int is_lazy_run_region(Compiler *c, int id) {
+  return nt_kind(c->nt, id) == NK_CallNode && an_program_sees_close(c) &&
+         (an_lazy_terminal_fuses(c->nt, id) || an_lazy_each_fuses(c, id));
+}
+/* An early exit (`break`, `return`, `raise`, `throw`) from a block of the
+   chain leaves an Enumerator source's run suspended: the loop stands in an
+   ensure region that closes it. (A zipped run stays open there, in CRuby too.) */
+static void lazy_pipe_region_open(LazyPipeCtx *P) {
+  P->region.loop = g_cg.loop;
+  if (g_exc_abort || g_cg.fn.ensure_depth >= MAX_ENSURE_DEPTH || !is_lazy_run_region(P->c, P->id)) return;
+  P->region.eid = ++g_tmp;
+  emit_walk_ensure_open(P->c, P->region.eid, g_pre, g_indent);
+  /* (an ensure in a block ends its own jumps there, not in this region) */
+  g_cg.loop.exc_base = g_cg.fn.exc_frame_depth; g_cg.loop.rescue_base = g_cg.fn.rescue_save_depth;
+  g_cg.loop.ensure_base = g_cg.fn.ensure_depth;
+}
+
 /* Emit the source loop header, item binding into _t<P->tv>, and (for
    Enumerator sources) pair-projection state. Returns the initial pair expr. */
 static const char *lazy_pipe_emit_loop_head(LazyPipeCtx *P) {
   Compiler *c = P->c;
   P->tloop = ++g_tmp; P->tv = ++g_tmp;
   Buf lo_b = {0};
+  P->cbuf[0] = 0;
+  if (P->has_count) snprintf(P->cbuf, sizeof P->cbuf, " && sp_PolyArray_length(_t%d) < _t%d", P->tres, P->tn);
+  /* The last accepted item still passes through downstream stages and
+     the tail flush. Only the next read depends on all take limits. */
+  Buf source_limit = {0};
+  buf_puts(&source_limit, P->cbuf);
+  for (int oi = 0; oi < P->nops; oi++)
+    if (P->ops[oi].kind == OP_TAKE)
+      buf_printf(&source_limit, " && _t%d < _t%d", P->ops[oi].cnt, P->ops[oi].lim);
+  const char *limit = source_limit.p ? source_limit.p : "";
   /* the bounds are C ints: a poly endpoint (a lazy block param) unboxes (#3583) */
   if (P->src_is_range && P->lo_bind >= 0) {
-    Buf lb = {0}; emit_int_expr(c, P->left_n, &lb);
+    Buf lb = {0};
+    if (repr_of(c, P->left_n).kind == RK_BOXED) {
+      buf_puts(&lb, "sp_lazy_range_first("); emit_boxed(c, P->left_n, &lb);
+      buf_printf(&lb, ", %d, 1%s)", P->right >= 0 && repr_of(c, P->right).kind != RK_BOXED, limit);
+    }
+    else emit_int_expr(c, P->left_n, &lb);
     P->tlo = ++g_tmp; emit_indent(g_pre, g_indent);
     buf_printf(g_pre, "sp_int _t%d = %s;\n", P->tlo, lb.p ? lb.p : "0"); free(lb.p);
   }
@@ -1040,16 +1076,6 @@ static const char *lazy_pipe_emit_loop_head(LazyPipeCtx *P) {
     if (P->src_range_literal) buf_printf(&lo_b, "_t%d", P->tlo);
     else buf_printf(&lo_b, "_t%d.first", P->trange);
   }
-  P->cbuf[0] = 0;
-  if (P->has_count) snprintf(P->cbuf, sizeof P->cbuf, " && sp_PolyArray_length(_t%d) < _t%d", P->tres, P->tn);
-  /* The last accepted item still passes through downstream stages and
-     the tail flush. Only the next read depends on all take limits. */
-  Buf source_limit = {0};
-  buf_puts(&source_limit, P->cbuf);
-  for (int oi = 0; oi < P->nops; oi++)
-    if (P->ops[oi].kind == OP_TAKE)
-      buf_printf(&source_limit, " && _t%d < _t%d", P->ops[oi].cnt, P->ops[oi].lim);
-  const char *limit = source_limit.p ? source_limit.p : "";
 
   if (P->src_is_range) {
     emit_indent(g_pre, g_indent);
@@ -1142,6 +1168,7 @@ static const char *lazy_pipe_emit_loop_head(LazyPipeCtx *P) {
                te, te, tf, te, tf);
     emit_indent(g_pre, g_indent);
     buf_printf(g_pre, "sp_int _t%d = 0;\n", tidx);
+    lazy_pipe_region_open(P);
     emit_indent(g_pre, g_indent);
     if (*limit) buf_printf(g_pre, "for (; 1%s;) {\n", limit);
     else buf_puts(g_pre, "for (;;) {\n");
@@ -1169,12 +1196,17 @@ static const char *lazy_pipe_emit_loop_head(LazyPipeCtx *P) {
   snprintf(P->source_pair, sizeof P->source_pair, "_t%d", ++g_tmp);
   /* Predicates and the terminal use the same projected Array. Keep
      spread separately so a later bind observes any changes to it. A
-     zero-value yield projects to nil and binds as one argument here. */
+     zero-value yield projects to nil and binds as one argument here, but
+     for the block of an any? and its like (desugar_boxed_lazy_search),
+     which binds none. */
+  const LazyOp *first = P->nops ? &P->ops[P->nops - 1] : NULL;
+  int none = first && first->block >= 0 && nt_int(P->nt, first->block, "lazy_quant", 0);
   emit_indent(g_pre, g_indent + 1);
-  buf_printf(g_pre, "int %s = sp_yielded_packed(_t%d->yields_pair, %s) && "
-                    "!sp_poly_is_empty_step(%s) ? SP_PAIR_EACH : 0;\n",
-             P->source_pair, P->tenum, P->vbuf, P->vbuf);
+  buf_printf(g_pre, "int %s = !sp_yielded_packed(_t%d->yields_pair, %s) ? 0 : "
+                    "sp_poly_is_empty_step(%s) ? %s : SP_PAIR_EACH;\n",
+             P->source_pair, P->tenum, P->vbuf, P->vbuf, none ? "SP_PAIR_PACKED" : "0");
   emit_indent(g_pre, g_indent + 1);
+  if (none) buf_printf(g_pre, "if (%s != SP_PAIR_PACKED) ", P->source_pair);
   buf_printf(g_pre, "%s = sp_enum_step_item(_t%d->yields_pair, %s);\n", P->vbuf, P->tenum, P->vbuf);
   return P->source_pair;
 }
@@ -1403,9 +1435,15 @@ static void lazy_pipe_emit_epilogue(const LazyPipeCtx *P, Buf *b) {
     buf_printf(g_pre, "sp_PolyArray_push(_t%d, %s);\n", P->tres, P->vbuf);
   }
   emit_indent(g_pre, g_indent); buf_puts(g_pre, "}\n");
+  EnsureCtx completed;
+  if (P->region.eid) completed = emit_walk_ensure_cleanup(P->region.eid, g_pre, g_indent);
   if (P->tenum) {
     emit_indent(g_pre, g_indent);
     buf_printf(g_pre, "sp_enum_run_close(_t%d, _t%d);\n", P->tenum, P->tenum_fib);
+  }
+  if (P->region.eid) {
+    emit_walk_ensure_finish(P->c, &completed, g_pre, g_indent);
+    g_cg.loop = P->region.loop;
   }
   for (int oi = 0; oi < P->nops; oi++) {
     if (P->ops[oi].kind != OP_ZIP) continue;
@@ -1426,6 +1464,8 @@ static void lazy_pipe_emit_epilogue(const LazyPipeCtx *P, Buf *b) {
   /* bare `first` yields the element itself, nil when the chain ran dry */
   else if (P->is_first && P->count_node < 0)
     buf_printf(b, "(sp_PolyArray_length(_t%d) ? sp_PolyArray_get(_t%d, 0) : sp_box_nil())", P->tres, P->tres);
+  /* (a chain over a boxed receiver, `(x..).lazy` with x a block's parameter, is typed boxed) */
+  else if (repr_of(P->c, P->id).kind == RK_BOXED) buf_printf(b, "sp_box_poly_array(_t%d)", P->tres);
   else buf_printf(b, "_t%d", P->tres);
 }
 

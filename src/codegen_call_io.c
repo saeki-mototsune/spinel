@@ -423,10 +423,17 @@ void emit_io_socket_send_call(Compiler *c, const char *r, int argc, const int *a
     buf_printf(b, ", _t%d); })", tsa);
     return;
   }
+  if (argc == 4) {
+    int th, tp;
+    buf_printf(b, "; SP_GC_ROOT_STR(_t%d); ", tsd);
+    emit_sock_host_port(c, argv[2], argv[3], "_udp", &th, &tp, b);
+    buf_printf(b, "sp_sock_send_to(%s, _t%d, (sp_int)sp_str_byte_len(_t%d), ", r, tsd, tsd);
+    emit_int_expr(c, argv[1], b);
+    buf_printf(b, ", _t%d, _t%d); })", th, tp);
+    return;
+  }
   buf_printf(b, "; sp_sock_send(%s, _t%d, (sp_int)sp_str_byte_len(_t%d), ", r, tsd, tsd);
-  emit_int_expr(c, argv[1], b); buf_puts(b, ", ");
-  if (argc == 4) { emit_str_expr(c, argv[2], b); buf_puts(b, ", "); emit_int_expr(c, argv[3], b); }
-  else buf_puts(b, "NULL, 0");
+  emit_int_expr(c, argv[1], b);
   buf_puts(b, "); })");
 }
 
@@ -500,6 +507,20 @@ static const SockArm *sock_arm_find(const char *name) {
   for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++)
     if (sp_streq(name, tbl[i].name)) return &tbl[i];
   return NULL;
+}
+
+/* The row of a call: recv, recvfrom and recv_nonblock with a buffer or a
+   splat have their own, which takes the arguments as a list */
+static const SockArm *sock_arm_of(const NodeTable *nt, const char *name, int argc, const int *argv) {
+  static const SockArm lists[] = {
+    { "recv",          SOCK_OP_LIST, "sp_sock_recv_args",     0 },
+    { "recvfrom",      SOCK_OP_LIST, "sp_sock_recvfrom_args", 0 },
+    { "recv_nonblock", SOCK_OP_LIST, "sp_sock_recv_nb_args",  SOCK_LIST_EXC },
+  };
+  if (nt_socket_recv_list(nt, name, argv, argc))
+    for (size_t i = 0; i < sizeof lists / sizeof lists[0]; i++)
+      if (sp_streq(name, lists[i].name)) return &lists[i];
+  return sock_arm_find(name);
 }
 
 /* send as a socket writes: at the typed arm's arities, with a flags argument
@@ -806,11 +827,12 @@ static void emit_io_socket_call(Compiler *c, const NodeTable *nt, const SockArm 
                                 int argc, const int *argv, Buf *b) {
   switch (sa->op) {
   case SOCK_OP_BIND:
-  case SOCK_OP_CONNECT:
-    buf_printf(b, "%s(%s, ", sa->fn, r);
-    emit_str_expr(c, argv[0], b); buf_puts(b, ", ");
-    emit_int_expr(c, argv[1], b); buf_puts(b, ")");
+  case SOCK_OP_CONNECT: {
+    int th, tp;
+    buf_puts(b, "({ "); emit_sock_host_port(c, argv[0], argv[1], "_udp", &th, &tp, b);
+    buf_printf(b, "%s(%s, _t%d, _t%d); })", sa->fn, r, th, tp);
     break;
+  }
   case SOCK_OP_LISTEN:
     buf_printf(b, "sp_sock_listen(%s, ", r); emit_int_expr(c, argv[0], b); buf_puts(b, ")");
     break;
@@ -1223,6 +1245,7 @@ static const PolyIoArm *poly_io_arm_find(const char *name) {
     { "tty?",              PIO_UNARY,         PIOG_ANY,            "sp_File_tty_p",             NULL,               TY_UNKNOWN, 0 },
     { "isatty",            PIO_UNARY,         PIOG_ANY,            "sp_File_tty_p",             NULL,               TY_UNKNOWN, 0 },
     { "external_encoding", PIO_UNARY,         PIOG_ARGC0,          "sp_File_external_encoding", NULL,               TY_UNKNOWN, 0 },
+    { "set_encoding_by_bom", PIO_UNARY,       PIOG_ARGC0,          "sp_File_set_encoding_by_bom", NULL,             TY_UNKNOWN, 0 },
     { "__sp_tty_mode",     PIO_TTY_CTL,       PIOG_TTY_1_OR_4,     "sp_File_tty_mode",          NULL,               TY_UNKNOWN, 0 },
     { "__sp_tty_restore",  PIO_TTY_CTL,       PIOG_TTY_1_OR_4,     "sp_File_tty_restore",       NULL,               TY_UNKNOWN, 0 },
     { "__sp_tty_set",      PIO_TTY_CTL,       PIOG_TTY_4,          "sp_File_tty_set",           NULL,               TY_UNKNOWN, PIO_F_FLAG1 },
@@ -2016,7 +2039,7 @@ int emit_call_poly_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
   if (emit_io_read_nonblock_outbuf(c, id, b)) return 1;
   if (recv < 0 || repr_as_ty(c, recv) != TY_POLY) return 0;
   const PolyIoArm *pa = poly_io_arm_find(name);
-  const SockArm *sa = sock_arm_find(name);
+  const SockArm *sa = sock_arm_of(nt, name, argc, argv);
   const DescCtrlArm *dc = desc_ctrl_find(name);
   /* (a bare puts in a top-level def is the program's own on Object, not the stream's, where that def runs first or
      itself tells what has run) */
@@ -2029,8 +2052,8 @@ int emit_call_poly_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
         (is_printf_name(name) && boxed_printf_list_ok(c, argv, argc)) ||
         boxed_io_library_call(c, id, name) ||
         poly_io_codepoint_enum(c, id) ||
-        (((boxed_desc_control_arity(name, argc) && (!nt_argv_has_splat(nt, argv, argc) || (dc && dc->op != DESC_POS_SET && dc->op != DESC_LINENO_SET))) ||
-          (dc && dc->op == DESC_IOCTL)) &&
+        (((boxed_desc_control_arity(name, argc) && !nt_argv_has_splat(nt, argv, argc)) ||
+          (dc && dc->op != DESC_POS_SET && dc->op != DESC_LINENO_SET)) &&
          !comp_name_answered(c, name, 1) && !attr_writer_named(c, id, -1, name)) ||
         (argc == 0 && boxed_stat_name(name) && !comp_name_answered(c, name, 1)) ||
         (is_io_wait(name) && argc <= 1) ||
@@ -2043,7 +2066,9 @@ int emit_call_poly_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
   char tio[32]; snprintf(tio, sizeof tio, "_t%d", tio2);
   const BuiltinOp *lop = cplan_builtin_op_row(c, id, TY_IO, name, 0, NULL);
   if (emit_poly_io_pre_unbox(c, id, b, nt, name, recv, argc, argv, pa, sa, lop, tio2)) return 1;
-  if (dc && ((nt_argv_has_splat(nt, argv, argc) && dc->op != DESC_POS_SET && dc->op != DESC_LINENO_SET) || (dc->op == DESC_IOCTL && !boxed_desc_control_arity(name, argc)))) return emit_io_ioctl_list(c, id, recv, NULL, b);
+  if (dc && dc->op != DESC_POS_SET && dc->op != DESC_LINENO_SET &&
+      (nt_argv_has_splat(nt, argv, argc) || !boxed_desc_control_arity(name, argc)))
+    return emit_io_ioctl_list(c, id, recv, NULL, b);
   if (boxed_desc_control_arity(name, argc) && dc) {
     emit_poly_io_desc_ctrl(c, id, nt, dc, name, recv, argc, argv, tio2, b);
     return 1;
@@ -2653,12 +2678,12 @@ int emit_call_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const ch
   } else if (emit_builtin_op_text(c, id, recv, TY_IO, name, r, b)) {
     ok = 1;
   } else if (argc == 1 && is_kind_query(name)) {
-    const char *fn = sp_streq(name, "instance_of?") ? "sp_io_instance_of" : "sp_io_is_a";
+    const char *fn = is_instance_of_query(name) ? "sp_io_instance_of" : "sp_io_is_a";
     char icq[192];
     const char *icn = isa_match_name(nt, argv[0], icq, sizeof icq);
     int mod = -1;
     char mq[192];
-    if (icn && !sp_streq(name, "instance_of?") && isa_match_class(c, argv[0], mq, sizeof mq, &mod) && mod >= 0 &&
+    if (icn && !is_instance_of_query(name) && isa_match_class(c, argv[0], mq, sizeof mq, &mod) && mod >= 0 &&
         builtin_reopen_includes_module(c, mod)) {
       /* (a module the program mixes into IO or File is on no list of the handle's) */
       g_cgp.needs_class_machinery = 1;
@@ -2681,7 +2706,7 @@ int emit_call_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const ch
     }
   }
   if (!ok && sp_feature_required("socket")) {
-    const SockArm *sa = sock_arm_find(name);
+    const SockArm *sa = sock_arm_of(nt, name, argc, argv);
     if (sa && emit_io_socket_typed(c, id, nt, sa, r, argc, argv, b)) ok = 1;
   }
   if (!ok && is_line_read(name)) {
@@ -2791,7 +2816,7 @@ int emit_call_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const ch
    chomp: (emit_io_line_args_spread), as IO's read them; Kernel#readlines
    is ARGF's */
 int emit_argf_line_args(Compiler *c, const char *name, int argc, const int *argv, Buf *b) {
-  int many = sp_streq(name, "readlines") || sp_streq(name, "to_a");
+  int many = sp_streq(name, "readlines") || is_to_a_name(name);
   if (argc == 0 || (!many && !is_line_read(name))) return 0;
   int ls = ++g_tmp, ll = ++g_tmp, lc = ++g_tmp, tl = ++g_tmp;
   buf_puts(b, "({ ");
@@ -3096,15 +3121,26 @@ int emit_op_io_copy_stream(Compiler *c, const BopCtx *x, Buf *b) {
   emit_path_expr(c, argv[1], b); buf_puts(b, ")"); return 1;
 }
 
-/* IO.sysopen(path [, mode [, perm]]): the descriptor */
+/* IO.sysopen(path [, mode [, perm]]): the descriptor. An Integer goes as it is; another mode or perm is read at
+   run time. */
 int emit_op_io_sysopen(Compiler *c, const BopCtx *x, Buf *b) {
   int argc;
   const int *argv = call_args(c->nt, x->id, &argc);
+  int ints = 1;
+  for (int i = 1; i < argc && i < 3; i++) if (repr_as_ty(c, argv[i]) != TY_INT || repr_of(c, argv[i]).may_nil) ints = 0;
+  if (!ints) {
+    buf_puts(b, "({ ");
+    int first = emit_rooted_arg_list(c, argv, argc, ROOT_ARG_BOXED, NULL, b);
+    buf_printf(b, "sp_io_sysopen_boxed(_t%d, _t%d, ", first, first + 1);
+    if (argc >= 3) buf_printf(b, "_t%d", first + 2); else buf_puts(b, "sp_box_nil()");
+    buf_puts(b, "); })");
+    return 1;
+  }
   buf_puts(b, "sp_io_sysopen("); emit_path_expr(c, argv[0], b);
   buf_puts(b, ", ");
   if (argc >= 2) emit_int_expr(c, argv[1], b); else buf_puts(b, "0");
   buf_puts(b, ", ");
-  if (argc >= 3) emit_int_expr(c, argv[2], b); else buf_puts(b, "0");
+  if (argc >= 3) emit_int_expr(c, argv[2], b); else buf_puts(b, "0666");
   buf_puts(b, ")"); return 1;
 }
 

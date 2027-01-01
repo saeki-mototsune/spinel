@@ -148,6 +148,16 @@ static sp_RbVal fx_fiber_pack(int argc, sp_RbVal *argv) {
   return sp_box_poly_array(a);
 }
 
+/* Escaped blocks still consult the stack's depth to check their home frame.
+   Once the fiber exits, the stack has no live serials or trace entries. */
+static void fx_fiber_end_frames(FxFrameStack *fs) {
+  fs->depth = fs->cap = 0;
+  free(fs->serial);
+  free(fs->tr);
+  fs->serial = NULL;
+  fs->tr = NULL;
+}
+
 /* The body of every fiber that Fluxpinel starts. */
 static void fx_fiber_body(sp_Fiber *f) {
   SP_GC_SAVE();
@@ -226,10 +236,11 @@ static void fx_fiber_body(sp_Fiber *f) {
     FX_TRY_LANDED(0);
     L.ctl = FX_CTL_NONE;
     FxCaught c = fx_caught();
+    fx_fiber_end_frames(fs);
     if (d->kind == FX_FIB_THREAD) fx_lock_set_depth(0);
     fx_reraise(c);
   }
-  fs->depth = 0;
+  fx_fiber_end_frames(fs);
   FxCtl ctl = L.ctl;
   L.ctl = FX_CTL_NONE;
   if (d->kind == FX_FIB_THREAD) fx_lock_set_depth(0);
@@ -1082,8 +1093,24 @@ static int fx_fiber_class(FxClass *k, const char *name, int argc, sp_RbVal *argv
     }
     if (FX_IS("current") && argc == 0) { *out = fx_thread_box(sp_Thread_current()); return 1; }
     if (FX_IS("main") && argc == 0) { *out = sp_box_obj(sp_Thread_main(), SP_BUILTIN_THREAD); return 1; }
-    if (FX_IS("kill") && argc == 1 && fx_is_fx_object(argv[0]) && fx_queue_kind(fx_class_of(argv[0])) == 9) {
-      *out = fx_send(argv[0], "kill", 0, NULL);
+    /* Thread.exit and Thread.kill use Thread#kill. A Fiber has its own
+       kill method, but Thread.kill accepts only a Thread. */
+    if (FX_IS("exit")) {
+      if (argc != 0) fx_arity_error(argc, 0, 0, 0);
+      *out = sp_poly_thread_kill(sp_box_obj(sp_Thread_current(), SP_BUILTIN_THREAD));
+      return 1;
+    }
+    if (FX_IS("kill")) {
+      if (argc != 1) fx_arity_error(argc, 1, 0, 0);
+      sp_RbVal t = argv[0];
+      if (fx_is_fx_object(t) && fx_queue_kind(fx_class_of(t)) == 9) {
+        *out = fx_send(t, "kill", 0, NULL);
+        return 1;
+      }
+      if (t.tag != SP_TAG_OBJ || t.cls_id != SP_BUILTIN_THREAD || !t.v.p)
+        sp_raise_cls("TypeError", sp_sprintf("wrong argument type %s (expected VM/thread)",
+                                             t.tag == SP_TAG_OBJ && t.cls_id == SP_BUILTIN_FIBER ? "fiber" : fx_conv_name(t)));
+      *out = sp_poly_thread_kill(t);
       return 1;
     }
     if (FX_IS("stop") && argc == 0) { FX_UNLOCKED(sp_Thread_stop()); *out = sp_box_nil(); return 1; }
@@ -1349,6 +1376,13 @@ static int fx_queue_delegate(sp_RbVal self, const char *name, int argc, sp_RbVal
   if (kind == 7 && (!strcmp(name, "==") || !strcmp(name, "eql?") || !strcmp(name, "hash"))) return 0;
   if (!ne && !fx_native_hit(kind, name)) return 0;
   SP_GC_ROOT_RBVAL(self);
+  /* respond_to? asks the class of the program as well: for an Enumerator that
+     is Object's own, for an OpenStruct what the held one has no yes for */
+  if ((kind == 6 || kind == 7) && !strcmp(name, "respond_to?")) {
+    if (kind == 7 || (argc != 1 && argc != 2)) return 0;
+    if (!fx_builtin_call(fx_queue_inner(self), name, argc, argv, blk, out)) return 0;
+    return sp_poly_truthy(*out);
+  }
   if (kind == 2 && !strncmp(name, "max", 3)) return 0;
   /* (what a Queue that is not initialized answers) */
   if ((kind == 2 || kind == 3) && !argc && !fx_ivar_defined(self, sp_sym_intern("queue"))) {
@@ -1444,35 +1478,6 @@ static sp_sym fx_thread_key(sp_RbVal v, const char *name) {
   return sp_thread_local_key(v);
 }
 
-/* An element of divmod(1) as a 64-bit integer, as CRuby's NUM2LONG reads it. */
-static int64_t fx_interval_long(sp_RbVal x) {
-  SP_GC_ROOT_RBVAL(x);
-  if (x.tag == SP_TAG_INT) return x.v.i;
-  if (x.tag == SP_TAG_BIGINT) sp_raise_cls("RangeError", "bignum too big to convert into 'long'");
-  if (x.tag == SP_TAG_FLT) {
-    if (isnan(x.v.f)) sp_raise_cls("RangeError", "float NaN out of range of integer");
-    if (isinf(x.v.f))
-      sp_raise_cls("RangeError", x.v.f < 0 ? "float -Inf out of range of integer" : "float Inf out of range of integer");
-    if (x.v.f >= 9223372036854775808.0 || x.v.f < -9223372036854775808.0)
-      sp_raise_cls("RangeError", sp_sprintf("float %.10g out of range of integer", x.v.f));
-    return (int64_t)x.v.f;
-  }
-  if (sp_poly_is_rat_kind(x)) {
-    sp_RbVal i = fx_send(x, "to_i", 0, NULL);
-    if (L.ctl != FX_CTL_NONE) return 0;
-    if (i.tag == SP_TAG_INT) return i.v.i;
-    sp_raise_cls("RangeError", "bignum too big to convert into 'long'");
-  }
-  if (x.tag == SP_TAG_NIL) sp_raise_cls("TypeError", "no implicit conversion from nil to integer");
-  if (fx_is_string(x)) sp_raise_cls("TypeError", "no implicit conversion of String into Integer");
-  sp_RbVal n = fx_try_convert_by(x, "to_int", "Integer", fx_is_integer);
-  if (L.ctl != FX_CTL_NONE) return 0;
-  if (n.tag == SP_TAG_NIL)
-    sp_raise_cls("TypeError", sp_sprintf("no implicit conversion of %s into Integer", sp_poly_class_name(x)));
-  if (n.tag == SP_TAG_BIGINT) sp_raise_cls("RangeError", "bignum too big to convert into 'long'");
-  return n.v.i;
-}
-
 /* A time interval in seconds, as CRuby's rb_time_interval reads it: a number,
    or an object whose divmod(1) returns [sec, subsec] (method_missing too).
    With inf_ok set (IO.select), +Infinity returns -1.0. A negative interval
@@ -1528,7 +1533,7 @@ static double fx_time_interval(sp_RbVal v, int inf_ok) {
   sp_RbVal sub_v = len >= 2 ? sp_poly_arr_get(dm, 1) : sp_box_nil();
   SP_GC_ROOT_RBVAL(sec_v);
   SP_GC_ROOT_RBVAL(sub_v);
-  int64_t sec = fx_interval_long(sec_v);
+  int64_t sec = fx_num_to_long(sec_v);
   if (L.ctl != FX_CTL_NONE) return 0.0;
   if (sec < 0) sp_raise_cls("ArgumentError", "time interval must not be negative");
   if (fx_is_string(sub_v))
@@ -1536,7 +1541,7 @@ static double fx_time_interval(sp_RbVal v, int inf_ok) {
   sp_RbVal scale = sp_box_int(1000000000LL);
   sp_RbVal ns_v = fx_send(sub_v, "*", 1, &scale);
   if (L.ctl != FX_CTL_NONE) return 0.0;
-  int64_t nsec = fx_interval_long(ns_v);
+  int64_t nsec = fx_num_to_long(ns_v);
   if (L.ctl != FX_CTL_NONE) return 0.0;
   double s = (double)sec + (double)nsec / 1e9;
   if (s < 0.0) sp_raise_cls("ArgumentError", "time interval must not be negative");
@@ -1658,6 +1663,14 @@ static int fx_fiber_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv,
       *out = sp_Thread_tvar_set(t, k, argv[1]);
       return 1;
     }
+    /* the group: thread_group.rb of the builtins keeps the threads of each */
+    if (FX_IS("group")) {
+      sp_RbVal groups;
+      if (argc != 0) fx_arity_error(argc, 0, 0, 0);
+      if (!fx_const_lookup(L.object, sp_sym_intern("ThreadGroup"), &groups)) return 0;
+      *out = fx_send(groups, "__of", 1, &r);
+      return 1;
+    }
     if (FX_IS("thread_variables")) {
       if (argc != 0) fx_arity_error(argc, 0, 0, 0);
       *out = sp_box_poly_array(sp_Thread_tvar_keys(t));
@@ -1756,11 +1769,15 @@ static int fx_fiber_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv,
   }
   case SP_BUILTIN_MUTEX: {
     sp_mutex *m = (sp_mutex *)r.v.p;
-    if ((FX_IS("synchronize") || FX_IS("mon_synchronize")) && argc == 0 && blk) {
+    int monitor = !strcmp(sp_Mutex_class_name(m), "Monitor");
+    if (FX_IS("synchronize") || (monitor && FX_IS("mon_synchronize"))) {
+      if (argc) fx_arity_error(argc, 0, 0, 0);
+      if (!blk && !monitor) sp_raise_cls("ThreadError", "must be called with a block");
+      if (!blk) sp_raise_cls("LocalJumpError", "no block given");
       *out = fx_synchronize(m, blk);
       return 1;
     }
-    if (strcmp(sp_Mutex_class_name(m), "Monitor")) {
+    if (!monitor) {
       if (!FX_IS("sleep")) return 0;
       if (argc > 1) fx_arity_error(argc, 0, 1, 0);
       SP_GC_ROOT_RBVAL(r);

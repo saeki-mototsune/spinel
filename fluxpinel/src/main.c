@@ -85,6 +85,7 @@
 #include "encoding.c"
 #include "host.c"
 #include "binding.c"
+#include "trace.c"
 #include "location.c"
 #include "console.c"
 #include "xpin.c"
@@ -142,6 +143,24 @@ static void fx_gem_load_path(void) {
 #elif defined(FX_GEM_DIRS) && !defined(FX_PROGRAM_NAME)
   fx_load_path_add(FX_GEM_DIRS, -1);
 #endif
+}
+
+/* Whether path is a file of those gem directories: IRB gives a Hash of its own an inspect. */
+static int fx_irb_library(const char *path) {
+#ifdef FX_IRB_LIBS
+  const char *p = FX_IRB_LIBS;
+#elif defined(FX_GEM_DIRS)
+  const char *p = FX_GEM_DIRS;
+#else
+  const char *p = "";
+#endif
+  while (path && *p) {
+    const char *end = strchr(p, FX_PATH_SEP);
+    const size_t n = end ? (size_t)(end - p) : strlen(p);
+    if (n && !strncmp(path, p, n) && path[n] == '/') return 1;
+    p += n + (end ? 1 : 0);
+  }
+  return 0;
 }
 
 static const char *fx_irb_port;   /* --irb-port PORT, as given */
@@ -612,6 +631,7 @@ static void fx_start_steps(void) {
   fx_host_init();
   fx_hash_init();
   fx_array_init();
+  sp_builtin_cmp_fn = fx_hook_builtin_cmp;
   fx_exc_hooks();
   fx_re_init();
   fx_global_init();
@@ -619,9 +639,9 @@ static void fx_start_steps(void) {
   fx_binding_init();
   fx_location_init();
   fx_marshal_init();
-  /* a fiber runs the walker, whose frames are larger than those of AOT
-     code: the size that codegen asks for an unoptimised build */
-  sp_fiber_stack_hint((size_t)1 << 20);
+  /* Recursive calls through a block keep several walker frames live.
+     Keep the smaller reservation on a 32-bit address space. */
+  sp_fiber_stack_hint(sizeof(void *) >= 8 ? (size_t)8 << 20 : (size_t)1 << 20);
 #ifndef FX_KERNEL
   /* The fewest workers, also for a thread of the runtime itself (see
      Thread.new in fiber.c). */
@@ -661,8 +681,6 @@ static void fx_body(void) {
   SP_GC_SAVE();
   L.ctl_val = sp_box_nil();
   _sp_gc_root_push((void **)((uintptr_t)&L.ctl_val | (uintptr_t)1));
-  L.console = sp_box_nil();
-  _sp_gc_root_push((void **)((uintptr_t)&L.console | (uintptr_t)1));
   L.popens = sp_box_nil();
   _sp_gc_root_push((void **)((uintptr_t)&L.popens | (uintptr_t)1));
   L.main = sp_box_nil();
@@ -738,7 +756,7 @@ static const char *fx_exe_path(const char *argv0) {
 }
 
 int main(int argc, char **argv) {
-  fx_proctitle_init(argc, argv);
+  sp_proctitle_init(argc, argv);
   fx_exe_real = fx_exe_path(argv[0]);
 #if defined(FX_KERNEL_PROGRAM) && defined(FX_PROGRAM_NAME)
   /* the program is the kernel of the binary: no option, as below for a
@@ -814,7 +832,7 @@ int main(int argc, char **argv) {
   L.args = argv + i;
   L.nargs = argc - i;
 #endif
-  fx_argv0 = L.path;
+  sp_proctitle_set_argv0(L.path);
   sp_main_stack_run(fx_body);
   return fx_main_rc;
 }

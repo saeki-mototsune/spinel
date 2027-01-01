@@ -494,7 +494,7 @@ sp_int sp_poly_cmp_slow(sp_RbVal a, sp_RbVal b, sp_bool *comparable) {
     if (sp_poly_bsub_cmp(a, b, &_sr, comparable)) return _sr;
   }
   if (SP_UNLIKELY(sp_builtin_cmp_fn != NULL) && a.tag == SP_TAG_OBJ &&
-      (sp_poly_is_hash_kind(a.cls_id) || sp_poly_is_array_kind(a.cls_id)) &&
+      (sp_poly_is_hash_kind(a.cls_id) || sp_poly_is_array_kind(a.cls_id) || a.cls_id == SP_BUILTIN_TIME) &&
       !sp_poly_recur_seen_val(SP_POLY_RECUR_BCMP_PAIR, a.v.p, b)) {
     int _hm = sp_poly_recur_push_val(SP_POLY_RECUR_BCMP_PAIR, a.v.p, b);
     sp_int _hc = 0; sp_bool _hok = FALSE;
@@ -512,6 +512,11 @@ sp_int sp_poly_cmp_slow(sp_RbVal a, sp_RbVal b, sp_bool *comparable) {
   }
   if (a.tag == SP_TAG_OBJ && (a.cls_id >= 0 || a.cls_id == SP_BUILTIN_MATCHDATA) && sp_obj_cmp_hook)
     return sp_obj_cmp_hook(a, b, comparable);
+  if (SP_UNLIKELY(sp_poly_complex_cmp_p(a, b))) {   /* (a max or a sort, whose order is that of <=>) */
+    sp_oint _cc = sp_poly_spaceship(a, b);
+    *comparable = !_cc.nil;
+    return _cc.nil ? 0 : _cc.v;
+  }
   if (SP_UNLIKELY(sp_poly_is_user_obj(b)) && sp_poly_tower_p(a) && !(a.tag == SP_TAG_OBJ && a.cls_id == SP_BUILTIN_COMPLEX)) {
     sp_float _f;
     if (sp_poly_numeric_obj_f(b, &_f)) return sp_poly_cmp(a, sp_box_float(_f), comparable);
@@ -679,11 +684,23 @@ static sp_bool sp_poly_rel_slow(sp_RbVal a, sp_RbVal b, int rel, const char *op)
   SP_POLY_NIL_RECV(op);
   sp_poly_recv_ck(a, op);
   SP_POLY_COERCE_CMP(op);
-  if ((sp_poly_num_is_nan(a) || sp_poly_num_is_nan(b)) && sp_poly_tower_p(a) && sp_poly_tower_p(b)) return FALSE;
+  /* an Integer or a Float beside a Complex is coerced to one, which has no such operator but the program's */
+  if (b.tag == SP_TAG_OBJ && b.cls_id == SP_BUILTIN_COMPLEX && (a.tag == SP_TAG_INT || a.tag == SP_TAG_BIGINT || a.tag == SP_TAG_FLT)) {
+    if (a.tag == SP_TAG_BIGINT) sp_poly_recv_ck(b, op);   /* (a Complex holds no Bignum part) */
+    return sp_poly_rel_slow(sp_box_complex(sp_poly_as_complex(a)), b, rel, op);
+  }
+  /* (a Rational has the operators of Comparable, which raise where its <=> is nil) */
+  if ((sp_poly_num_is_nan(a) || sp_poly_num_is_nan(b)) && sp_poly_tower_p(a) && sp_poly_tower_p(b) &&
+      !sp_poly_is_rational(a) && !sp_poly_is_brat(a)) return FALSE;
   sp_bool comparable;
   sp_int cmp = sp_poly_cmp(a, b, &comparable);
-  if (!comparable) sp_poly_cmp_fail(a, b);
+  if (!comparable) cmp = sp_poly_cmp_other(a, b);
   return sp_poly_rel_match(cmp, rel);
+}
+
+sp_float sp_rational_cmp_flt_opnd(sp_float f) {
+  if (SP_UNLIKELY(f != f)) sp_raise_cls("ArgumentError", "comparison of Rational with NaN failed");
+  return f;
 }
 
 sp_bool sp_poly_lt_slow(sp_RbVal a, sp_RbVal b) { return sp_poly_rel_slow(a, b, 0, "<"); }
@@ -835,8 +852,20 @@ sp_RbVal sp_orange_send_m(sp_ObjRange *r, const char *n, int argc, sp_RbVal a0, 
 
 sp_RbVal sp_poly_struct_enum_proc_m(sp_RbVal recv, int op, sp_Proc *blk, sp_RbVal (*add)(sp_RbVal, sp_RbVal)) {
   SP_GC_ROOT_RBVAL(recv); SP_GC_ROOT(blk);
-  sp_RbVal values = sp_poly_struct_values(recv); SP_GC_ROOT_RBVAL(values);
-  if (!blk) return sp_poly_enum_proc_add(values, op, blk, add);
+  /* (Enumerable's walk an #each the program writes; select is Struct's own) */
+  sp_RbVal values = op == SP_PENUM_SELECT ? sp_box_nil() : sp_obj_each_elems(recv); SP_GC_ROOT_RBVAL(values);
+  if (values.tag == SP_TAG_OBJ) {
+    values = sp_poly_enum_proc_add(values, op, blk, add);
+    return op == SP_PENUM_REVERSE_EACH ? recv : values;
+  }
+  values = sp_poly_struct_values(recv);
+  if (!blk || op == SP_PENUM_SUM || op == SP_PENUM_MIN || op == SP_PENUM_MAX) return sp_poly_enum_proc_add(values, op, blk, add);
+  if (op == SP_PENUM_REVERSE_EACH) {   /* (Enumerable's walks the Array it reads the members into; the Struct answers) */
+    for (sp_int i = sp_poly_arr_len(values) - 1; i >= 0; i--) sp_penum_call1(blk, sp_poly_arr_get(values, i));
+    return recv;
+  }
+  sp_EqlSet seen = { NULL }; SP_GC_ROOT(seen.vals); SP_GC_ROOT(seen.tbl);
+  if (op == SP_PENUM_UNIQ) sp_eqlset_init(&seen);
   sp_PolyArray *out = sp_PolyArray_new(); SP_GC_ROOT(out);
   sp_PolyArray *keys = sp_PolyArray_new(); SP_GC_ROOT(keys);
   sp_int n = sp_poly_arr_len(values);
@@ -844,6 +873,8 @@ sp_RbVal sp_poly_struct_enum_proc_m(sp_RbVal recv, int op, sp_Proc *blk, sp_RbVa
     values = sp_poly_struct_values(recv);
     sp_RbVal e = sp_poly_arr_get(values, i); SP_GC_ROOT_RBVAL(e);
     sp_RbVal k = sp_penum_call1(blk, e); SP_GC_ROOT_RBVAL(k);
+    if (op == SP_PENUM_EACH_ENTRY) continue;
+    if (op == SP_PENUM_UNIQ) { if (sp_eqlset_insert(&seen, k)) sp_PolyArray_push(out, e); continue; }
     if (op == SP_PENUM_MAP) sp_PolyArray_push(out, k);
     else if (op == SP_PENUM_SORT_BY) { sp_PolyArray_push(out, e); sp_PolyArray_push(keys, k); }
     else if (sp_poly_truthy(k) == (op != SP_PENUM_REJECT)) {
@@ -851,5 +882,6 @@ sp_RbVal sp_poly_struct_enum_proc_m(sp_RbVal recv, int op, sp_Proc *blk, sp_RbVa
       sp_PolyArray_push(out, e);
     }
   }
+  if (op == SP_PENUM_EACH_ENTRY) return recv;
   return sp_box_poly_array(op == SP_PENUM_SORT_BY ? sp_PolyArray_by_keys_ck(out, keys) : out);
 }

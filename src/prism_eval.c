@@ -47,6 +47,7 @@ static int pev_path_call(PevCtx *c, pm_call_node_t *n, Mv *out) {
     Mv lit;
     if (!pev_eval(c, args->nodes[0], &lit) || lit.k != MV_STR) return 0;
     if (lit.s[0] == '/') { *out = lit; return 1; }
+    if (strcmp(lit.s, "..") == 0) { *out = mv_str(c->dir, strlen(c->dir), MV_STR); return 1; }
     if (strncmp(lit.s, "../", 3) != 0) return 0;
     Mv pair[2] = { mv_str(c->dir, strlen(c->dir), MV_STR), mv_str(lit.s + 3, strlen(lit.s + 3), MV_STR) };
     return pev_file_join(pair, 2, out);
@@ -155,6 +156,11 @@ static int pev_eval_call(PevCtx *c, pm_call_node_t *n, Mv *out) {
   if (!n->receiver || PM_NODE_TYPE(n->receiver) == PM_SELF_NODE || argc > 2) return 0;
   Mv r;
   if (!pev_eval(c, n->receiver, &r)) return 0;
+  if (c->own_calls) {
+    const pm_constant_t *nm = sp_pm_constant(c->parser, n->name);
+    int k = mv_call_index((const char *)nm->start, nm->length);
+    if (k >= 0 && c->own_calls[k]) c->own_call = 1;
+  }
   if (argc == 2) {
     int is_gsub = sp_pm_name_is(c->parser, n->name, "gsub");
     if ((is_gsub || sp_pm_name_is(c->parser, n->name, "sub")) && r.k == MV_STR && mv_ascii(r.s)) {

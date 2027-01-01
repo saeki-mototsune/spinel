@@ -42,7 +42,8 @@ static int oa_rows_literal(const NodeTable *nt, int node) {
    reads answer give (oa_row_use), for a table whose rows are empty literals.
    printed: a printer is handed the slot (oa_printer_takes_args).
    row_mut: a walk's block may store into the row it binds a value an
-   Integer row (bit 1) or a Float row (bit 2) cannot hold (oa_walk_arm). */
+   Integer row (bit 1) or a Float row (bit 2) cannot hold (oa_walk_arm); bits
+   4 and 8, a store into the row itself (oa_row_use), which a seed rules. */
 typedef struct OaInput {
   int slot, node;
   struct OaInput *next;
@@ -102,6 +103,14 @@ static int oa_find(OAS *sl, int n, int sidx, LocalVar *lv) {
     if (e->sidx == sidx && e->lv == lv) return g_oa_ix.tab[h];
   }
   return -1;
+}
+/* The slot of the local lv as a node of scope s names it. A define_method
+   block reads and writes its definer's locals from a scope of its own
+   (Scope.env_host), and the slot is the definer's: looked up under the
+   block's scope, a write there (`rows = [[1.5]]`) was no evidence and the
+   table it replaced was still read as one of Integer rows. */
+static int oa_find_named(Compiler *c, OAS *sl, int n, int s, LocalVar *lv) {
+  return oa_find(sl, n, c->scopes[s].env_host > 0 ? lv->owner : s, lv);
 }
 static int oa_uf_find(OAS *sl, int i) {
   while (sl[i].uf != i) { sl[i].uf = sl[sl[i].uf].uf; i = sl[i].uf; }
@@ -600,7 +609,6 @@ typedef struct {
   struct OaSpelled *named;   /* the round's names (oa_call_value_dropped), from step 4 on */
 } OaCtx;
 static int oa_ignores_block_value(Compiler *c, int call);
-static int oa_value_dropped(Compiler *c, int id);
 static void oa_walk_disc(Compiler *c, unsigned char *flags, int nc);
 static inline void oa_set_read_slot(OaCtx *ctx, int nid, int si) {
   if (si < 0 || nid < 0 || nid >= ctx->nc) return;
@@ -717,7 +725,7 @@ static int oa_ivar_write_tracked(Compiler *c, const OaCtx *ctx, int w) {
   return oa_instance_slot(c, (OaCtx *)ctx, w) >= 0;
 }
 static int oa_branches_all_valued(const NodeTable *nt, int v);
-static int oa_local_slot(Compiler *c, OaCtx *ctx, int id);
+static int oa_local_slot(Compiler *c, const OaCtx *ctx, int id);
 static int oa_is_walk_disc(Compiler *c, OaCtx *ctx, int id);
 static int oa_call_value_dropped(Compiler *c, const int *par, struct OaSpelled *named, int v, int depth);
 /* A tail's value is thrown away: where it stands, by a walk that drops it,
@@ -808,14 +816,8 @@ static int oa_is_value_ok(Compiler *c, const OaCtx *ctx, int id) {
         } }
       return oa_stmt_value_ok(c, ctx, p, id);
     }
-    if (pk == NK_LocalVariableWriteNode && ctx->has_lv_slot && nt_ref(nt, p, "value") == id) {
-      int sidx = c->nscope[p];
-      if (sidx >= 0 && sidx < c->nscopes && ctx->has_lv_slot[sidx]) {
-        const char *nm = nt_str(nt, p, "name");
-        LocalVar *lv = nm ? scope_local(&c->scopes[sidx], nm) : NULL;
-        if (lv && oa_find(ctx->sl, ctx->n, sidx, lv) >= 0) return 1;
-      }
-    }
+    if (pk == NK_LocalVariableWriteNode && ctx->has_lv_slot && nt_ref(nt, p, "value") == id &&
+        oa_local_slot(c, ctx, p) >= 0) return 1;
     if (pk == NK_InstanceVariableWriteNode && nt_ref(nt, p, "value") == id && oa_ivar_write_tracked(c, ctx, p)) return 1;
     return 0;
   }
@@ -825,12 +827,7 @@ static int oa_is_value_ok(Compiler *c, const OaCtx *ctx, int id) {
   }
   if (ctx->has_lv_slot) {
     NT_FOREACH_KIND(nt, NK_LocalVariableWriteNode, w) {
-      if (nt_ref(nt, w, "value") != id) continue;
-      int sidx = c->nscope[w];
-      if (sidx < 0 || sidx >= c->nscopes || !ctx->has_lv_slot[sidx]) continue;
-      const char *nm = nt_str(nt, w, "name");
-      LocalVar *lv = nm ? scope_local(&c->scopes[sidx], nm) : NULL;
-      if (lv && oa_find(ctx->sl, ctx->n, sidx, lv) >= 0) return 1;
+      if (nt_ref(nt, w, "value") == id && oa_local_slot(c, ctx, w) >= 0) return 1;
     }
   }
   if (ctx->flags[id] & OA_VOK_NONRET_TAIL) return 0;
@@ -958,7 +955,7 @@ static int walk_row_store_fits(Compiler *c, int v, TyKind et) {
 }
 static int walk_row_param_kept(Compiler *c, int s, const char *nm, TyKind row, int depth, int local);
 static int walk_row_variable_kept(Compiler *c, int w, TyKind row, int depth);
-static int walk_row_answers_kept(Compiler *c, const char *mn, int any_args, TyKind row, int depth);
+static int walk_row_answers_kept(Compiler *c, int ms, const char *mn, int any_args, TyKind row, int depth);
 /* A read r yielded by a method of the program (an Enumerable method a
    builtin defines in Ruby, `yield x, i` in each_with_index): the row goes
    to the block of each call of that method, whose parameter at the same
@@ -1126,7 +1123,7 @@ static int walk_row_written_kept(Compiler *c, int n, const char *nm, TyKind row,
     }
     /* a method's value: what its calls do with it */
     for (int i = 0; i < ln; i++)
-      if (lv[i] == n && (depth >= 4 || !walk_row_answers_kept(c, c->scopes[ms].name, 1, row, depth))) return 0;
+      if (lv[i] == n && (depth >= 4 || !walk_row_answers_kept(c, ms, c->scopes[ms].name, 1, row, depth))) return 0;
     int p = par && n < nt->count ? par[n] : -1;
     if (p >= 0 && nt_ref(nt, p, "value") == n && !walk_row_variable_kept(c, p, row, depth)) return 0;
     n = p >= 0 && walk_row_value_of(nt, n, p) ? p : -1;
@@ -1150,19 +1147,37 @@ static int walk_row_same_family(const Compiler *c, int a, int b) {
   for (int k = b, n = 0; k >= 0 && n < c->nclasses; k = c->classes[k].parent, n++) if (k == a) return 1;
   return a == b;
 }
+/* May call id run method ms, by what its receiver is typed? Not an instance method of a class of the program's own on
+   a builtin value (`@rows[i]` beside `def [](i)`), or on an object of a class neither above nor below it. */
+static int walk_row_call_may_run(Compiler *c, int id, int ms) {
+  const Scope *m = &c->scopes[ms];
+  int k = m->class_id, r = nt_ref(c->nt, id, "receiver");
+  if (k < 0 || m->is_cmethod || comp_class_is_module(c, &c->classes[k]) ||
+      is_builtin_reopen(c->classes[k].name) || comp_ary_root(c, k) >= 0) return 1;
+  if (r < 0 || nt_kind(c->nt, r) == NK_SelfNode) {
+    int sc = c->nscope[id], own = sc >= 0 ? c->scopes[sc].class_id : -1;
+    return own < 0 || c->scopes[sc].is_cmethod || comp_class_is_module(c, &c->classes[own]) || walk_row_same_family(c, own, k);
+  }
+  TyKind rt = infer_type(c, r);
+  if (ty_is_object(rt)) return walk_row_same_family(c, ty_object_class(rt), k);
+  return ty_is_untyped(rt) || !(ty_is_array(rt) || ty_is_ptr_array(rt) || ty_is_hash(rt) || rt == TY_STRING || rt == TY_INT);
+}
 /* The calls of name mn (any_args: also ones with arguments), each of which may answer the row: what is done to the
-   answer decides */
-static int walk_row_answers_kept(Compiler *c, const char *mn, int any_args, TyKind row, int depth) {
+   answer decides. ms is the method whose value the row is, -1 where the name alone is known (a reader). */
+static int walk_row_answers_kept(Compiler *c, int ms, const char *mn, int any_args, TyKind row, int depth) {
   const NodeTable *nt = c->nt;
   int as = WALK_ROW_ANSWERS + any_args;
-  if (walk_row_kept_has(c, -1, mn, row, as)) return 1;
+  if (walk_row_kept_has(c, ms, mn, row, as)) return 1;
+  /* (put first: a call in the method's own value (`def [](i) = @rows[i]`) asks for these answers again, which add
+     nothing; a call that does not keep the row ends the whole ask) */
+  walk_row_kept_add(c, ms, mn, row, as);
   for (int id = an_calls_named_first(c, mn); id >= 0; id = an_calls_named_next(id)) {
     int an = 0;
     if (nt_kind(nt, id) != NK_CallNode || !sp_streq(nt_str(nt, id, "name"), mn)) continue;
     nt_call_args(nt, id, &an);
-    if ((an == 0 || any_args) && !walk_row_read_kept(c, id, NULL, row, depth + 1, 1)) return 0;
+    if ((an == 0 || any_args) && (ms < 0 || walk_row_call_may_run(c, id, ms)) &&
+        !walk_row_read_kept(c, id, NULL, row, depth + 1, 1)) return 0;
   }
-  walk_row_kept_add(c, -1, mn, row, as);
   return 1;
 }
 /* Does the instance, class or global variable or the constant that write w gives the row keep it a typed one? Its
@@ -1195,7 +1210,7 @@ static int walk_row_variable_kept(Compiler *c, int w, TyKind row, int depth) {
     if (same && rk == NK_InstanceVariableReadNode) same = walk_row_same_family(c, own, comp_ivar_owner(c, r));
     if (same && !walk_row_read_kept(c, r, NULL, row, depth + 1, 1)) return 0;
   }
-  if (rk == NK_InstanceVariableReadNode && !walk_row_answers_kept(c, wn + 1, 0, row, depth)) return 0;
+  if (rk == NK_InstanceVariableReadNode && !walk_row_answers_kept(c, -1, wn + 1, 0, row, depth)) return 0;
   walk_row_kept_add(c, own, wn, row, as);
   return 1;
 }
@@ -1220,7 +1235,11 @@ static int walk_row_read_kept(Compiler *c, int r, const char *nm, TyKind row, in
      (`Array.new(n) { Array.new(m, 0) }`) would store it into a widened
      copy. On a local the row was written to, the local widened to a copy
      and the store was lost. */
-  if ((is_push_alias(cn) || sp_streq(cn, "[]=")) && !local) return 1;
+  if ((is_push_alias(cn) || sp_streq(cn, "[]=")) && !local) {
+    /* (a pushed nil widens the local instead, to a copy the push went into) */
+    for (int k = 0; is_push_alias(cn) && k < an; k++) if (nt_kind(nt, av[k]) == NK_NilNode) return 0;
+    return 1;
+  }
   if (is_push_alias(cn) || sp_streq(cn, "unshift") || sp_streq(cn, "prepend")) first = 0;
   else if (sp_streq(cn, "insert")) first = 1;
   else if (sp_streq(cn, "[]=")) first = an - 1;
@@ -1240,9 +1259,10 @@ static int walk_row_read_kept(Compiler *c, int r, const char *nm, TyKind row, in
     if (nt_kind(nt, av[k]) == NK_SplatNode) return 0;
     if (!walk_row_store_fits(c, av[k], et)) return 0;
   }
-  /* a block's value is stored: map!, collect!, fill with a block */
+  /* a block's value is stored: map!, collect!, fill with a block. A local that is a general Array by now
+     (`x = row || []`) stays one through such a call, and would take the typed row as a copy. */
   if (blk >= 0 && nt_kind(nt, blk) == NK_BlockNode && first == an &&
-      !walk_row_value_fits(infer_map_block_elem_ty(c, blk), et)) return 0;
+      (infer_type(c, r) == TY_POLY_ARRAY || !walk_row_value_fits(infer_map_block_elem_ty(c, blk), et))) return 0;
   return 1;
 }
 /* narrow_object_arrays' arm for a walk on slot S that yields the row: each,
@@ -1354,6 +1374,15 @@ static void oa_row_use(Compiler *c, OaCtx *ctx, int S, int rd) {
   int argc; const int *argv = nt_call_args(nt, p, &argc);
   int blk = nt_ref(nt, p, "block");
   if (!nm || (blk >= 0 && nt_kind(nt, blk) != NK_BlockNode)) { sl[S].row_escape = 1; return; }
+  /* `t[i] << 0.5`, `t[i][j] = "s"`: a value of another kind stored into the row itself. A typed row has no place for
+     it and the emitter refuses the program, though the store may never run: a boxed row checks it where it is stored.
+     (4 and 8: a seeded table keeps its rows, and the store contradicts the seed) */
+  if (blk < 0 && argc >= 1 && (is_push_alias(nm) || sp_streq(nm, "[]=")))
+    for (int a = is_push_alias(nm) ? 0 : argc - 1; a < argc; a++) {
+      if (nt_kind(nt, argv[a]) == NK_SplatNode) continue;
+      if (!walk_row_store_fits(c, argv[a], TY_INT)) sl[S].row_mut |= 4;
+      if (!walk_row_store_fits(c, argv[a], TY_FLOAT)) sl[S].row_mut |= 8;
+    }
   if (is_push_alias(nm) && argc >= 1 && blk < 0) {
     for (int a = 0; a < argc; a++) {
       TyKind at = nt_kind(nt, argv[a]) == NK_SplatNode ? TY_UNKNOWN : infer_type(c, argv[a]);
@@ -4812,7 +4841,7 @@ static int oa_yield_write_value_dropped(Compiler *c, int w) {
   }
   return seen > 0;
 }
-static int oa_value_dropped(Compiler *c, int id) {
+int oa_value_dropped(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
   const int *par = comp_parent_map(c);
   VpUp up;
@@ -6478,11 +6507,11 @@ static int oa_instance_slot(Compiler *c, OaCtx *ctx, int id) {
   return slot;
 }
 
-static int oa_local_slot(Compiler *c, OaCtx *ctx, int id) {
+static int oa_local_slot(Compiler *c, const OaCtx *ctx, int id) {
   int s = c->nscope[id];
-  if (s < 0 || s >= c->nscopes || !ctx->has_lv_slot || !ctx->has_lv_slot[s]) return -1;
+  if (s < 0 || s >= c->nscopes || !ctx->has_lv_slot || !(ctx->has_lv_slot[s] || c->scopes[s].env_host > 0)) return -1;
   LocalVar *lv = scope_local_node(c->nt, &c->scopes[s], id);
-  return lv ? oa_find(ctx->sl, ctx->n, s, lv) : -1;
+  return lv ? oa_find_named(c, ctx->sl, ctx->n, s, lv) : -1;
 }
 
 /* Readers share the existing field-name limit with the slot analysis.
@@ -6622,6 +6651,11 @@ static int oa_empty_rows(Compiler *c, const OAS *root, int cls) {
   return rows;
 }
 
+/* Is slot s a local of a builtin's Enumerable copy? */
+static int oa_enum_copy_param(Compiler *c, const OAS *s) {
+  const char *mn = s->sidx >= 0 && s->sidx < c->nscopes ? c->scopes[s->sidx].name : NULL;
+  return !mn || strncmp(mn, "__enum_", 7) == 0;
+}
 /* narrow_object_arrays' step 4b: a call on another call's value. Its
    receiver is the slot that call answers (call_ret: a method's return slot,
    a filter's result), so `f(a).size` or `a.select { }.each { }` is a
@@ -6668,6 +6702,12 @@ static void oa_call_value_uses(Compiler *c, OaCtx *ctx, const unsigned char *dea
     int a = g_oa_carg_node[k];
     if (a >= 0 && a < nc && ctx->call_ret[a] >= 0) {
       oa_uf_union(ctx->sl, ctx->call_ret[a], g_oa_carg_slot[k]);
+      g_oa_carg_node[k] = -1;
+    }
+    /* a map with a block builds a new Array, classified as one a local is written is (not an Enumerable copy's
+       receiver: oa_call_edges takes no rows there) */
+    else if (a >= 0 && is_map_alias(nt_str(nt, a, "name")) && nt_ref(nt, a, "block") >= 0 && !oa_enum_copy_param(c, &ctx->sl[g_oa_carg_slot[k]])) {
+      oa_classify_value(c, ctx->sl, ctx->n, ctx->read_slot, ctx->call_ret, ctx->claimed, g_oa_carg_slot[k], a);
       g_oa_carg_node[k] = -1;
     }
     else if (a >= 0) {
@@ -6736,7 +6776,7 @@ static int oa_target_slot(Compiler *c, OAS *sl, int n, int t) {
   }
   if (nt_kind(nt, t) != NK_LocalVariableTargetNode) return -1;
   LocalVar *lv = oa_scope_local_node(c, t);
-  return lv ? oa_find(sl, n, c->nscope[t], lv) : -1;
+  return lv ? oa_find_named(c, sl, n, c->nscope[t], lv) : -1;
 }
 /* Step 5f: `x, y = m(...)` where m answers a fixed tuple (`[a, b]` last, or
    `return a, b`) and every call of m is taken apart so: target i holds
@@ -8356,7 +8396,8 @@ static int oa_call_value_dropped(Compiler *c, const int *par, OaSpelled *named, 
   if (ecopy >= 0 && nt_kind(nt, ecopy) == NK_DefNode) {
     int ms = -1;
     for (int i = 0; i < c->nscopes && ms < 0; i++) if (c->scopes[i].def_node == ecopy) ms = i;
-    return ms >= 0 && oa_def_yields_dropped(c, par, named, ms, depth);
+    /* (a copy no call runs, left out of the analysis: its yields are not read) */
+    return ms >= 0 && !an_reach_skips(c, ms) && oa_def_yields_dropped(c, par, named, ms, depth);
   }
   int recv = nt_ref(nt, call, "receiver"), cls = -1;
   if (recv < 0 || nt_kind(nt, recv) == NK_SelfNode) {
@@ -8630,8 +8671,8 @@ static void oa_resolve_components(Compiler *c, OAS *sl, int n) {
   /* a table whose rows a walk's block may store another kind of value
      into keeps its rows boxed */
   for (int i = 0; i < n; i++)
-    if (oa_uf_find(sl, i) == i && ((sl[i].cls == OA_CLS_IA && (sl[i].row_mut & 1)) ||
-                                   (sl[i].cls == OA_CLS_FA && (sl[i].row_mut & 2))))
+    if (oa_uf_find(sl, i) == i && ((sl[i].cls == OA_CLS_IA && (sl[i].row_mut & (sl[i].seeded ? 1 : 5))) ||
+                                   (sl[i].cls == OA_CLS_FA && (sl[i].row_mut & (sl[i].seeded ? 2 : 10)))))
       sl[i].alive = 0;
   /* a nested scalar table at a method's branch tail is handed on boxed by reference (#4486); any other
      narrowed Array there would meet a boxed or general Array return */

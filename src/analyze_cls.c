@@ -47,7 +47,6 @@
 #include <limits.h>
 #include "builtin_names.h"
 #include "call_plan.h"
-#include "codegen_call_arms.h"
 #include "holder.h"
 #include "method_table_check.h"
 #include "sp_strtab.h"
@@ -571,12 +570,14 @@ static int cf_set_classless(CF *f, int pidx) {
 }
 /* the Class object of k: a member past the classes */
 static int cf_classval(CF *f, int k) { return cf_single(f, k + f->c->nclasses); }
-/* the Class objects of the instance classes of set pidx */
+/* the Class objects of the instance classes of set pidx (an object with methods
+   of its own answers the class it was made of) */
 static int cf_classvals_of(CF *f, int pidx) {
   if (pidx == CF_ALL) return CF_ALL;
   const ClsSet *x = &f->pool[pidx];
   int b = cf_tb(f, 0);
-  for (int k = cls_set_next(x, -1); k >= 0 && k < f->c->nclasses; k = cls_set_next(x, k)) cf_tb_bit(f, b, k + f->c->nclasses);
+  for (int k = cls_set_next(x, -1); k >= 0 && k < f->c->nclasses; k = cls_set_next(x, k))
+    cf_tb_bit(f, b, singleton_visible_ci(f->c, k) + f->c->nclasses);
   return cf_pool_tb(f, b, 0, 0);
 }
 
@@ -2533,22 +2534,28 @@ static void cf_all_params_at(CF *f, int mi, int line) {
   if (m->blk_param && m->blk_param[0]) cf_add_set_at(f, cf_lv_in(f, mi, m->blk_param), CF_ALL, line);
 }
 #define cf_all_params(f, mi) cf_all_params_at((f), (mi), __LINE__)
+/* The type of a parameter of a method the host calls whose C slot is a
+   number or a bool, else TY_UNKNOWN: it holds what the host passes. An
+   Integer, Float or bool seed on such a parameter never gives way
+   (param_seed_holds keeps a host's Integer, and the other rules are a
+   container's), and --ext-class's sp_ext_send converts each argument to the
+   slot's type, so whoever calls the method, the parameter holds that builtin
+   and nothing else */
+TyKind ext_param_scalar(const LocalVar *lv) {
+  TyKind t = lv && lv->rbs_seeded && !lv->rbs_nilable ? lv->rbs_type : TY_UNKNOWN;
+  /* (under --int-overflow=promote an Integer's slot is a boxed sp_RbVal
+     the entry does not check, so it holds what the host passes) */
+  if (t == TY_INT && g_promote_mode) return TY_UNKNOWN;
+  return t == TY_INT || t == TY_FLOAT || t == TY_BOOL ? t : TY_UNKNOWN;
+}
 /* The parameters of a method the host calls (an --ext-entry or --ext-class
-   method): what the host holds, except where the parameter's C slot is a
-   number or a bool. An Integer, Float or bool seed on such a parameter
-   never gives way (param_seed_holds keeps a host's Integer, and the other
-   rules are a container's), and --ext-class's sp_ext_send converts each
-   argument to the slot's type, so whoever calls the method, the parameter
-   holds that builtin and nothing else */
+   method): what the host holds, except a number or a bool */
 static void cf_host_params_at(CF *f, int mi, int line) {
   Scope *m = &f->c->scopes[mi];
   for (int i = 0; i < m->nparams; i++) {
     LocalVar *lv = m->pnames[i] ? scope_local(m, m->pnames[i]) : NULL;
-    TyKind t = lv && lv->ext_abi && lv->rbs_seeded && !lv->rbs_nilable ? lv->rbs_type : TY_UNKNOWN;
-    /* (under --int-overflow=promote an Integer's slot is a boxed sp_RbVal
-       the entry does not check, so it holds what the host passes) */
-    if (t == TY_INT && g_promote_mode) t = TY_UNKNOWN;
-    if (t != TY_INT && t != TY_FLOAT && t != TY_BOOL) { cf_add_set_at(f, cf_param_el(f, mi, i), CF_ALL, line); continue; }
+    TyKind t = lv && lv->ext_abi ? ext_param_scalar(lv) : TY_UNKNOWN;
+    if (t == TY_UNKNOWN) { cf_add_set_at(f, cf_param_el(f, mi, i), CF_ALL, line); continue; }
     unsigned long long bk[CLS_BK_WORDS] = { 0 };
     if (t == TY_BOOL) { cf_bk_bit(bk, CORE_TRUECLASS); cf_bk_bit(bk, CORE_FALSECLASS); }
     else cf_bk_bit(bk, t == TY_INT ? CORE_INTEGER : CORE_FLOAT);
@@ -4225,7 +4232,17 @@ static void cf_construct_ut(CF *f, int v, int x, const int *argv, int argc, int 
   if (blk >= 0 && nt_kind(nt, blk) == NK_BlockNode) cf_all_block_params(f, blk);
 }
 
+/* May `x.new` run class x's own method_missing: a class of its chain hides `new`, or an undef of the name is about? */
+static int cf_new_missing(Compiler *c, int x) {
+  if (x < 0 || x >= c->nclasses || comp_cmethod_in_chain(c, x, "method_missing", NULL) < 0) return 0;
+  if (elab_name_has_undef(c, "new")) return 1;
+  for (int k = x, d = 0; k >= 0 && k < c->nclasses && d <= c->nclasses; k = c->classes[k].parent, d++)
+    if (elab_history_vis_word(c, k, 1, "new")) return 1;
+  return 0;
+}
 static void cf_construct(CF *f, int v, int x, const int *argv, int argc, int blk, const char *nm) {
+  /* (the call is rewritten to the hook's once these facts are solved, and keeps the fact: its value is what that gives) */
+  if (v >= 0 && is_new_name(nm) && cf_new_missing(f->c, x)) cf_all(f, v);
   cf_construct_ut(f, v, x, argv, argc, blk, nm, NULL, NULL, NULL, NULL, NULL);
 }
 
@@ -5295,6 +5312,19 @@ static void cf_call_any_at(CF *f, int v, const char *nm, const int *argv, int ar
   CFByName *b = cf_byname(f, nm);
   for (int i = 0; i < b->n; i++) { cf_bind_args(f, b->mi[i], argv, argc); cf_bind_block(f, b->mi[i], blk); }
   for (int i = 0; i < b->ncm; i++) { cf_bind_args(f, b->cmi[i], argv, argc); cf_bind_block(f, b->cmi[i], blk); }
+  /* (the lists hold the last version of a method: one with several is called
+     through its entry, whose body hands each version the arguments. A
+     class that holds one version alone answers with it, or as an ancestor
+     that is asked here: ver_holders) */
+  if (b->versioned) {
+    int ut_mi[CF_UT_CAP], ut_r[CF_UT_CAP], nut = 0, nh;
+    const int *hold = ver_holders(c, nm, &nh);
+    for (int i = 0; i < nh; i++) {
+      int mi = call_target(c, v, hold[2 * i], nm, hold[2 * i + 1] ? CT_CMETHOD : 0, NULL);
+      hold = ver_holders(c, nm, &nh);   /* (the lookup may have moved the pool) */
+      (void)cf_user_target_once(f, v, mi, argv, argc, blk, ut_mi, ut_r, &nut);
+    }
+  }
   if (b->nwr) {
     const char *ivn = ivar_name_of(name_keep(nm, strlen(nm) - 1));
     for (int i = 0; i < b->nwr; i++)
@@ -7670,6 +7700,11 @@ static int cf_exec_call(CF *f, const char *nm) {
   if (cf_exec_name(nm)) return 1;
   if (!nm) return 0;
   CFByName *b = cf_byname(f, nm);
+  /* A missing call such as builder.top { mid.low } can hand its block
+     to method_missing and on to instance_eval. Keep known names like
+     each on their own path. */
+  if (!b->n && !b->ncm && !bop_any_answers(nm) && !builtin_method_known_any(nm) && !builtin_cmethod_name_any(nm))
+    b = cf_byname(f, METHOD_MISSING_NAME);
   for (int i = 0; i < b->n; i++) if (f->exec_esc[b->mi[i]]) return 1;
   for (int i = 0; i < b->ncm; i++) if (f->exec_esc[b->cmi[i]]) return 1;
   /* `new` hands its block to initialize */

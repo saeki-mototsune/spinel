@@ -56,16 +56,23 @@ static int call_is_chain_receiver_with_block(Compiler *c, int id) {
        time (#4331). */
     /* to_a / entries ignore their block: `arr.map.to_a { }` is the
        Enumerator's elements */
-    { const char *cn = nt_str(nt, n, "name");
+    { const char *cn = nt_str(nt, n, "name"), *in = nt_str(nt, id, "name");
       if (cn && (sp_streq(cn, "each") || is_to_array_alias(cn) || is_with_object_alias(cn))) return 0;
       /* then and tap hand the block the Enumerator itself, and an instance_eval
          runs it on that: untyped, the block had nil for it */
       if (cn && (is_tap_alias(cn) || is_instance_eval_family(cn))) return 0;
+      /* these have no chain emitter either: over a blockless map, select or reject, whose walk no answer of the
+         block's stops, each reads the elements (`arr.map.sum { }` is `arr.sum { }`). Untyped, the call raised
+         NoMethodError */
+      static const char *const walks[] = {
+        "sum", "count", "inject", "reduce", "any?", "all?", "none?", "one?", "to_h", "uniq", "min", "max", "minmax",
+        "minmax_by", "sort", "take_while", "drop_while", "find_index", "chunk_while", "slice_when", "reverse_each",
+        "each_slice", "each_cons", "zip", "cycle", NULL };
+      if (cn && in && poly_blockless_enum_name(in) && str_in(cn, walks)) return 0;
       /* an endless `cycle` is no chain emitter's: its map, select,
          take_while and the rest ask the Enumerator, which they walk a step
          at a time (desugar_enum_walk_calls, the streaming emitters).
          Untyped, the call raised NoMethodError */
-      const char *in = nt_str(nt, id, "name");
       if (in && sp_streq(in, "cycle") && nt_ref(nt, id, "arguments") < 0) return 0; }
     return 1;
   }
@@ -1279,6 +1286,15 @@ int infer_array_reduce(Compiler *c, int id, TyKind rt, TyKind *out) {
   { *out = ty_array_elem(rt); return 1; }
 }
 
+/* Infer the empty operand's kind before a method ending in a splice
+   settles on a void return. mark_empty_array_operands runs later. */
+static TyKind splice_value_type(Compiler *c, int v) {
+  TyKind t = infer_type(c, v);
+  if (t == TY_UNKNOWN && an_bare_empty_container(c, v) && an_empty_container_kind(c, v) == 1)
+    return TY_POLY_ARRAY;
+  return t;
+}
+
 int infer_array_call(Compiler *c, int id, TyKind rt, TyKind *out) {
   const NodeTable *nt = c->nt;
   const char *name = view_swap_name(c, id);
@@ -1552,11 +1568,11 @@ int infer_array_call(Compiler *c, int id, TyKind rt, TyKind *out) {
        infers TY_POLY; a typed receiver's emitter yields the raw RHS value. */
     if (sp_streq(name, "[]=") && argc == 2) {
       if (infer_type(c, argv[0]) == TY_RANGE || infer_type(c, argv[0]) == TY_FLOAT_RANGE)
-        { *out = rt == TY_POLY_ARRAY ? TY_POLY : infer_type(c, argv[1]); return 1; }
+        { *out = rt == TY_POLY_ARRAY ? TY_POLY : splice_value_type(c, argv[1]); return 1; }
       { *out = ty_array_elem(rt); return 1; }
     }
     if (sp_streq(name, "[]=") && argc == 3)
-      { *out = rt == TY_POLY_ARRAY ? TY_POLY : infer_type(c, argv[2]); return 1; }
+      { *out = rt == TY_POLY_ARRAY ? TY_POLY : splice_value_type(c, argv[2]); return 1; }
     /* assoc / rassoc given a number of arguments but one (an ArgumentError)
        on a poly array: the row states the call with one */
     if ((sp_streq(name, "assoc") || sp_streq(name, "rassoc")) && argc != 1 && rt == TY_POLY_ARRAY)
@@ -1983,7 +1999,11 @@ int infer_object_call(Compiler *c, int id, TyKind rt, TyKind *out) {
       }
       return 1;
     }
-    if (is_text_conversion(name)) { *out = TY_STRING; return 1; }
+    if (is_text_conversion(name)) {
+      /* (a reopened builtin exception's #inspect answers for a subclass, which may be no String) */
+      *out = is_inspect_name(name) && class_is_exc_subclass(c, cid) && exc_has_nonstring_inspect_override(c) ? TY_POLY : TY_STRING;
+      return 1;
+    }
   }
   return 0;
 }
@@ -2077,9 +2097,8 @@ int ostruct_member_read(Compiler *c, int id, TyKind rt) {
 
 /* See compiler.h. delete_field (1) or the block form's test
    __ostruct_deletable (2) on a boxed value an OpenStruct can reach, with one
-   plain argument and no block, when no class of the program answers
-   delete_field: the member leaves when the value is an OpenStruct, and any
-   other value raises NoMethodError (emit_call_openstruct_arms). */
+   plain argument and no block. When a class of the program also answers
+   delete_field, desugar_ostruct_boxed_writer marks the builtin arm. */
 int ostruct_boxed_delete_call(Compiler *c, int id, TyKind rt) {
   const NodeTable *nt = c->nt;
   if (nt_kind(nt, id) != NK_CallNode || !sp_feature_required("ostruct")) return 0;
@@ -2090,7 +2109,7 @@ int ostruct_boxed_delete_call(Compiler *c, int id, TyKind rt) {
   int argc = 0;
   const int *argv = call_args(nt, id, &argc);
   if (argc != 1 || nt_kind(nt, argv[0]) == NK_SplatNode || nt_kind(nt, argv[0]) == NK_KeywordHashNode) return 0;
-  if (rt != TY_POLY || an_user_defines_or_reads(c, "delete_field")) return 0;
+  if (rt != TY_POLY || (!cplan_builtin_call(c, id) && an_user_defines_or_reads(c, "delete_field"))) return 0;
   return cls_fact_may_ostruct(c, recv) ? k : 0;
 }
 
@@ -2212,7 +2231,8 @@ static int infer_poly_merge_or_to_json(PolyCallCtx *p, TyKind *out) {
       (!ty_is_object(rt) ||
        (ty_object_class(rt) >= 0 &&
         call_target(c, p->id, ty_object_class(rt), "to_json", CT_METHODS, NULL) < 0))) {
-    *out = (rt == TY_POLY && !an_builtin_only_p() && an_user_ret_disagrees(c, p->id, "to_json", TY_STRING))
+    *out = ((rt == TY_POLY || rt == TY_CLASS) && !an_builtin_only_p() &&
+            (an_user_ret_disagrees(c, p->id, "to_json", TY_STRING) || cplan_json_class_ret_disagrees(c, p->id)))
              ? TY_POLY : TY_STRING;
     return 1;
   }
@@ -2509,6 +2529,14 @@ static int infer_poly_enum_str_surface(PolyCallCtx *p, TyKind *out) {
 
 /* Post-merge/to_json surface on TY_POLY: scan, exceptions, Time/Proc, OpenStruct,
    collection/string mutators, Data#with, and Class#new. */
+/* Does an attribute of the name, in some class of the program, hold anything but a String? */
+static int reader_beside_strings(Compiler *c, int id, const char *name) {
+  for (int k = 0; k < c->nclasses; k++) {
+    TyKind t = TY_UNKNOWN;
+    if (attr_reader_ty(c, id, k, name, &t) && t != TY_STRING && t != TY_UNKNOWN) return 1;
+  }
+  return 0;
+}
 static int infer_poly_post_surface(PolyCallCtx *p, TyKind *out) {
   Compiler *c = p->c;
   const NodeTable *nt = p->nt;
@@ -2535,8 +2563,8 @@ static int infer_poly_post_surface(PolyCallCtx *p, TyKind *out) {
        sp_streq(name, "backtrace") || sp_streq(name, "cause") ||
        sp_streq(name, "full_message") || sp_streq(name, "detailed_message") || exc_own_acc(c, name) ||
        (an_exc_um_reentry(id) && exc_um_only_acc(name)))) {
-    *out = (sp_streq(name, "message") && !exc_has_nonstring_msg_override(c)) ||
-           is_exception_full_message(name) ? TY_STRING : TY_POLY;
+    *out = ((sp_streq(name, "message") && !exc_has_nonstring_msg_override(c)) || is_exception_full_message(name)) &&
+           !(pctx_udr(p) && reader_beside_strings(c, id, name)) ? TY_STRING : TY_POLY;
     return 1;
   }
   if (!has_blk && !pctx_urdm(p)) {
@@ -2613,6 +2641,7 @@ static int infer_poly_post_surface(PolyCallCtx *p, TyKind *out) {
       { "pop",         0, 0,          APR_NO_BLOCK, TY_POLY       },
       { "shift",       0, 0,          APR_NO_BLOCK, TY_POLY       },
       { "insert",      1, APR_AC_ANY, APR_NO_BLOCK, TY_POLY       },
+      { "set_backtrace", 1, 1,        APR_NO_BLOCK, TY_POLY       },
       { "to_sym",      0, 0,          APR_NO_BLOCK, TY_SYMBOL     },
       { "intern",      0, 0,          APR_NO_BLOCK, TY_SYMBOL     },
       { "reduce",      0, 1,          APR_REQ_BLOCK, TY_POLY      },
@@ -2645,7 +2674,7 @@ int infer_poly_call(Compiler *c, int id, TyKind rt, TyKind *out) {
   const NodeTable *nt = c->nt;
   const char *name = view_swap_name(c, id);
   if (!name) return 0;
-  if (sp_streq(name, "__to_h_subject") || sp_streq(name, "__to_h_key_subject") || sp_streq(name, "__to_h_blk")) {
+  if (sp_streq(name, "__to_h_subject") || sp_streq(name, "__to_h_key_subject") || sp_streq(name, "__to_h#blk")) {
     *out = TY_POLY;
     return 1;
   }

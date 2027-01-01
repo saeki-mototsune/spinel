@@ -332,7 +332,7 @@ enum { SP_ENUM_DER_PAIRS, SP_ENUM_DER_SLICES, SP_ENUM_DER_CONS };
    same numbers; has_ary tells the two apart) */
 enum { SP_ENUM_ARY_PAIRS = SP_ENUM_DER_PAIRS, SP_ENUM_ARY_SLICES = SP_ENUM_DER_SLICES,
        SP_ENUM_ARY_CONS = SP_ENUM_DER_CONS, SP_ENUM_ARY_EACH, SP_ENUM_ARY_REV,
-       SP_ENUM_ARY_BSEARCH };
+       SP_ENUM_ARY_BSEARCH, SP_ENUM_ARY_INDEX, SP_ENUM_ARY_KEY, SP_ENUM_ARY_VALUE };
 /* An Enumerator over the Array arr (boxed) that reads it as it is walked:
    its items, laid out from the Array as the kind (SP_ENUM_ARY_*) lays them
    out (the offset or the group size arg), again whenever the Array has
@@ -411,6 +411,14 @@ static inline sp_Enumerator *sp_enum_inherit_size(sp_Enumerator *r, const sp_Enu
   if (e && e->size_own == 3) sp_enum_own(r, e->size);
   else if (e && e->size_own) r->size_own = 2;
   return r;
+}
+
+/* What a whole walk of e's source answers: the source, but for an OpenStruct's
+   each_pair, which walks the member table and answers the OpenStruct its
+   label names (sp_enum_set_insp). */
+static inline sp_RbVal sp_enum_source_answer(const sp_Enumerator *e) {
+  if (e->insp_meth && e->insp_src.tag == SP_TAG_OBJ && e->insp_src.cls_id == SP_BUILTIN_OPENSTRUCT) return e->insp_src;
+  return e->source;
 }
 
 #endif

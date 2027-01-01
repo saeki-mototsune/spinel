@@ -187,6 +187,12 @@ static int ic_calls(Compiler *c, int id, IcSink *s, IcMode mode) {
   }
   free(big);
   if (mode != IC_ROWS && ic_tests_regexp(c, id)) ic_builtin_callbacks(s, "===", "Regexp", id, BCR_ARG, 0);
+  /* a case/in of several arms that none takes hands its subject to the error as the message, which is its to_str */
+  if (mode != IC_ROWS && nt_kind(nt, id) == NK_CaseMatchNode && nt_ref(nt, id, "else_clause") < 0) {
+    int arms = 0;
+    nt_arr(nt, id, "conditions", &arms);
+    if (arms > 1) ic_push(s, "to_str", nt_ref(nt, id, "predicate"), 0, 0, NULL);
+  }
   /* an index-and/or-write is a call of `[]=` on its receiver with its index as the argument: the index's
      to_int is as much its callback as a call's */
   NodeKind nk = nt_kind(nt, id);
@@ -350,7 +356,8 @@ int ic_held_rows_name(Compiler *c, int id, const char *name) {
    port, a loaded object, a name asked through rb_check_funcall), or by a
    node's syntax. */
 int ic_core_callback(const char *name, int class_side) {
-  unsigned roles = bop_callback_roles(name) & BCR_HANDED;   /* (an object it makes is no value it is handed) */
+  /* (an object it makes is no value it is handed; json's generator calls to_json only where the program has json) */
+  unsigned roles = builtin_name_unloaded(name) ? 0 : bop_callback_roles(name) & BCR_HANDED;
   if (class_side) return (roles & (BCR_CLASS | BCR_HOOK)) != 0 || (nt_implied_name_sides(name) & NTS_CLASS) != 0;
   return (roles & ~(unsigned)(BCR_CLASS | BCR_HOOK)) != 0 || (nt_implied_name_sides(name) & NTS_INST) != 0;
 }

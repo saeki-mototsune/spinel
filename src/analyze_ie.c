@@ -401,7 +401,8 @@ int ie_call_kwhash(Compiler *c, int id) {
    `def m(p..., &b); instance_exec(tbody..., &b); end`, the node to bind/emit
    for the block's p-th parameter: the p-th trampoline-body arg, with a read of
    one of the trampoline's own positional params rewritten to the matching
-   caller argument. Returns -1 when out of range, when not such a trampoline, or
+   caller argument, or to its default where the caller passed none. Returns -1 when
+   out of range, when not such a trampoline, or
    when tbody uses a splat (the existing 1:1 forwarding path handles that).
    ie_tramp_effective_argc returns the tbody arg count (or -1 to bail). */
 static int ie_tramp_body_args(Compiler *c, int caller_id, const int **tav_out, Scope **ms_out) {
@@ -440,7 +441,8 @@ int ie_tramp_effective_arg(Compiler *c, int caller_id, int p) {
     for (int j = 0; j < ms->nparams; j++) {
       if (ms->pnames[j] && an && sp_streq(ms->pnames[j], an)) {
         int cac; const int *cav = nt_call_args(nt, caller_id, &cac);
-        return j < cac ? cav[j] : -1;
+        if (j < cac) return cav[j];
+        return ms->pdefault ? ms->pdefault[j] : -1;
       }
     }
   }
@@ -461,6 +463,7 @@ static int ie_class_runner_target(Compiler *c, int id, int sci, MethodLookup *ml
 }
 static int ie_class_value_target(Compiler *c, int id, int recv, TyKind rt, int blk, int *rb, int *cls_ie_out);
 static int ie_forward_hops;
+static int ie_forward_split;    /* the forward depends on block.arity <= 0 */
 static int ie_forward_object;   /* the trace went through a method of Object's */
 
 /* Not re-walked per call: a poly receiver re-walks every class's method at every hop, exponential in the hop depth. */
@@ -514,18 +517,70 @@ static int ie_join_class_fwd(int acc, int f) {
   return IE_FWD_CLASS - (2 * (tc + 1) + ((ea | eb) & 1));
 }
 
+/* A builder can run a block of nonpositive arity on itself and pass
+   itself to a block of positive arity. Match the two arms together. */
+static int ie_arity_arm(const NodeTable *nt, int node, const char *blk) {
+  int pred = nt_ref(nt, node, "predicate");
+  if (pred < 0 || nt_kind(nt, pred) != NK_CallNode || !sp_streq(nt_str(nt, pred, "name"), "<=")) return -1;
+  int n, r = nt_ref(nt, pred, "receiver");
+  const int *args = nt_call_args(nt, pred, &n);
+  if (n != 1 || nt_kind(nt, args[0]) != NK_IntegerNode || nt_int(nt, args[0], "value", -1) != 0 ||
+      r < 0 || nt_kind(nt, r) != NK_CallNode || !sp_streq(nt_str(nt, r, "name"), "arity")) return -1;
+  int b = nt_ref(nt, r, "receiver");
+  if (b < 0 || nt_kind(nt, b) != NK_LocalVariableReadNode || !sp_streq(nt_str(nt, b, "name"), blk)) return -1;
+  int sub = nt_ref(nt, node, "subsequent"), st = nt_ref(nt, node, "statements");
+  if (sub < 0 || nt_kind(nt, sub) != NK_ElseNode || st < 0) return -1;
+  const int *body = nt_arr(nt, st, "body", &n);
+  if (n != 1 || nt_kind(nt, body[0]) != NK_CallNode || !sp_streq(nt_str(nt, body[0], "name"), "instance_eval")) return -1;
+  int eval = body[0], es = nt_ref(nt, sub, "statements");
+  int arg = nt_ref(nt, eval, "block");
+  if (es < 0 || arg < 0 || nt_kind(nt, arg) != NK_BlockArgumentNode) return -1;
+  int expr = nt_ref(nt, arg, "expression");
+  if (expr < 0 || nt_kind(nt, expr) != NK_LocalVariableReadNode || !sp_streq(nt_str(nt, expr, "name"), blk)) return -1;
+  body = nt_arr(nt, es, "body", &n);
+  if (n != 1) return -1;
+  int y = body[0];
+  if (nt_kind(nt, y) == NK_CallNode && sp_streq(nt_str(nt, y, "name"), "call")) {
+    int recv = nt_ref(nt, y, "receiver");
+    if (recv < 0 || nt_kind(nt, recv) != NK_LocalVariableReadNode || !sp_streq(nt_str(nt, recv, "name"), blk)) return -1;
+  } else if (nt_kind(nt, y) != NK_YieldNode) return -1;
+  args = nt_call_args(nt, y, &n);
+  return n == 1 && nt_kind(nt, args[0]) == NK_SelfNode ? eval : -1;
+}
+
 /* (*rb set when a hop hands the block to a receiver other than its own self) */
 static int ie_forward_find(Compiler *c, int node, const Scope *s, int self_cls, int depth, int *rb, int *yielded) {
   const NodeTable *nt = c->nt;
   if (node < 0 || depth > 64) return -1;
   NodeKind k = nt_kind(nt, node);
   if (nt_is_class_mod_def_kind(k)) return -1;
+  if (k == NK_IfNode && !yielded && s->blk_param[0]) {
+    int arm = ie_arity_arm(nt, node, s->blk_param);
+    if (arm >= 0) {
+      ie_forward_split = 1;
+      return ie_forward_find(c, arm, s, self_cls, depth + 1, rb, yielded);
+    }
+  }
   /* An ordinary yield invokes the same block with its lexical self.
      A sibling instance_exec cannot supply self for both invocations. */
   if (k == NK_YieldNode) {
     if (!yielded) return IE_FWD_AMBIG;
     *yielded = 1;
     return -1;
+  }
+  /* A class's own instance_eval which hands the block on by `super` rebinds it
+     as the parent's method does, the builtin where no parent defines one. */
+  if ((k == NK_SuperNode || k == NK_ForwardingSuperNode) && s->name && is_instance_eval_family(s->name) &&
+      !s->is_cmethod && s->class_id >= 0 && self_cls >= 0) {
+    int barg = nt_ref(nt, node, "block");
+    int bexpr = barg >= 0 && nt_kind(nt, barg) == NK_BlockArgumentNode ? nt_ref(nt, barg, "expression") : -1;
+    const char *bvn = bexpr >= 0 ? nt_str(nt, bexpr, "name") : NULL;
+    if (barg < 0 || (nt_kind(nt, barg) == NK_BlockArgumentNode &&
+                     (bexpr < 0 || (bvn && s->blk_param && sp_streq(bvn, s->blk_param))))) {
+      int mi = cplan_super_target(c, node, (Scope *)s, NULL);
+      if (mi < 0) return self_cls;
+      return ie_forward_find(c, c->scopes[mi].body, &c->scopes[mi], self_cls, depth + 1, rb, yielded);
+    }
   }
   if (k == NK_CallNode) {
     const char *cn = nt_str(nt, node, "name");
@@ -543,7 +598,8 @@ static int ie_forward_find(Compiler *c, int node, const Scope *s, int self_cls, 
         if (cm && rcls < 0 && r >= 0 && nt_kind(nt, r) == NK_SelfNode && s->is_cmethod) rcls = self_cls;
         int other = r >= 0 && nt_kind(nt, r) != NK_SelfNode;
         if (is_instance_eval_family(cn) &&
-            !(cm && rcls >= 0 && call_target(c, node, rcls, cn, CT_CMETHOD, NULL) >= 0)) {
+            !(rcls >= 0 && (cm ? call_target(c, node, rcls, cn, CT_CMETHOD, NULL) >= 0
+                               : cplan_ie_own_class(c, node, rcls) && elab_instance_settled(c, rcls, cn, 1)))) {
           if (!cm && (r < 0 || rcls >= 0)) { *rb |= other; return rcls; }
           if (cm) {
             int tc = rcls >= 0 ? rcls
@@ -666,15 +722,17 @@ static int ie_forward_target_at(Compiler *c, int call, int cls, int cm, const ch
   int *memo = ie_forward_memo_slot(c, mi, (cls + 1) * 16 + ie_forward_hops);
   if (*memo != INT_MIN) {
     int val = *memo, *by = ie_forward_memo_slot(c, mi, -1 - ((cls + 1) * 16 + ie_forward_hops));
-    if (*by == 1) ie_forward_object = 1;
+    if (*by > 0) { ie_forward_object |= *by & 1; ie_forward_split |= *by >> 1; }
     if (val >= 0) *rb |= val & 1;
     return val < 0 ? val : val >> 1;
   }
-  int other = 0, object = ie_forward_object;
-  ie_forward_object = 0;
+  int other = 0, object = ie_forward_object, split = ie_forward_split;
+  ie_forward_object = ie_forward_split = 0;
   int t = ie_forward_find(c, s->body, s, cls, 0, &other, NULL);
   if (t == IE_FWD_AMBIG) t = -1;
-  if (ie_forward_object) *ie_forward_memo_slot(c, mi, -1 - ((cls + 1) * 16 + ie_forward_hops)) = 1;
+  int flags = ie_forward_object | (ie_forward_split << 1);
+  if (flags) *ie_forward_memo_slot(c, mi, -1 - ((cls + 1) * 16 + ie_forward_hops)) = flags;
+  ie_forward_split |= split;
   ie_forward_object |= object;
   *ie_forward_memo_slot(c, mi, (cls + 1) * 16 + ie_forward_hops) = t < 0 ? t : 2 * t + other;
   if (t >= 0) *rb |= other;
@@ -686,8 +744,14 @@ static int ie_forward_target_at(Compiler *c, int call, int cls, int cm, const ch
 static int ie_forward_target(Compiler *c, int call, int cls, int cm, const char *name, int receiverless, int *rb) {
   if (ie_forward_hops > 0) return ie_forward_target_at(c, call, cls, cm, name, receiverless, rb);
   int other = 0;
-  ie_forward_object = 0;
+  ie_forward_object = ie_forward_split = 0;
   int t = ie_forward_target_at(c, call, cls, cm, name, receiverless, &other);
+  if (t != -1 && ie_forward_split) {
+    int blk = nt_ref(c->nt, call, "block"), body = blk >= 0 ? ie_block_body(c, blk) : -1;
+    int bp = ie_body_params(c, body);
+    if (bp >= 0 && (nt_kind(c->nt, bp) != NK_BlockParametersNode ||
+                    an_each_parameter(c->nt, nt_ref(c->nt, bp, "parameters"), 0, NULL, NULL) > 0)) return -1;
+  }
   if (t != -1 && ie_forward_object) {
     int recv = nt_ref(c->nt, call, "receiver"), blk = nt_ref(c->nt, call, "block");
     int rebound = t >= 0 ? other : ((t <= IE_FWD_POLY ? IE_FWD_POLY : IE_FWD_CLASS) - t) & 1;
@@ -2012,7 +2076,7 @@ static int ie_rself_use(Compiler *c, int n, int nested, int mark) {
   /* An iterator reads the outer holder. A saved block captures the
      current receiver and can still be rebound when called. */
   int missing = k == NK_CallNode && nt_ref(nt, n, "receiver") < 0 &&
-                (direct || nt_vcall(nt, n)) && ie_rself_name_missing(c, nt_str(nt, n, "name"));
+                (direct || nested == IE_IN_ITERATOR || nt_vcall(nt, n)) && ie_rself_name_missing(c, nt_str(nt, n, "name"));
   if (mark && missing && nested == IE_IN_ITERATOR) nt_node_set_int((NodeTable *)nt, n, "ie_nested_missing", 1);
   /* A call of a protected method on another receiver is open where self is kind_of its owner: the test is of the
      rebound self, which the call reads at run time (protected_rself_cond) */
@@ -2043,6 +2107,15 @@ static int ie_rself_use(Compiler *c, int n, int nested, int mark) {
      top-level def of the name takes on any self, as that `describe` is) */
   if (cblk >= 0 && nt_kind(nt, cblk) == NK_BlockNode && selfish && !nt_int(nt, n, "ie_runs_block", 0)) {
     if (mark) nt_node_set_int((NodeTable *)nt, n, "ie_rself_skipblk", 1);
+  }
+  else if (direct && cblk >= 0 && nt_kind(nt, cblk) == NK_BlockNode &&
+           (is_method_missing_method(nt_str(nt, n, "name")) || nt_int(nt, n, "ie_kept_block", 0))) {
+    /* The forwarded block is marked separately by the literal walk.
+       Keep the outer self available when the inner call yields. */
+    int u = ie_rself_use(c, nt_ref(nt, cblk, "body"), IE_DIRECT, 0) |
+            ie_rself_use(c, nt_ref(nt, cblk, "parameters"), IE_DIRECT, 0);
+    if (mark) nt_node_set_int((NodeTable *)nt, n, "ie_rself_skipblk", 1);
+    if (u) r |= (u & 2) ? 2 : 1;
   }
   else if (cblk >= 0 && nt_kind(nt, cblk) == NK_BlockNode) {
     int scope = IE_IN_BLOCK;
@@ -2263,7 +2336,8 @@ static void ie_rself_nested_uses(Compiler *c, int n, int in_nested, const char *
       (nt_int(nt, n, "ie_nested_missing", 0) || nt_int(nt, n, "ie_nested_call", 0))) {
     if (nt_int(nt, n, "ie_nested_call", 0) == 2) { ie_rself_nested_ask(c, n, holder); return; }
     nt_set_self_receiver(nt, n, ie_rself_holder_read(c, n, holder));
-    if (nt_vcall(nt, n) || nt_int(nt, n, "ie_nested_missing", 0)) nt_pass_flag_set(nt, n, NT_PF_RSELF_VCALL);
+    if (nt_vcall(nt, n)) nt_pass_flag_set(nt, n, NT_PF_RSELF_VCALL);
+    else if (nt_int(nt, n, "ie_nested_missing", 0)) nt_node_set_int(nt, n, "rself_missing", 1);
     nt_set_vcall(nt, n, 0);
     return;
   }
@@ -2462,11 +2536,36 @@ static void ie_self_recv_untraced(Compiler *c, int id) {
   nt_copy_loc(nt, sn, id);
   nt_set_self_receiver(nt, id, sn);
 }
+
+/* A builder can yield to its block or run it on self, depending on
+   state kept from an earlier call. The block's self is then dynamic. */
+static int ie_own_block_both_ways(Compiler *c, int id, const unsigned char *yields) {
+  const NodeTable *nt = c->nt;
+  if (!nt_name_is(nt, id, SYM_INSTANCE_EVAL)) return 0;
+  int blk = nt_ref(nt, id, "block"), r = nt_ref(nt, id, "receiver");
+  if ((r >= 0 && nt_kind(nt, r) != NK_SelfNode) || blk < 0 || nt_kind(nt, blk) != NK_BlockArgumentNode) return 0;
+  int x = nt_ref(nt, blk, "expression");
+  Scope *sc = comp_scope_of(c, id);
+  return sc && sc->class_id >= 0 && !sc->is_cmethod && yields[sc - c->scopes] && sc->blk_param &&
+         x >= 0 && nt_kind(nt, x) == NK_LocalVariableReadNode && sp_streq(sc->blk_param, nt_str(nt, x, "name"));
+}
+
 void mark_ie_rebindable_literals(Compiler *c) {
   const NodeTable *nt = c->nt;
   int any = 0;
   NT_FOREACH_KIND(nt, NK_CallNode, id) ie_self_recv_untraced(c, id);
-  NT_FOREACH_KIND(nt, NK_CallNode, id) if (ie_untraced_site(c, id)) { if (!nt_pass_flag(nt, id, NT_PF_IE_USITE)) { nt_pass_flag_set((NodeTable *)nt, id, NT_PF_IE_USITE); an_ie_usite_ver++; } any = 1; }
+  /* A forwarded block also sets Scope.yields. Count explicit yields only. */
+  unsigned char *yields = sp_xcalloc((size_t)c->nscopes + 1, 1);
+  NT_FOREACH_KIND(nt, NK_YieldNode, y) yields[comp_scope_of(c, y) - c->scopes] = 1;
+  NT_FOREACH_KIND(nt, NK_CallNode, id) {
+    if (!ie_untraced_site(c, id) && !ie_own_block_both_ways(c, id, yields)) continue;
+    if (!nt_pass_flag(nt, id, NT_PF_IE_USITE)) {
+      nt_pass_flag_set((NodeTable *)nt, id, NT_PF_IE_USITE);
+      an_ie_usite_ver++;
+    }
+    any = 1;
+  }
+  free(yields);
   if (any) ie_rself_mark_literals(c);
 }
 
@@ -2625,6 +2724,20 @@ static unsigned char *ie_blk_escape_table(Compiler *c) {
   return esc;
 }
 
+/* Is call id in a block that class_eval, class_exec or instance_eval runs on a class or module named there? */
+static int ie_in_named_class_block(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  int count;
+  const int *par = elab_node_parents(c, &count);
+  for (int n = id; n >= 0 && n < count; n = par[n]) {
+    if (nt_is_class_mod_def_kind(nt_kind(nt, n)) || nt_kind(nt, n) == NK_LambdaNode) return 0;
+    int call = nt_kind(nt, n) == NK_BlockNode ? par[n] : -1;
+    int r = call >= 0 && nt_kind(nt, call) == NK_CallNode ? nt_ref(nt, call, "receiver") : -1;
+    if (r >= 0 && is_eval_exec_family(nt_str(nt, call, "name")) && class_recv_static_ci(c, r) >= 0) return 1;
+  }
+  return 0;
+}
+
 static void ie_rself_mark_literals(Compiler *c) {
   const NodeTable *nt = c->nt;
   if (c->an.ie_rself_done++) return;
@@ -2635,6 +2748,9 @@ static void ie_rself_mark_literals(Compiler *c) {
   unsigned char *live = ie_live_nodes(nt);
   int nlive = nt->count;   /* (a rewrite below adds nodes, which live does not cover) */
   SpBitset kept_blk = {0};
+  int missing = 0;
+  for (int s = 0; s < c->nscopes; s++)
+    if (esc[s] && is_method_missing_method(c->scopes[s].name)) { missing = 1; break; }
   /* Classify the inner calls before rewriting an enclosing literal. */
   NT_FOREACH_KIND(nt, NK_CallNode, id) {
     if (!live[id]) continue;
@@ -2652,7 +2768,17 @@ static void ie_rself_mark_literals(Compiler *c) {
     /* (a method of the name that may keep the block it is handed: one that only runs it leaves it on its maker's self) */
     for (int s = 0; s < c->nscopes && !take && known < 0; s++)
       take = c->scopes[s].blk_param && esc[s] && ie_scope_answers(c, s, sp_streq(nm, "new") ? "initialize" : nm);
-    if (take) sp_bits_set(&kept_blk, blk);
+    /* A call on a held receiver may still have its original name here.
+       Mark a block that only method_missing can take before the outer
+       proc turns its ivars into reads on the proc's own receiver. */
+    if (missing && !take && known < 0 && r >= 0 && !builtin_some_class_answers_ahead_of(nm, NULL) &&
+        ie_rself_name_missing(c, nm) && !ie_in_named_class_block(c, id))
+      take = 1;
+    if (take) {
+      sp_bits_set(&kept_blk, blk);
+      if (r >= 0 && !is_new_name(nm) && !is_instance_eval_family(nm))
+        nt_node_set_int((NodeTable *)nt, id, "ie_kept_block", 1);
+    }
     else if (known < 0) nt_node_set_int((NodeTable *)nt, id, "ie_runs_block", 1);
   }
   NT_FOREACH_KIND(nt, NK_LambdaNode, l) if (l < nlive && live[l]) ie_rself_literal(c, l);
@@ -3501,10 +3627,12 @@ int vis_decl_call(Compiler *c, int id) {
       if (nt_kind(nt, ev[i]) != NK_SymbolNode && !(cm && nt_kind(nt, ev[i]) == NK_StringNode)) return 0;
     return cm ? VIS_DECL_SELF : VIS_DECL_ARRAY;
   }
+  if (an == 1 && !cm && attr_decl_call(c, av[0])) return VIS_DECL_ARRAY;
   for (int i = 0; i < an; i++) {
     NodeKind k = nt_kind(nt, av[i]);
     if (nt_is_str_or_sym_kind(k)) continue;
     if (k == NK_DefNode && (nt_ref(nt, av[i], "receiver") >= 0) == cm) continue;
+    if (!cm && dm_decl_call(c, av[i])) continue;
     return 0;
   }
   return cm ? VIS_DECL_SELF : an == 1 ? (nt_kind(nt, av[0]) == NK_StringNode ? VIS_DECL_STR : VIS_DECL_SYM) : VIS_DECL_ARRAY;
@@ -3529,6 +3657,40 @@ int attr_decl_call(Compiler *c, int id) {
     if (nt_kind(nt, av[i]) != NK_SymbolNode) return 0;
   }
   return self_class_body(c, id) >= 0;
+}
+
+/* A registered define_method call whose value is read (e.g.
+   `c && define_method(:m) { }`, `x = define_method(:m) { }`): returns
+   the defined method's name, or NULL. */
+const char *dm_decl_call(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  if (id < 0 || nt_kind(nt, id) != NK_CallNode) return NULL;
+  const char *nm = nt_str(nt, id, "name");
+  if (!nm || !is_define_method_name(nm)) return NULL;
+  if (nt_int(nt, id, "define_method_name", 0) || nt_str(nt, id, "dm_name")) return NULL;
+  if (c->ie_map.cls && id < c->ie_map.cap && c->ie_map.cls[id] != -1) return NULL;
+  int si = elab_def_scope_of(c, id);
+  if (si <= 0 || cplan_main_singleton_call(c, id) || call_target(c, id, -1, nm, CT_TOP, NULL) >= 0) return NULL;
+  int recv = nt_ref(nt, id, "receiver");
+  if (recv >= 0 && nt_kind(nt, recv) != NK_SelfNode) return NULL;
+  int an = 0; const int *av = nt_call_args(nt, id, &an);
+  if (an < 1) return NULL;
+  const char *mname = an_literal_name(nt, av[0]);
+  if (!mname) return NULL;
+  /* (a user override on the enclosing class runs instead, matching
+     emit_invocation_stmt) */
+  int cls = self_class_body(c, id);
+  const Scope *sc = cls < 0 ? comp_scope_of(c, id) : NULL;
+  if (recv >= 0 && (c->scopes[si].class_id < 0 || (cls < 0 && !(sc && sc->is_cmethod)))) return NULL;
+  int dcls = cls >= 0 ? cls : (sc ? sc->class_id : -1);
+  int is_inst = cls < 0 && sc && !sc->is_cmethod;
+  if (dcls >= 0 && call_target(c, id, dcls, "define_method", is_inst ? CT_METHODS : CT_CMETHOD, NULL) >= 0) return NULL;
+  if (dcls >= 0 && sc && sc->is_cmethod) {
+    int nd = 0; const int *ds = comp_descendants(c, dcls, &nd);
+    for (int i = 0; i < nd; i++)
+      if (call_target(c, id, ds[i], "define_method", CT_CMETHOD, NULL) >= 0) return NULL;
+  }
+  return mname;
 }
 
 /* Register an ivar first assigned inside an instance_exec/instance_eval block on

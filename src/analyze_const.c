@@ -656,6 +656,33 @@ static void an_const_removals(Compiler *c) {
   free(calls); free(names); free(supers);
 }
 
+/* Does a module that a class mixes in own a constant of leaf lf? Then which
+   holder answers depends on when the mixin runs (`include M if ...`), which
+   the reads choose at run time with flags of their own: such a name is left
+   as it was. So is every name in a program with a prepend, and where a
+   mixin's module is not a plain constant (`include mod_for(x)`), since the
+   module that owns lf is not known then. */
+static int cw_leaf_in_mixin(Compiler *c, const char *lf) {
+  for (int j = 0; j < c->nclasses; j++) {
+    const ClassInfo *ji = &c->classes[j];
+    if (ji->nprepended_mods) return 1;
+    for (int i = 0; i < ji->nincluded_mods; i++) {
+      int m = ji->included_mods[i];
+      if (m >= 0 && m < c->nclasses && const_owned_by_class(c, m, lf)) return 1;
+    }
+    for (int i = 0; i < ji->nextended_mods; i++) {
+      int m = ji->extended_mods[i];
+      if (m >= 0 && m < c->nclasses && const_owned_by_class(c, m, lf)) return 1;
+    }
+    /* (and every mixin the load record holds, a conditional one too) */
+    int n = 0;
+    const LrMixin *mx = elab_class_mixins(c, j, &n);
+    for (int i = 0; i < n; i++)
+      if (mx[i].mod >= 0 ? mx[i].mod < c->nclasses && const_owned_by_class(c, mx[i].mod, lf)
+                         : mx[i].ref < 0 || !nt_is_const_ref_kind(nt_kind(c->nt, mx[i].ref))) return 1;
+  }
+  return 0;
+}
 void an_const_presence(Compiler *c) {
   const NodeTable *nt = c->nt;
   ConstWalk w = { .c = c, .nt = nt, .clean = 1, .par = comp_parent_map(c) };
@@ -732,6 +759,32 @@ void an_const_presence(Compiler *c) {
         early_reads[i] |= listed ? 2 : computed ? 4 : 1;
     }
   }
+  /* `defined?(base::VERSION)`, base a value: it may ask before any VERSION
+     is set (a method defined ahead of the class), so each constant of that
+     leaf keeps its presence flag for the answer to read */
+  const char **lq = NULL; char *lqmix = NULL; int nlq = 0, lqcap = 0;
+  NT_FOREACH_KIND(nt, NK_DefinedNode, d) {
+    int v = nt_paren_single(nt, nt_ref(nt, d, "value"));
+    if (v < 0 || nt_kind(nt, v) != NK_ConstantPathNode) continue;
+    int par = nt_ref(nt, v, "parent");
+    if (par < 0 || nt_is_const_ref_kind(nt_kind(nt, par))) continue;
+    const char *lf = nt_str(nt, v, "name");
+    if (!lf) continue;
+    /* (asked once per leaf) */
+    int seen = -1;
+    for (int q = 0; q < nlq; q++) if (sp_streq(lq[q], lf)) { seen = q; break; }
+    if (seen < 0) {
+      SP_VEC_ENSURE(lq, lqcap, nlq + 1, 8);
+      lqmix = sp_xrealloc(lqmix, sizeof *lqmix * (size_t)lqcap);
+      lq[nlq] = lf; lqmix[nlq] = (char)cw_leaf_in_mixin(c, lf); seen = nlq++;
+    }
+    if (lqmix[seen]) continue;
+    for (int i = 0; i < c->nconsts; i++) {
+      const char *kn = c->consts[i].name;
+      if (kn && sp_streq(const_key_leaf(kn), lf) && !an_const_read_finds(c, v, kn)) early_reads[i] |= 1;
+    }
+  }
+  free(lq); free(lqmix);
   for (int i = 0; i < c->nconsts; i++) {
     if (!early_reads[i]) continue;
     c->consts[i].const_early = 1;
@@ -885,6 +938,71 @@ void an_const_presence(Compiler *c) {
 int const_has_flag(const LocalVar *lv) {
   return lv && (lv->const_removed || (lv->const_early && (lv->type == TY_NIL || is_scalar_ret(lv->type))) || lv->type == TY_VOID);
 }
+/* Is v, a constant write's value, one that never comes: a read of a constant nothing sets (never[k], of each constant of
+   that last name), a call on such a value, or the local a write of `m::X = v` holds one in? */
+static int const_value_never(Compiler *c, int v, const char *never, int depth) {
+  const NodeTable *nt = c->nt;
+  v = nt_paren_single(nt, v);
+  if (v < 0 || depth > 64) return 0;
+  NodeKind k = nt_kind(nt, v);
+  if (k != NK_LocalVariableReadNode && comp_ntype(c, v) != TY_UNKNOWN) return 0;
+  const char *nm = nt_str(nt, v, "name");
+  if (!nm) return 0;
+  if (k == NK_CallNode)
+    return nt_ref(nt, v, "receiver") >= 0 && !nt_safe_nav(nt, v) && const_value_never(c, nt_ref(nt, v, "receiver"), never, depth + 1);
+  if (k == NK_LocalVariableReadNode) {
+    int n = 0;
+    if (strncmp(nm, "__cw_v", 6) != 0) return 0;
+    for (int w = an_local_writes_named_first(c, nm); w >= 0; w = an_local_writes_named_next(w), n++)
+      if (!const_value_never(c, nt_ref(nt, w, "value"), never, depth + 1)) return 0;
+    return n > 0;
+  }
+  if (!nt_is_const_ref_kind(k)) return 0;
+  int held = 0;
+  for (int i = 0; i < c->nconsts; i++)
+    if (sp_streq(const_key_leaf(c->consts[i].name), nm)) { if (!never[i]) return 0; held = 1; }
+  if (!held) return 0;   /* (a name of none of the program's is a builtin's, or refused as what it is) */
+  for (int i = 0; i < c->nclasses; i++) {
+    const char *cn = class_ruby_name(c, i);
+    if (cn && sp_streq(class_leaf(cn), nm)) return 0;
+  }
+  return 1;
+}
+/* A constant whose every write takes a value that never comes, `X = X + 1` with nothing else to set X, is never set, as
+   the one of `X = raise ..` is: TY_VOID (const_has_flag). Once inference has settled. */
+void an_consts_never_set(Compiler *c) {
+  const NodeTable *nt = c->nt;
+  /* (those from the third on read X first, so none of them is the one that sets it) */
+  static const NodeKind kinds[] = { NK_ConstantWriteNode, NK_ConstantPathWriteNode, NK_ConstantOperatorWriteNode,
+                                    NK_ConstantPathOperatorWriteNode, NK_ConstantAndWriteNode, NK_ConstantPathAndWriteNode };
+  static const NodeKind sets[] = { NK_ConstantOrWriteNode, NK_ConstantPathOrWriteNode, NK_ConstantTargetNode,
+                                   NK_ConstantPathTargetNode };
+  if (c->nconsts < 1) return;
+  char *never = sp_xcalloc((size_t)c->nconsts, 1);
+  int any = 0;
+  for (int k = 0; k < 6; k++) NT_FOREACH_KIND(nt, kinds[k], w) {
+    HolderRef h;
+    if (nt_ref(nt, w, "value") < 0 || !holder_of_node(c, w, &h) || h.kind != HK_CONST || !h.lv || h.lv->type != TY_UNKNOWN) continue;
+    never[h.lv - c->consts] = 1;
+    any = 1;
+  }
+  for (int k = 0; any && k < 4; k++) NT_FOREACH_KIND(nt, sets[k], w) {
+    HolderRef h;
+    if (holder_of_node(c, w, &h) && h.kind == HK_CONST && h.lv) never[h.lv - c->consts] = 0;
+  }
+  for (int changed = any; changed;) {
+    changed = 0;
+    for (int k = 0; k < 2; k++) NT_FOREACH_KIND(nt, kinds[k], w) {
+      HolderRef h;
+      if (!holder_of_node(c, w, &h) || h.kind != HK_CONST || !h.lv || !never[h.lv - c->consts]) continue;
+      if (const_value_never(c, nt_ref(nt, w, "value"), never, 0)) continue;
+      never[h.lv - c->consts] = 0;
+      changed = 1;
+    }
+  }
+  for (int i = 0; i < c->nconsts; i++) if (never[i]) lv_set_type(&c->consts[i], TY_VOID);
+  free(never);
+}
 /* A header in an unplaced file, and a path write's builder (`A::B =
    Class.new do ... end`, which a value path write was before it), have not
    made their class present merely by being registered in the compiler's
@@ -978,7 +1096,7 @@ int an_class_needs_presence(Compiler *c, int ci) {
   if (c->classes[ci].is_builtin_const || builtin_class_id(c->classes[ci].name) ||
       is_builtin_exception_name(c->classes[ci].name)) return 0;
   /* (a singleton class the passes made for one object, `def U.inspect`, is no constant of the program) */
-  if (c->classes[ci].is_singleton_of || c->object_standin == ci + 1) return 0;
+  if (c->classes[ci].is_singleton_of || c->object_standin == ci + 1 || comp_basic_standin(c, ci)) return 0;
   if (c->classes[ci].au_err) return 1;   /* (its autoload's load may have raised a LoadError, before the header or after) */
   int node = c->classes[ci].def_node;
   if (node >= 0 && nt_kind(c->nt, node) == NK_ConstantPathWriteNode) return 1;
@@ -1315,7 +1433,7 @@ const char *bca_nested(const char *path) {
 }
 
 /* the name a node binds as a constant, or NULL */
-static const char *bca_binds(const NodeTable *nt, int id) {
+const char *bca_binds(const NodeTable *nt, int id) {
   switch (nt_kind(nt, id)) {
   case NK_ClassNode: case NK_ModuleNode: {
     int p = nt_ref(nt, id, "constant_path");
@@ -1350,7 +1468,7 @@ static const char *bca_called(const NodeTable *nt, int id) {
 }
 
 /* Can the call bind or remove a constant the text does not show? */
-static int bca_hides_binding(const NodeTable *nt, int id) {
+int bca_hides_binding(const NodeTable *nt, int id) {
   static const char *const names[] = { "const_set", "remove_const", "autoload", NULL };
   static const char *const texts[] = { "eval", "class_eval", "module_eval", "instance_eval", NULL };
   const char *n = bca_called(nt, id);

@@ -59,6 +59,7 @@ static void ct_fx_clear(CtFx *f) {
   free(f->name);
   for (int i = 0; i < f->nattrs; i++) free(f->attrs[i]);
   free(f->attrs);
+  free(f->on);
   free(f->snap);
   for (int i = 0; i < f->nround; i++) free(f->round[i].name);
   free(f->round);
@@ -74,6 +75,7 @@ static void ct_fx_round(const CtEnv *e, CtFx *f) {
     r->name = ct_strdup(e->loc[i].name);
     r->nw = e->loc[i].nw;
     if (e->loc[i].v.k == CT_VALUE && !e->loc[i].v.stale) r->v = e->loc[i].v.mv;
+    else if (e->loc[i].v.k == CT_CODE && e->loc[i].v.tmp) { r->v.k = MV_REF; r->v.i = -(long long)e->loc[i].v.tmp; }   /* (as ct_arg_element) */
     else r->lost = 1;
   }
 }
@@ -108,6 +110,8 @@ static CtLocal *ct_local(CtEnv *e, const char *name) {
 
 static int ct_decides_on_rstr(const NodeTable *nt, CtEnv *e, int id);
 static int ct_mv_holds_rstr(const CtEnv *e, Mv m);
+static int ct_step(CtEnv *e);
+static void ct_drop_locals(CtEnv *e, int n);
 static CtVal *ct_lookup(CtEnv *e, const char *name) {
   CtLocal *l = ct_local(e, name);
   return l ? &l->v : NULL;
@@ -226,6 +230,7 @@ static const char *ct_class_of(Mv v) {
   case MV_SYM: return "Symbol";
   case MV_ARR: return "Array";
   case MV_HASH: return "Hash";
+  case MV_FLT: return "Float";
   default: return NULL;
   }
 }
@@ -281,6 +286,9 @@ static void ct_ran_inspect(CtEnv *e, Mv v) {
   for (int i = 0; (v.k == MV_ARR || v.k == MV_HASH) && i < (v.k == MV_HASH ? 2 : 1) * v.n; i++) ct_ran_inspect(e, v.a[i]);
 }
 
+static int ct_named(const CtEnv *e, const CtVal *v, CtNamed *out);
+static int ct_plain_operand(const NodeTable *nt, CtEnv *e, int node, CtVal *v);
+static int ct_instance_of_named(CtEnv *e, const CtVal *v, const CtNamed *b);
 /* the text of a String or Symbol's parts */
 static int ct_parts(const NodeTable *nt, CtEnv *e, int node, MvBuf *b) {
   int pn = 0;
@@ -297,15 +305,24 @@ static int ct_parts(const NodeTable *nt, CtEnv *e, int node, MvBuf *b) {
     else if (k == NK_EmbeddedStatementsNode) {
       Mv v;
       int st = ct_single(nt, nt_ref(nt, parts[i], "statements"));
+      CtVal cv;
+      CtNamed cn;
+      if (st >= 0 && ct_plain_operand(nt, e, st, &cv) && ct_named(e, &cv, &cn)) {   /* (a class: its name) */
+        if (!e->self_class_plain(e->host, &cn, "to_s")) return 0;
+        ct_env_ran(e, "Class", "to_s");
+        mvb_puts(b, cn.name);
+        continue;
+      }
       if (st < 0 || !ct_value(nt, e, st, &v)) return 0;
-      if (v.k == MV_HASH) return 0;   /* (Hash#to_s is its inspect: not followed) */
+      if (v.k == MV_HASH || v.k == MV_FLT) return 0;   /* (Hash#to_s is its inspect: not followed, nor a Float's) */
       if (v.k == MV_ARR) {
         if (!mv_inspect_exact(v)) return 0;
+        ct_env_ran(e, "Array", "to_s");
         ct_ran_inspect(e, v);
         mv_inspect(v, b);
       }
       else {
-        if (ct_class_of(v)) ct_env_ran(e, ct_class_of(v), "to_s");
+        if (v.k != MV_STR && ct_class_of(v)) ct_env_ran(e, ct_class_of(v), "to_s");
         mv_to_s(v, b);
       }
     }
@@ -382,6 +399,29 @@ static int ct_cvar_set_here(const CtEnv *e, const char *name) {
   for (int i = 0; i < e->ncvs; i++) if (!strcmp(e->cvs[i], name)) return 1;
   return 0;
 }
+/* Is value v an instance of the core class or module that constant node cn names (*exact: of that class itself)? -1
+   where the run does not know. */
+static int ct_is_instance(const NodeTable *nt, CtEnv *e, Mv v, int cn, int eqq, int *exact) {
+  static const char *const CLASSES[] = { "Array", "FalseClass", "Float", "Hash", "Integer", "Module", "NilClass", "Numeric", "Proc",
+    "Range", "Regexp", "String", "Symbol", "Class", "TrueClass", NULL };
+  const char *of = ct_class_of(v), *n = cn >= 0 && nt_kind(nt, cn) == NK_ConstantReadNode ? nt_str(nt, cn, "name") : NULL;
+  if (!of || !n || !e->self_core_class || !e->self_core_class(e->host, cn, eqq)) return -1;
+  /* (the run gave the class a constant of the name: `const_set(k, 1)`, k the name, or a text that holds it) */
+  for (int i = 0; i < e->nfx; i++)
+    if ((e->fx[i].k == CT_FX_CONST_SET && !strcmp(e->fx[i].name, n)) || (e->fx[i].k == CT_FX_EVAL && strstr(e->fx[i].name, n))) return -1;
+  *exact = !strcmp(n, of);
+  if (*exact || !strcmp(n, "Object") || !strcmp(n, "BasicObject")) return 1;
+  if (!strcmp(n, "Numeric")) return v.k == MV_INT || v.k == MV_FLT;
+  if (!strcmp(n, "Enumerable")) return v.k == MV_ARR || v.k == MV_HASH ? 1 : -1;   /* (a reopened class may include it) */
+  if (!strcmp(n, "Comparable")) return v.k == MV_INT || v.k == MV_FLT || v.k == MV_STR || v.k == MV_SYM ? 1 : -1;
+  for (int i = 0; CLASSES[i]; i++) if (!strcmp(n, CLASSES[i])) return 0;
+  return -1;
+}
+/* the class whose === a core class's or module's constant node cn runs */
+static const char *ct_eqq_owner(const NodeTable *nt, int cn) {
+  const char *n = nt_str(nt, cn, "name");
+  return n && (!strcmp(n, "Comparable") || !strcmp(n, "Enumerable")) ? "Module" : "Class";
+}
 /* the class variable name argument node spells, or NULL */
 static const char *ct_cvar_name(const NodeTable *nt, CtEnv *e, int node, Mv *m) {
   if (!ct_value(nt, e, node, m) || (m->k != MV_STR && m->k != MV_SYM) || strlen(m->s) != m->slen ||
@@ -441,6 +481,390 @@ static int ct_more_value(const NodeTable *nt, CtEnv *e, int call, const char *na
   return -1;
 }
 
+/* The methods Array#name calls on the elements of r: a program's own would answer for them */
+static void ct_ran_elements(CtEnv *e, Mv r, const char *name) {
+  static const struct { const char *name, *calls[2]; } T[] = {
+    { "flatten", { "to_ary", NULL } }, { "sort", { "<=>", NULL } }, { "uniq", { "hash", "eql?" } }, { "-", { "hash", "eql?" } },
+    { "|", { "hash", "eql?" } }, { "union", { "hash", "eql?" } }, { "&", { "hash", "eql?" } } };
+  for (size_t t = 0; t < sizeof T / sizeof T[0]; t++)
+    for (int i = 0; !strcmp(T[t].name, name) && i < r.n; i++)
+      for (int k = 0; k < 2; k++) {
+        if (T[t].calls[k] && ct_class_of(r.a[i])) ct_env_ran(e, ct_class_of(r.a[i]), T[t].calls[k]);
+        if (r.a[i].k == MV_ARR && T[t].calls[0][0] == 't' && !k) ct_ran_elements(e, r.a[i], name);
+      }
+}
+
+/* Array m's elements, each beside its place from `from` on, as each_with_index and with_index hand them */
+static Mv ct_with_index(Mv m, long long from) {
+  Mv v = mv_nil();
+  v.k = MV_ARR; v.n = m.n; v.a = sp_xcalloc((size_t)m.n + 1, sizeof(Mv));
+  for (int i = 0; i < m.n; i++) {
+    Mv p = mv_nil();
+    p.k = MV_ARR; p.n = 2; p.a = sp_xcalloc(3, sizeof(Mv));
+    p.a[0] = m.a[i];
+    p.a[1] = mv_nil(); p.a[1].k = MV_INT; p.a[1].i = from + i;
+    v.a[i] = p;
+  }
+  return v;
+}
+/* the required parameters of block blk, which takes no other kind, into *n; NULL for another block */
+static const int *ct_block_params(const NodeTable *nt, int blk, int *n) {
+  int bp = nt_ref(nt, blk, "parameters"), ps = bp >= 0 && nt_kind(nt, bp) == NK_BlockParametersNode ? nt_ref(nt, bp, "parameters") : -1, m = 0;
+  static const char *const kinds[] = { "optionals", "posts", "keywords" }, *const rests[] = { "rest", "keyword_rest", "block" };
+  *n = 0;
+  for (int i = 0; ps >= 0 && i < 3; i++) { nt_arr(nt, ps, kinds[i], &m); if (m || nt_ref(nt, ps, rests[i]) >= 0) return NULL; }
+  if (bp >= 0) { m = 0; nt_arr(nt, bp, "locals", &m); if (m) return NULL; }
+  const int *req = ps >= 0 ? nt_arr(nt, ps, "requireds", n) : NULL;
+  for (int i = 0; req && i < *n; i++) if (nt_kind(nt, req[i]) != NK_RequiredParameterNode || !nt_str(nt, req[i], "name")) return NULL;
+  return *n && *n <= 8 ? req : NULL;
+}
+
+/* `list.map { |x| expr }` and its kin, on an Array or a Hash the run knows and with a block (or `&:name`) of one
+   expression it evaluates for every element, which does nothing but answer. The statement's own effect is what its
+   caller does with the value. 0 for another call. */
+enum { CT_MAP, CT_FLAT_MAP, CT_FILTER_MAP, CT_SELECT, CT_REJECT, CT_FIND, CT_ANY, CT_ALL, CT_NONE, CT_TO_H, CT_T_VALUES, CT_T_KEYS };
+static int ct_block_op(const char *name) {
+  static const struct { const char *name; int op; } T[] = { { "map", CT_MAP }, { "collect", CT_MAP }, { "flat_map", CT_FLAT_MAP },
+    { "filter_map", CT_FILTER_MAP }, { "select", CT_SELECT }, { "filter", CT_SELECT }, { "reject", CT_REJECT }, { "find", CT_FIND },
+    { "detect", CT_FIND }, { "any?", CT_ANY }, { "all?", CT_ALL }, { "none?", CT_NONE }, { "to_h", CT_TO_H },
+    { "transform_values", CT_T_VALUES }, { "transform_keys", CT_T_KEYS } };
+  for (size_t i = 0; name && i < sizeof T / sizeof T[0]; i++) if (!strcmp(T[i].name, name)) return T[i].op;
+  return -1;
+}
+static int ct_block_value(const NodeTable *nt, CtEnv *e, int call, const char *name, int rv, CtVal *out) {
+  int op = ct_block_op(name), blk = nt_ref(nt, call, "block"), body = -1, rn = 0, indexed = 0;
+  const int *req = NULL;
+  CtVal rval;
+  /* (`list.each_with_index.map { |x, i| }` and `list.map.with_index { |x, i| }`) */
+  if (rv >= 0 && nt_kind(nt, rv) == NK_CallNode && nt_ref(nt, rv, "block") < 0 && nt_ref(nt, rv, "arguments") < 0 && nt_ref(nt, rv, "receiver") >= 0) {
+    const char *in = nt_str(nt, rv, "name");
+    if (in && op >= 0 && !strcmp(in, "each_with_index")) indexed = 1;
+    else if (in && !strcmp(name, "with_index") && ct_block_op(in) >= 0 && ct_block_op(in) <= CT_REJECT) { indexed = 2; op = ct_block_op(in); }
+    if (indexed) {
+      ct_env_ran(e, "Array", in);
+      ct_env_ran(e, "Enumerator", name);
+      rv = nt_ref(nt, rv, "receiver");
+    }
+  }
+  if (op < 0 || !e->self_macro || ct_decides_on_rstr(nt, e, rv) || !ct_eval(nt, e, rv, &rval) || rval.k != CT_VALUE ||
+      (rval.mv.k != MV_ARR && (rval.mv.k != MV_HASH || indexed)) || rval.mv.n > 64 || mv_holds_ref(rval.mv)) return 0;
+  int hash = rval.mv.k == MV_HASH;
+  if ((op == CT_T_VALUES || op == CT_T_KEYS) && !hash) return 0;
+  const char *sym = NULL;
+  if (nt_kind(nt, blk) == NK_BlockArgumentNode) {
+    int x = nt_ref(nt, blk, "expression");
+    sym = x >= 0 && nt_kind(nt, x) == NK_SymbolNode ? nt_str(nt, x, "value") : NULL;
+    if (!sym || indexed) return 0;
+  }
+  else {
+    req = ct_block_params(nt, blk, &rn);
+    body = ct_single(nt, nt_ref(nt, blk, "body"));
+    if (!req || body < 0) return 0;
+  }
+  const Mv src = rval.mv;
+  Mv a = src, v = mv_nil();
+  if (indexed) a = ct_with_index(src, 0);
+  if (hash && op != CT_T_VALUES && op != CT_T_KEYS && !mv_call("to_a", src, 0, mv_nil(), &a)) return 0;
+  if (a.k == MV_HASH && !mv_call(op == CT_T_VALUES ? "values" : "keys", src, 0, mv_nil(), &a)) return 0;
+  int cap = a.n, ok = 1, shared = rval.shared || rval.tmp != 0, nloc0 = e->nloc, yields = e->yields, done = 0, had[8] = { 0 };
+  v.k = MV_ARR; v.a = sp_xcalloc((size_t)cap + 1, sizeof(Mv));
+  CtLocal sv[8];
+  for (int k = 0; k < rn; k++) {
+    CtLocal *o = ct_local(e, nt_str(nt, req[k], "name"));
+    if (o) { sv[k] = *o; had[k] = 1; }
+  }
+  Mv found = mv_nil();
+  if (op == CT_ANY || op == CT_ALL || op == CT_NONE) found.k = op == CT_ANY ? MV_FALSE : MV_TRUE;
+  e->yields = 0;
+  if (req) e->blk++;
+  for (int i = 0; ok && !done && i < a.n; i++) {
+    CtVal y;
+    Mv el = a.a[i];
+    memset(&y, 0, sizeof y);
+    ok = ct_step(e);
+    if (!ok) break;
+    if (sym) {
+      ok = mv_call(sym, el, 0, mv_nil(), &y.mv) && ct_class_of(el);
+      if (ok) { ct_env_ran(e, ct_class_of(el), sym); ct_ran_inspect(e, el); if (el.k == MV_ARR) ct_ran_elements(e, el, sym); }
+    }
+    else {
+      /* (several parameters take an Array apart; another value is asked for to_ary) */
+      if (rn > 1 && el.k != MV_ARR && ct_class_of(el)) ct_env_ran(e, ct_class_of(el), "to_ary");
+      for (int k = 0; ok && k < rn; k++) {
+        CtVal x;
+        memset(&x, 0, sizeof x);
+        x.mv = rn == 1 ? el : el.k == MV_ARR ? (k < el.n ? el.a[k] : mv_nil()) : k ? mv_nil() : el;
+        x.shared = shared && (x.mv.k == MV_ARR || x.mv.k == MV_HASH || (x.mv.k == MV_STR && !x.mv.frozen));
+        ok = ct_env_set(e, nt_str(nt, req[k], "name"), x);
+      }
+      ok = ok && ct_eval(nt, e, body, &y) && y.k == CT_VALUE && y.mv.k != MV_REF && y.mv.k != MV_UNDEF && !y.tmp;
+    }
+    if (!ok) break;
+    shared |= y.shared;
+    /* (the element a select, reject or find takes: with_index's is the list's own, a pair's the pair) */
+    Mv keep = indexed == 2 ? src.a[i] : el;
+    int t = mv_truthy(y.mv);
+    if (op == CT_FIND) { if (t) { found = keep; done = 1; } continue; }
+    if (op == CT_ANY || op == CT_ALL || op == CT_NONE) {
+      if (t == (op != CT_ALL)) { found.k = op == CT_ANY ? MV_TRUE : MV_FALSE; done = 1; }
+      continue;
+    }
+    if (op == CT_SELECT || op == CT_REJECT) { if (t == (op == CT_SELECT)) v.a[v.n++] = keep; continue; }
+    if (op == CT_FILTER_MAP && !t) continue;
+    if (op == CT_TO_H && (y.mv.k != MV_ARR || y.mv.n != 2)) { ok = 0; break; }
+    int many = op == CT_FLAT_MAP && y.mv.k == MV_ARR;
+    if (op == CT_FLAT_MAP && !many && ct_class_of(y.mv)) ct_env_ran(e, ct_class_of(y.mv), "to_ary");
+    if (v.n + (many ? y.mv.n : 1) > cap) {
+      cap = 2 * cap + (many ? y.mv.n : 1);
+      v.a = sp_xrealloc(v.a, sizeof(Mv) * (size_t)(cap + 1));
+    }
+    for (int k = 0; k < (many ? y.mv.n : 1); k++) v.a[v.n++] = many ? y.mv.a[k] : y.mv;
+  }
+  if (req) e->blk--;
+  e->yields = yields;
+  for (int k = 0; k < rn; k++) if (had[k]) *ct_local(e, nt_str(nt, req[k], "name")) = sv[k];
+  ct_drop_locals(e, nloc0);
+  if (!ok) return 0;
+  /* a Hash of the pairs taken, or of the keys and values made: a key a Hash literal would not take is not followed */
+  if (op == CT_TO_H || op == CT_T_VALUES || op == CT_T_KEYS || (hash && (op == CT_SELECT || op == CT_REJECT))) {
+    Mv h = mv_hash(v.n);
+    h.n = 0;
+    for (int i = 0; i < v.n; i++) {
+      Mv k = op == CT_T_VALUES ? src.a[2 * i] : op == CT_T_KEYS ? v.a[i] : v.a[i].a[0];
+      Mv x = op == CT_T_VALUES ? v.a[i] : op == CT_T_KEYS ? src.a[2 * i + 1] : v.a[i].a[1];
+      if (k.k == MV_ARR || k.k == MV_HASH || k.k == MV_FLT || (k.k == MV_STR && !(k.lit && k.frozen))) return 0;
+      int at = 0;
+      while (at < h.n && !mv_eq(h.a[2 * at], k)) at++;
+      if (at == h.n) { h.a[2 * at] = k; h.n++; }
+      h.a[2 * at + 1] = x;
+    }
+    v = h;
+  }
+  if (!indexed) ct_env_ran(e, hash ? "Hash" : "Array", name);
+  else if (indexed == 1) ct_env_ran(e, "Array", "each");
+  memset(out, 0, sizeof *out);
+  out->mv = op >= CT_FIND && op <= CT_NONE ? found : v;
+  out->shared = out->mv.k == MV_STR ? shared && !out->mv.frozen : shared && (out->mv.k == MV_ARR || out->mv.k == MV_HASH) && (op == CT_FIND || mv_holds_mutable(out->mv));
+  return 1;
+}
+
+/* Is node id a value read and nothing more: a literal, a local, an instance variable, or an Array of them? */
+static int ct_only_reads(const NodeTable *nt, int id) {
+  NodeKind k = nt_kind(nt, id);
+  int n = 0;
+  const int *el = k == NK_ArrayNode ? nt_arr(nt, id, "elements", &n) : k == NK_ArgumentsNode ? nt_arr(nt, id, "arguments", &n) : NULL;
+  for (int i = 0; i < n; i++) if (!ct_only_reads(nt, el[i])) return 0;
+  return el || id < 0 || k == NK_LocalVariableReadNode || k == NK_InstanceVariableReadNode || k == NK_SelfNode || k == NK_IntegerNode ||
+         k == NK_FloatNode || k == NK_SymbolNode || k == NK_StringNode || k == NK_NilNode || k == NK_TrueNode || k == NK_FalseNode || k == NK_ArrayNode;
+}
+/* The value an argument of a store hands on: `Array(x)`, Kernel's, may be x itself */
+static int ct_store_arg(const NodeTable *nt, CtEnv *e, int id) {
+  const char *an = nt_kind(nt, id) == NK_CallNode ? nt_str(nt, id, "name") : NULL;
+  int n = 0;
+  if (!an || strcmp(an, "Array") || nt_ref(nt, id, "receiver") >= 0 || nt_ref(nt, id, "block") >= 0 || !ct_self_core(nt, e, id, an)) return id;
+  const int *av = nt_call_args(nt, id, &n);
+  return n == 1 ? av[0] : id;
+}
+/* The instance variable `@table ||= {}` (or `[]`) writes; NULL for another node or another value */
+static const char *ct_empty_or_write(const NodeTable *nt, int id) {
+  if (nt_kind(nt, id) != NK_InstanceVariableOrWriteNode) return NULL;
+  int v = nt_ref(nt, id, "value"), en = 0;
+  if (nt_kind(nt, v) != NK_HashNode && nt_kind(nt, v) != NK_ArrayNode) return NULL;
+  nt_arr(nt, v, "elements", &en);
+  return en ? NULL : nt_str(nt, id, "name");
+}
+/* Is statement stmt a store into an object self holds and nothing more (`@seen << name`, `(@seen ||= []) << name`,
+   `table[name] = Array(to)`)? The holder's name: the instance variable written there, or the one a macro's method
+   answers that does nothing else (`def self.table = (@table ||= {})`), where the program writes no method of the
+   store's name. NULL for any other. */
+static const char *ct_store_only(const NodeTable *nt, CtEnv *e, int stmt) {
+  if (nt_kind(nt, stmt) != NK_CallNode || nt_ref(nt, stmt, "block") >= 0) return NULL;
+  const char *nm = nt_str(nt, stmt, "name"), *rn;
+  int rv = nt_ref(nt, stmt, "receiver"), n = 0, def;
+  if (!nm || (strcmp(nm, "<<") && strcmp(nm, "[]=") && strcmp(nm, "push")) || rv < 0) return NULL;
+  NT_FOREACH_KIND(nt, NK_DefNode, d) { const char *dn = nt_str(nt, d, "name"); if (dn && !strcmp(dn, nm)) return NULL; }
+  const int *av = nt_call_args(nt, stmt, &n);
+  for (int i = 0; i < n; i++) if (!ct_only_reads(nt, ct_store_arg(nt, e, av[i]))) return NULL;
+  if (nt_kind(nt, rv) == NK_InstanceVariableReadNode) return nt_str(nt, rv, "name");
+  int in = rv;
+  while (in >= 0 && nt_kind(nt, in) == NK_ParenthesesNode) in = ct_single(nt, nt_ref(nt, in, "body"));
+  if (ct_empty_or_write(nt, in)) return ct_empty_or_write(nt, in);
+  rn = nt_kind(nt, rv) == NK_CallNode && e->self_macro ? nt_str(nt, rv, "name") : NULL;
+  if (!rn || nt_ref(nt, rv, "receiver") >= 0 || nt_ref(nt, rv, "arguments") >= 0 || nt_ref(nt, rv, "block") >= 0 ||
+      (def = e->self_macro(e->host, rn)) < 0) return NULL;
+  int one = ct_single(nt, nt_ref(nt, def, "body"));
+  while (one >= 0 && nt_kind(nt, one) == NK_ParenthesesNode) one = ct_single(nt, nt_ref(nt, one, "body"));
+  if (one >= 0 && nt_kind(nt, one) == NK_InstanceVariableOrWriteNode) return ct_empty_or_write(nt, one);
+  return one >= 0 && nt_kind(nt, one) == NK_InstanceVariableReadNode ? nt_str(nt, one, "name") : NULL;
+}
+/* Is node id a value read, or a String of values read (`"#{name} #{type}"`)? */
+static int ct_only_prints(const NodeTable *nt, int id) {
+  int n = 0;
+  if (nt_kind(nt, id) == NK_EmbeddedStatementsNode) return ct_only_reads(nt, ct_single(nt, nt_ref(nt, id, "statements")));
+  if (nt_kind(nt, id) != NK_InterpolatedStringNode) return ct_only_reads(nt, id);
+  const int *p = nt_arr(nt, id, "parts", &n);
+  for (int i = 0; i < n; i++) if (!ct_only_prints(nt, p[i])) return 0;
+  return 1;
+}
+/* Is statement stmt Kernel's puts, print or p of values read, in a program with no method of its own that writing one
+   out calls (to_s and its like)? */
+static int ct_output_only(const NodeTable *nt, CtEnv *e, int stmt) {
+  static const char *const asked[] = { "to_s", "inspect", "to_ary", "to_str", "write", "method_missing", "respond_to_missing?", NULL };
+  const char *nm = nt_kind(nt, stmt) == NK_CallNode ? nt_str(nt, stmt, "name") : NULL;
+  int n = 0;
+  if (!is_stmt_output_name(nm) || nt_ref(nt, stmt, "receiver") >= 0 || nt_ref(nt, stmt, "block") >= 0 || !ct_self_core(nt, e, stmt, nm)) return 0;
+  const int *av = nt_call_args(nt, stmt, &n);
+  for (int i = 0; i < n; i++) if (!ct_only_prints(nt, av[i])) return 0;
+  NT_FOREACH_KIND(nt, NK_DefNode, d) if (str_in(nt_str(nt, d, "name"), asked)) return 0;
+  return 1;
+}
+/* May effect f of a run, a statement left as written, define a method? */
+int ct_fx_may_define(const NodeTable *nt, CtEnv *e, const CtFx *f) {
+  return f->k != CT_FX_RESIDUAL || !(ct_store_only(nt, e, f->site) || ct_output_only(nt, e, f->site));
+}
+
+/* `__method__`, and what tells a value's class: `v.is_a?(Symbol)`, `Symbol === v`. -1 for another call. */
+static int ct_class_value(const NodeTable *nt, CtEnv *e, int call, const char *name, int rv, int argc, const int *av, CtVal *out) {
+  int self = rv < 0 || nt_kind(nt, rv) == NK_SelfNode;
+  if (rv < 0 && argc == 0 && !strcmp(name, "__method__")) {   /* the macro's own name, an alias's call too */
+    const char *dn = e->depth > 0 && e->frames[e->frame].def >= 0 ? nt_str(nt, e->frames[e->frame].def, "name") : NULL;
+    if (!dn || !ct_self_core(nt, e, call, name)) return 0;
+    memset(out, 0, sizeof *out);
+    out->mv = mv_str(dn, strlen(dn), MV_SYM);
+    return 1;
+  }
+  if (self) return -1;
+  int isa = !strcmp(name, "is_a?") || !strcmp(name, "kind_of?"), inst = !strcmp(name, "instance_of?");
+  int eqq = !strcmp(name, "===") && nt_kind(nt, rv) == NK_ConstantReadNode;
+  if (argc == 1 && (isa || inst || eqq)) {
+    Mv v;
+    int exact = 0, is = ct_value(nt, e, eqq ? av[0] : rv, &v) ? ct_is_instance(nt, e, v, eqq ? rv : av[0], eqq, &exact) : -1;
+    if (is < 0) return eqq ? -1 : 0;
+    ct_env_ran(e, eqq ? ct_eqq_owner(nt, rv) : ct_class_of(v), name);
+    return ct_truth(out, inst ? exact : is);
+  }
+  return -1;
+}
+
+/* The class or module v is, one a constant names (an argument's, `field :a, Integer`): 0 for another value */
+static int ct_named(const CtEnv *e, const CtVal *v, CtNamed *out) {
+  int ref = v->k == CT_VALUE && v->mv.k == MV_REF, tmp = v->k == CT_CODE ? v->tmp : ref && v->mv.i < 0 ? (int)-v->mv.i : 0;
+  int node = v->k == CT_CONST ? v->node : ref && v->mv.i > 0 ? (int)v->mv.i : -1;
+  if (!e->self_macro || !e->self_class) return 0;
+  for (int i = e->nfx - 1; tmp && i >= 0; i--) if (e->fx[i].k == CT_FX_CODE && e->fx[i].cls == tmp) { node = e->fx[i].block; break; }
+  return node >= 0 && e->self_class(e->host, node, out);
+}
+/* Is node a reader's call on a local, with a literal argument at most (`types.first`, `opts[:type]`)? */
+static int ct_plain_read(const NodeTable *nt, int node) {
+  int n = 0, r = nt_kind(nt, node) == NK_CallNode ? nt_ref(nt, node, "receiver") : -1;
+  if (r < 0 || nt_kind(nt, r) != NK_LocalVariableReadNode || nt_ref(nt, node, "block") >= 0) return 0;
+  const int *a = ct_args(nt, node, &n);
+  return !n || (n == 1 && (nt_kind(nt, a[0]) == NK_SymbolNode || nt_kind(nt, a[0]) == NK_IntegerNode || nt_kind(nt, a[0]) == NK_StringNode));
+}
+/* The value of node, a read of a constant or a local or a literal, whose evaluation runs nothing: 0 for another node */
+static int ct_plain_operand(const NodeTable *nt, CtEnv *e, int node, CtVal *v) {
+  NodeKind k = nt_kind(nt, node);
+  return (nt_is_const_ref_kind(k) || k == NK_LocalVariableReadNode || k == NK_SymbolNode || k == NK_StringNode || k == NK_IntegerNode ||
+          k == NK_NilNode || k == NK_TrueNode || k == NK_FalseNode || ct_plain_read(nt, node)) && ct_eval(nt, e, node, v);
+}
+/* Is value v, of which the run knows its class or that it is a class itself, an instance of class b: 1, 0, or -1 */
+static int ct_instance_of_named(CtEnv *e, const CtVal *v, const CtNamed *b) {
+  CtNamed a = { -1, NULL };
+  if (ct_named(e, v, &a)) {
+    static const char *const above[] = { "Class", "Module", "Object", "BasicObject", "Kernel" };
+    for (int i = 0; b->cls < 0 && i < 5; i++) if (!strcmp(above[i], b->name)) return i || !a.mod;
+    return b->cls < 0 && !b->mod ? 0 : -1;   /* (a module may be mixed into Class) */
+  }
+  a = (CtNamed){ -1, v->k == CT_VALUE ? ct_class_of(v->mv) : NULL };
+  return a.name ? e->self_class_below(e->host, &a, b) : -1;
+}
+/* A call that asks a class about itself or another value (`type == Integer`, `type <= Numeric`, `type.name`,
+   `[Integer, Float].include?(type)`), or a known value about its class (`v.is_a?(Hash)`): -1 for another call */
+static int ct_class_asked(const NodeTable *nt, CtEnv *e, const char *name, int rv, int argc, const int *av, CtVal *out) {
+  CtVal r, a;
+  CtNamed rn, an;
+  int in = !strcmp(name, "include?") || !strcmp(name, "member?"), n = 0;
+  static const char *const asks[] = { "==", "!=", "===", "<", "<=", ">", ">=", "equal?", "eql?", "is_a?", "kind_of?", "include?", "member?",
+                                      "nil?", "!", "name", "to_s", "inspect", NULL };
+  int known = 0;
+  for (int i = 0; asks[i] && !known; i++) known = !strcmp(asks[i], name);
+  if (!known || !e->self_macro || !e->self_class || argc < 0 || argc > 1) return -1;
+  int lit = nt_kind(nt, rv) == NK_ArrayNode;
+  if (in && argc == 1 && (lit || nt_kind(nt, rv) == NK_LocalVariableReadNode)) {
+    CtVal l;
+    const int *el = lit ? nt_arr(nt, rv, "elements", &n) : NULL;
+    int some = 0, hit = 0;
+    if (!lit && (!ct_eval(nt, e, rv, &l) || l.k != CT_VALUE || l.stale || l.mv.k != MV_ARR)) return -1;
+    if (!lit) n = l.mv.n;
+    if (!ct_plain_operand(nt, e, av[0], &a)) return -1;
+    int ak = ct_named(e, &a, &an);
+    if (!ak && (a.k != CT_VALUE || !ct_class_of(a.mv))) return -1;
+    for (int i = 0; i < n; i++) {
+      if (!lit) { memset(&r, 0, sizeof r); r.mv = l.mv.a[i]; }
+      else if (!ct_plain_operand(nt, e, el[i], &r)) return -1;
+      int rk = ct_named(e, &r, &rn);
+      if (!rk && (r.k != CT_VALUE || r.mv.k == MV_REF)) return -1;
+      if (rk && !e->self_class_plain(e->host, &rn, "==")) return -1;
+      some |= rk;
+      hit |= rk && ak ? rn.cls == an.cls && !strcmp(rn.name, an.name) : !rk && !ak && mv_eq(r.mv, a.mv);
+    }
+    if (!some && !ak) return -1;   /* (values alone: the Array's own way) */
+    ct_env_ran(e, "Array", name);
+    ct_env_ran(e, "Class", "==");
+    return ct_truth(out, hit);
+  }
+  if (!ct_plain_operand(nt, e, rv, &r)) return -1;
+  int rk = ct_named(e, &r, &rn), ak = argc && ct_plain_operand(nt, e, av[0], &a) ? ct_named(e, &a, &an) ? 1 : 0 : -1;
+  if (!rk) {
+    int isa = !strcmp(name, "is_a?") || !strcmp(name, "kind_of?");
+    if (ak != 1 || r.k != CT_VALUE || r.stale || !ct_class_of(r.mv)) return -1;
+    if (isa) {
+      int is = ct_instance_of_named(e, &r, &an);
+      if (is < 0) return -1;   /* (ct_class_value may tell) */
+      ct_env_ran(e, ct_class_of(r.mv), name);
+      return ct_truth(out, is);
+    }
+    int ne = !strcmp(name, "!=");
+    if (!ne && strcmp(name, "==") && strcmp(name, "equal?") && strcmp(name, "eql?")) return -1;
+    ct_env_ran(e, ct_class_of(r.mv), name);
+    if (ne) ct_env_ran(e, ct_class_of(r.mv), "==");
+    return ct_truth(out, ne);
+  }
+  if (!e->self_class_plain(e->host, &rn, name)) return 0;
+  ct_env_ran(e, "Class", name);
+  if (!argc) {
+    if (!strcmp(name, "nil?") || !strcmp(name, "!")) return ct_truth(out, 0);
+    if (strcmp(name, "name") && strcmp(name, "to_s") && strcmp(name, "inspect")) return -1;
+    if (!e->self_class_plain(e->host, &rn, "inspect") || !e->self_class_plain(e->host, &rn, "to_s")) return 0;
+    memset(out, 0, sizeof *out);
+    out->mv = mv_str(rn.name, strlen(rn.name), MV_STR);
+    out->mv.frozen = is_class_name_name(name);
+    return 1;
+  }
+  if (ak < 0 || (!ak && (a.k != CT_VALUE || !ct_class_of(a.mv)))) return -1;
+  int same = ak && rn.cls == an.cls && !strcmp(rn.name, an.name);
+  if (!strcmp(name, "==") || !strcmp(name, "equal?") || !strcmp(name, "eql?")) return ct_truth(out, same);
+  if (!strcmp(name, "!=")) {
+    ct_env_ran(e, "Class", "==");
+    return e->self_class_plain(e->host, &rn, "==") && ct_truth(out, !same);
+  }
+  if (!strcmp(name, "===")) {
+    int is = ct_instance_of_named(e, &a, &rn);
+    return is >= 0 && ct_truth(out, is);
+  }
+  if (!ak) return 0;
+  if (!strcmp(name, "is_a?") || !strcmp(name, "kind_of?")) {
+    int is = ct_instance_of_named(e, &r, &an);
+    return is >= 0 && ct_truth(out, is);
+  }
+  int lt = name[0] == '<', le = name[1] == '=' && !name[2];
+  if ((!lt && name[0] != '>') || (name[1] && !le)) return -1;   /* (a pair that is not related answers nil) */
+  int up = e->self_class_below(e->host, lt ? &rn : &an, lt ? &an : &rn), down = e->self_class_below(e->host, lt ? &an : &rn, lt ? &rn : &an);
+  if (up < 0 || down < 0) return 0;
+  if (!up && !down) { memset(out, 0, sizeof *out); out->mv = mv_nil(); return 1; }
+  return ct_truth(out, same ? le : up);
+}
+
 static int ct_eval_call(const NodeTable *nt, CtEnv *e, int call, CtVal *out) {
   const char *name = nt_str(nt, call, "name");
   int rv = nt_ref(nt, call, "receiver"), argc = 0;
@@ -451,6 +875,11 @@ static int ct_eval_call(const NodeTable *nt, CtEnv *e, int call, CtVal *out) {
       ct_env_relied(e, name);
       return ct_macro_value(nt, e, call, def, out);
     }
+  }
+  if (name && nt_ref(nt, call, "block") < 0) {
+    int k = rv >= 0 ? ct_class_asked(nt, e, name, rv, argc, av, out) : -1;
+    if (k < 0) k = ct_class_value(nt, e, call, name, rv, argc, av, out);
+    if (k >= 0) return k;
   }
   if (e->more && name) {
     int k = ct_more_value(nt, e, call, name, rv, argc, av, out);
@@ -464,10 +893,38 @@ static int ct_eval_call(const NodeTable *nt, CtEnv *e, int call, CtVal *out) {
     if (!ct_value(nt, e, av[0], &m) || (m.k != MV_SYM && m.k != MV_STR)) return 0;
     for (int i = e->nfx - 1; i >= 0; i--) {
       const CtFx *f = &e->fx[i];
-      if (f->k == CT_FX_DEFINE_METHOD && f->sg && !strcmp(f->name, m.s)) return ct_truth(out, 1);
-      if (f->k == CT_FX_RESIDUAL || f->k == CT_FX_EVAL || f->k == CT_FX_CODE || (f->k == CT_FX_ATTR && f->sg)) return 0;
+      if (f->k == CT_FX_DEFINE_METHOD && f->sg == 1 && !strcmp(f->name, m.s)) return ct_truth(out, 1);
+      if (f->on && !strcmp(f->name, m.s)) return 0;   /* (a module self may extend) */
+      if ((f->k == CT_FX_RESIDUAL && ct_fx_may_define(nt, e, f)) || f->k == CT_FX_EVAL || (f->k == CT_FX_CODE && !f->names && !f->nfold) ||
+          (f->k == CT_FX_ATTR && f->sg)) return 0;
     }
     int r = e->self_responds(e->host, m.s);
+    return r >= 0 && ct_truth(out, r);
+  }
+  /* method_defined?(:name) of self (`attr_reader n unless method_defined?(n)`), in the same way */
+  if (name && argc == 1 && !strcmp(name, "method_defined?") && e->self_method_defined && nt_ref(nt, call, "block") < 0 &&
+      ct_self_core(nt, e, call, name)) {
+    Mv m;
+    if (!ct_value(nt, e, av[0], &m) || (m.k != MV_SYM && m.k != MV_STR)) return 0;
+    for (int i = e->nfx - 1; i >= 0; i--) {
+      const CtFx *f = &e->fx[i];
+      if ((f->k == CT_FX_RESIDUAL && ct_fx_may_define(nt, e, f)) || f->k == CT_FX_EVAL || (f->k == CT_FX_CODE && !f->names && !f->nfold)) return 0;
+      if (f->under) return 0;
+      if (f->on && !strcmp(f->name, m.s)) return 0;   /* (a module self may include) */
+      if (f->sg || (f->k != CT_FX_DEFINE_METHOD && f->k != CT_FX_ATTR)) continue;
+      /* (a name a visibility word or an alias takes: not told here) */
+      if (f->k == CT_FX_ATTR && !is_attr_reader_family(f->name) && !is_attr_writer_family(f->name)) {
+        for (int k = 0; k < f->nattrs; k++) if (!strcmp(f->attrs[k], m.s)) return 0;
+        continue;
+      }
+      if (f->k == CT_FX_DEFINE_METHOD) { if (!strcmp(f->name, m.s)) return ct_truth(out, 1); continue; }
+      for (int k = 0; k < f->nattrs; k++) {
+        size_t l = strlen(f->attrs[k]);
+        if (is_attr_reader_family(f->name) && !strcmp(f->attrs[k], m.s)) return ct_truth(out, 1);
+        if (is_attr_writer_family(f->name) && !strncmp(f->attrs[k], m.s, l) && !strcmp(m.s + l, "=")) return ct_truth(out, 1);
+      }
+    }
+    int r = e->self_method_defined(e->host, m.s);
     return r >= 0 && ct_truth(out, r);
   }
   /* the frame's class's name, which Module#name answers frozen */
@@ -480,11 +937,26 @@ static int ct_eval_call(const NodeTable *nt, CtEnv *e, int call, CtVal *out) {
   /* Kernel#Array of an Array is that Array (ActionCable's `Array(identifiers).each`) */
   if (name && argc == 1 && !strcmp(name, "Array") && nt_ref(nt, call, "block") < 0 && ct_self_core(nt, e, call, name)) {
     CtVal a;
-    if (!ct_eval(nt, e, av[0], &a) || a.k != CT_VALUE || a.mv.k != MV_ARR) return 0;
+    if (!ct_eval(nt, e, av[0], &a) || a.k != CT_VALUE || a.mv.k == MV_REF || a.mv.k == MV_UNDEF || a.mv.k == MV_HASH) return 0;
     ct_env_ran(e, "Kernel", name);
+    if (a.mv.k != MV_ARR) {   /* (of nil an empty one, of another value one that holds it: it answers no to_ary nor to_a) */
+      Mv v = mv_nil();
+      v.k = MV_ARR; v.a = sp_xcalloc(2, sizeof(Mv));
+      if (a.mv.k != MV_NIL) {
+        v.a[v.n++] = a.mv;
+        if (!ct_class_of(a.mv)) return 0;
+        ct_env_ran(e, ct_class_of(a.mv), "to_ary");
+        ct_env_ran(e, ct_class_of(a.mv), "to_a");
+      }
+      a.shared = (a.shared || a.tmp) && mv_holds_mutable(v);
+      a.tmp = 0;
+      a.mv = v;
+    }
     *out = a;
     return 1;
   }
+  if (name && rv >= 0 && nt_kind(nt, rv) != NK_SelfNode && argc == 0 && nt_ref(nt, call, "block") >= 0)
+    return ct_block_value(nt, e, call, name, rv, out);
   if (!name || rv < 0 || nt_kind(nt, rv) == NK_SelfNode || argc < 0 || nt_ref(nt, call, "block") >= 0) return 0;
   /* an entry of a Hash local whose Arrays and Hashes a statement left as
      written may have changed (CtVal.inner): one that is none of them, or
@@ -520,11 +992,21 @@ static int ct_eval_call(const NodeTable *nt, CtEnv *e, int call, CtVal *out) {
     ct_env_ran(e, "String", name);
     return mv_sub(r, &pt, rep.s, name[0] == 'g', &out->mv);
   }
+  /* `opts.fetch(:key, default)`: the default where the Hash holds no such key, both arguments' values taken */
+  if (argc == 2 && r.k == MV_HASH && !strcmp(name, "fetch")) {
+    CtVal d;
+    Mv key;
+    if (!ct_value(nt, e, av[0], &key) || mv_holds_ref(key) || !ct_eval(nt, e, av[1], &d) || d.k != CT_VALUE || d.mv.k == MV_REF) return 0;
+    ct_env_ran(e, "Hash", name);
+    if (!mv_hash_get(r, key, &out->mv)) { *out = d; return 1; }
+    if ((rval.shared || rval.tmp) && (out->mv.k == MV_ARR || out->mv.k == MV_HASH || (out->mv.k == MV_STR && !out->mv.frozen))) out->shared = 1;
+    return 1;
+  }
   memset(&aval, 0, sizeof aval);
   if (argc > 1 || (argc == 1 && (!ct_eval(nt, e, av[0], &aval) || aval.k != CT_VALUE || aval.mv.k == MV_REF))) return 0;
   if ((r.k == MV_ARR || r.k == MV_HASH) && is_freeze_name(name) && (rval.tmp || rval.shared) && !r.frozen) return 0;
   if (!mv_call(name, r, argc, aval.mv, &out->mv)) return 0;
-  if ((r.k == MV_STR && !strcmp(name, "to_s")) || (r.k == MV_HASH && !strcmp(name, "to_h")) ||
+  if ((r.k == MV_STR && !strcmp(name, "to_s")) || (r.k == MV_HASH && !strcmp(name, "to_h")) || (r.k == MV_ARR && !strcmp(name, "to_a")) ||
       ((r.k == MV_ARR || r.k == MV_HASH) && is_freeze_name(name))) {
     out->tmp = rval.tmp;
     out->shared = rval.shared;
@@ -532,17 +1014,27 @@ static int ct_eval_call(const NodeTable *nt, CtEnv *e, int call, CtVal *out) {
   else if ((r.k == MV_ARR || r.k == MV_HASH) &&
            (out->mv.k == MV_ARR || out->mv.k == MV_HASH || (out->mv.k == MV_STR && !out->mv.frozen))) {
     int elem = !strcmp(name, "first") || !strcmp(name, "last") || !strcmp(name, "[]") || !strcmp(name, "fetch");
-    int copy = !strcmp(name, "compact") || !strcmp(name, "reverse") || !strcmp(name, "+") ||
-               !strcmp(name, "keys") || !strcmp(name, "values");
+    if (elem && argc == 1 && out->mv.k == MV_ARR && is_endpoint_first(name)) elem = 0;   /* (`first(n)` is a new Array) */
     if (elem && (rval.shared || rval.tmp)) out->shared = 1;
-    else if (copy && mv_holds_mutable(out->mv) && (rval.shared || rval.tmp || (argc == 1 && (aval.shared || aval.tmp))))
+    else if (!elem && mv_holds_mutable(out->mv) && (rval.shared || rval.tmp || (argc == 1 && (aval.shared || aval.tmp))))
       out->shared = 1;
   }
   if ((r.k == MV_ARR || r.k == MV_HASH) && (!strcmp(name, "inspect") || !strcmp(name, "to_s") || !strcmp(name, "join")))
     ct_ran_inspect(e, r);   /* (what it holds is inspected too) */
+  if (r.k == MV_ARR) ct_ran_elements(e, r, name);
   if ((r.k == MV_ARR || r.k == MV_HASH) && is_freeze_name(name)) ct_mark_frozen(nt, e, rv);
   if (ct_class_of(r)) ct_env_ran(e, ct_class_of(r), name);
   return 1;
+}
+
+/* The value a condition tests: a class is true */
+static int ct_test(const NodeTable *nt, CtEnv *e, int node, Mv *out) {
+  CtVal v;
+  if (!ct_eval(nt, e, node, &v)) return 0;
+  if (v.k == CT_VALUE) { *out = v.mv; return v.mv.k != MV_REF; }
+  *out = mv_nil();
+  out->k = MV_TRUE;
+  return ct_named(e, &v, &(CtNamed){0});
 }
 
 int ct_eval(const NodeTable *nt, CtEnv *e, int node, CtVal *out) {
@@ -559,6 +1051,12 @@ int ct_eval(const NodeTable *nt, CtEnv *e, int node, CtVal *out) {
     if (nt_str(nt, node, "bigval")) return 0;   /* a Bignum */
     out->mv = mv_nil(); out->mv.k = MV_INT; out->mv.i = nt_int(nt, node, "value", 0);
     return 1;
+  case NK_FloatNode: {
+    const char *t = nt_content(nt, node);
+    if (!t || !*t) return 0;
+    out->mv = mv_str(t, strlen(t), MV_FLT);
+    return 1;
+  }
   case NK_StringNode: case NK_SymbolNode: {
     int str = nt_kind(nt, node) == NK_StringNode;
     const char *t = nt_str(nt, node, str ? "content" : "value");
@@ -604,7 +1102,7 @@ int ct_eval(const NodeTable *nt, CtEnv *e, int node, CtVal *out) {
       Mv k; CtVal vv;
       if (nt_kind(nt, el[i]) != NK_AssocNode || !ct_value(nt, e, nt_ref(nt, el[i], "key"), &k) ||
           !ct_eval(nt, e, nt_ref(nt, el[i], "value"), &vv) || vv.k != CT_VALUE || vv.mv.k == MV_REF ||
-          k.k == MV_ARR || k.k == MV_HASH || k.k == MV_UNDEF || (k.k == MV_STR && !(k.lit && k.frozen)))
+          k.k == MV_ARR || k.k == MV_HASH || k.k == MV_UNDEF || k.k == MV_FLT || (k.k == MV_STR && !(k.lit && k.frozen)))
         return 0;
       int at = out->mv.n;
       for (int j = 0; j < out->mv.n; j++) if (mv_eq(out->mv.a[2 * j], k)) at = j;
@@ -642,14 +1140,19 @@ int ct_eval(const NodeTable *nt, CtEnv *e, int node, CtVal *out) {
   case NK_AndNode: case NK_OrNode: {
     CtVal lv;
     if (ct_decides_on_rstr(nt, e, nt_ref(nt, node, "left")) || !ct_eval(nt, e, nt_ref(nt, node, "left"), &lv) ||
-        lv.k != CT_VALUE || lv.mv.k == MV_REF) return 0;
+        ((lv.k != CT_VALUE || lv.mv.k == MV_REF) && !ct_named(e, &lv, &(CtNamed){0}))) return 0;
+    if (lv.k != CT_VALUE) {   /* (a class is true) */
+      if (nt_kind(nt, node) == NK_AndNode) return ct_eval(nt, e, nt_ref(nt, node, "right"), out);
+      *out = lv;
+      return 1;
+    }
     if ((nt_kind(nt, node) == NK_AndNode) != mv_truthy(lv.mv)) { *out = lv; return 1; }
     return ct_eval(nt, e, nt_ref(nt, node, "right"), out);
   }
   case NK_IfNode: {
     /* `c ? a : b`, and an if whose arms are one expression each */
     Mv pv;
-    if (ct_decides_on_rstr(nt, e, nt_ref(nt, node, "predicate")) || !ct_value(nt, e, nt_ref(nt, node, "predicate"), &pv)) return 0;
+    if (ct_decides_on_rstr(nt, e, nt_ref(nt, node, "predicate")) || !ct_test(nt, e, nt_ref(nt, node, "predicate"), &pv)) return 0;
     int arm = nt_ref(nt, node, "statements");
     if (!mv_truthy(pv)) {
       int el = nt_ref(nt, node, "subsequent");
@@ -700,7 +1203,29 @@ int ct_eval(const NodeTable *nt, CtEnv *e, int node, CtVal *out) {
 }
 
 /* does `when` value w match v */
-static int ct_when_matches(const NodeTable *nt, CtEnv *e, int w, Mv v, int *hit) {
+static int ct_when_matches(const NodeTable *nt, CtEnv *e, int w, const CtVal *pv, int *hit) {
+  CtVal cv;
+  CtNamed cn;
+  int cls = pv->k != CT_VALUE;
+  if (ct_plain_operand(nt, e, w, &cv) && ct_named(e, &cv, &cn)) {   /* (`when Integer`: is the value one?) */
+    int is = ct_instance_of_named(e, pv, &cn);
+    if (is >= 0 && e->self_class_plain(e->host, &cn, "===")) {
+      ct_env_ran(e, "Class", "===");
+      *hit = is;
+      return 1;
+    }
+    if (cls) return 0;
+  }
+  if (cls) {
+    if (!ct_value(nt, e, w, &cv.mv) || (cv.mv.k != MV_INT && cv.mv.k != MV_STR && cv.mv.k != MV_SYM && cv.mv.k != MV_NIL && cv.mv.k != MV_TRUE && cv.mv.k != MV_FALSE)) return 0;
+    ct_env_ran(e, ct_class_of(cv.mv), "===");
+    *hit = 0;
+    return 1;
+  }
+  Mv v = pv->mv;
+  int exact, isa = ct_is_instance(nt, e, v, w, 1, &exact);
+  if (isa >= 0) { ct_env_ran(e, ct_eqq_owner(nt, w), "==="); *hit = isa; return 1; }
+  if (mv_holds_float(v)) return 0;
   if (nt_kind(nt, w) == NK_RangeNode) {
     Mv lo, hi;
     int l = nt_ref(nt, w, "left"), r = nt_ref(nt, w, "right");
@@ -710,7 +1235,8 @@ static int ct_when_matches(const NodeTable *nt, CtEnv *e, int w, Mv v, int *hit)
     return 1;
   }
   Mv wv;
-  if (!ct_value(nt, e, w, &wv) || (wv.k != MV_INT && wv.k != MV_STR && wv.k != MV_SYM)) return 0;
+  if (!ct_value(nt, e, w, &wv) || (wv.k != MV_INT && wv.k != MV_STR && wv.k != MV_SYM && wv.k != MV_NIL &&
+                                   !(e->self_macro && (wv.k == MV_TRUE || wv.k == MV_FALSE)))) return 0;
   ct_env_ran(e, ct_class_of(wv), "===");
   *hit = mv_eq(v, wv);
   return 1;
@@ -770,7 +1296,12 @@ static int ct_arg_value(const NodeTable *nt, CtEnv *e, int node, CtVal *v) {
   if (!e->more) return known;
   if (known && (v->mv.k != MV_ARR && v->mv.k != MV_HASH && v->mv.k != MV_REF && (v->mv.k != MV_STR || (v->mv.frozen && v->mv.lit)))) return 1;
   if (e->depth) return eval_ok && (v->k == CT_VALUE || v->k == CT_CODE || v->k == CT_PLACE);
-  if (!known) { memset(v, 0, sizeof *v); v->k = CT_CODE; ct_ivars_open(e); }
+  if (!known) {
+    int cls = eval_ok && ct_named(e, v, &(CtNamed){0});   /* (a class's name: its read runs nothing) */
+    memset(v, 0, sizeof *v);
+    v->k = CT_CODE;
+    if (!cls) ct_ivars_open(e);
+  }
   CtFx *f = ct_fx(e, CT_FX_CODE, node);
   f->block = node;
   f->cls = v->tmp = ++e->ntmp;
@@ -795,7 +1326,7 @@ static int ct_call_values(const NodeTable *nt, CtEnv *e, int call, CtVal *pv, in
       }
       continue;
     }
-    if (e->more && k == NK_SplatNode) {   /* (`*syms`: the Array's entries) */
+    if (k == NK_SplatNode) {   /* (`*syms`: the Array's entries) */
       Mv m;
       if (!ct_value(nt, e, nt_ref(nt, av[i], "expression"), &m) || m.k != MV_ARR || *np + m.n > CT_ARGS) return 0;
       for (int j = 0; j < m.n; j++) { memset(&pv[*np], 0, sizeof *pv); pv[*np].shared = 1; pv[(*np)++].mv = m.a[j]; }
@@ -804,6 +1335,41 @@ static int ct_call_values(const NodeTable *nt, CtEnv *e, int call, CtVal *pv, in
     if (nt_is_nonpos_arg_kind(k) || *np >= CT_ARGS ||
         !ct_arg_value(nt, e, av[i], &pv[*np])) return 0;
     (*np)++;
+  }
+  return 1;
+}
+
+/* ...a bare super's: the parameters of the def that runs, as they stand, a rest's elements and a `**rest`'s pairs apart */
+static int ct_zsuper_values(const NodeTable *nt, CtEnv *e, CtVal *pv, int *np, const char **kn, CtVal *kv, int *nk) {
+  static const char *const arrs[] = { "requireds", "optionals", "rest", "keywords", "keyword_rest" };
+  int ps = nt_ref(nt, e->frames[e->frame].def, "parameters"), posts = 0;
+  *np = *nk = 0;
+  if (ps < 0) return 1;
+  nt_arr(nt, ps, "posts", &posts);
+  if (posts) return 0;
+  for (int a = 0; a < 5; a++) {
+    int one = a == 2 || a == 4 ? nt_ref(nt, ps, arrs[a]) : -1, n = one >= 0;
+    const int *v = a == 2 || a == 4 ? &one : nt_arr(nt, ps, arrs[a], &n);
+    for (int i = 0; i < n; i++) {
+      const char *nm = nt_str(nt, v[i], "name");
+      const CtVal *x = nm ? ct_lookup(e, nm) : NULL;
+      if (!x || x->stale || (x->k != CT_VALUE && a != 0 && a != 1 && a != 3) || x->k == CT_BLOCK) return 0;
+      if (a == 2) {
+        if (x->mv.k != MV_ARR || *np + x->mv.n > CT_ARGS) return 0;
+        for (int j = 0; j < x->mv.n; j++) { memset(&pv[*np], 0, sizeof *pv); pv[*np].shared = 1; pv[(*np)++].mv = x->mv.a[j]; }
+      }
+      else if (a == 4) {
+        if (x->mv.k != MV_HASH || *nk + x->mv.n > CT_ARGS) return 0;
+        for (int j = 0; j < x->mv.n; j++) {
+          if (x->mv.a[2 * j].k != MV_SYM) return 0;
+          memset(&kv[*nk], 0, sizeof *kv);
+          kv[*nk].shared = 1; kv[*nk].mv = x->mv.a[2 * j + 1];
+          kn[(*nk)++] = x->mv.a[2 * j].s;
+        }
+      }
+      else if (a == 3) { if (*nk >= CT_ARGS) return 0; kn[*nk] = nm; kv[(*nk)++] = *x; }
+      else { if (*np >= CT_ARGS) return 0; pv[(*np)++] = *x; }
+    }
   }
   return 1;
 }
@@ -897,21 +1463,68 @@ static void ct_param_holder(CtEnv *e, int param, const char *name, CtVal v) {
 }
 
 static NtWalkAction ct_yields_cb(const NodeTable *nt, int id, int depth, void *ud);
-/* The Hash of the keywords not taken, by their Symbols in the call's order. 0 where one's value is not known. */
+/* Argument v as an element of the Hash or Array a parameter takes: its value, or, where the run does not know it,
+   the hidden local that holds it. 0 for another. */
+static int ct_arg_element(CtVal v, Mv *out) {
+  if (v.k == CT_VALUE) { *out = v.mv; return 1; }
+  if (v.k != CT_CODE || !v.tmp) return 0;
+  memset(out, 0, sizeof *out);
+  out->k = MV_REF; out->i = -(long long)v.tmp;
+  return 1;
+}
+/* ...and the local such an element is handed to: the hidden local's value, as a parameter's */
+static CtVal ct_element_val(CtVal v) {
+  if (v.k != CT_VALUE || v.mv.k != MV_REF || v.mv.i >= 0) return v;
+  int tmp = (int)-v.mv.i;
+  memset(&v, 0, sizeof v);
+  v.k = CT_CODE; v.tmp = tmp;
+  return v;
+}
+/* The Hash of the keywords not taken, by their Symbols in the call's order. 0 where one's value has no element. */
 static int ct_kw_hash(const char **kn, const CtVal *kv, int nk, const int *taken, CtVal *h) {
   memset(h, 0, sizeof *h);
   h->mv = mv_hash(nk); h->mv.n = 0;
   int any_shared = 0;
   for (int q = 0; q < nk; q++) {
     if (taken[q]) continue;
-    if (kv[q].k != CT_VALUE) return 0;
+    if (!ct_arg_element(kv[q], &h->mv.a[2 * h->mv.n + 1])) return 0;
     h->mv.a[2 * h->mv.n] = mv_str(kn[q], strlen(kn[q]), MV_SYM);
-    h->mv.a[2 * h->mv.n + 1] = kv[q].mv;
-    any_shared |= kv[q].shared || kv[q].tmp != 0;
+    any_shared |= kv[q].k == CT_VALUE && (kv[q].shared || kv[q].tmp != 0);
     h->mv.n++;
   }
   h->shared = any_shared && mv_holds_mutable(h->mv);   /* (as a literal Hash: ct_eval) */
   return 1;
+}
+/* *d: the hidden local that holds expression node's value, written where the call stands */
+static void ct_hidden_value(CtEnv *e, int node, CtVal *d) {
+  memset(d, 0, sizeof *d);
+  d->k = CT_CODE;
+  CtFx *f = ct_fx(e, CT_FX_CODE, node);
+  f->block = node;
+  f->cls = d->tmp = ++e->ntmp;
+  f->in_def = 1;
+}
+/* The value of a parameter's default, or of a local's write. A class by name (`type = String`) is one the run does not
+   know: a hidden local's, as an argument's (ct_arg_value), written where the call stands if the name reads the same
+   class there. */
+static int ct_default_value(const NodeTable *nt, CtEnv *e, int node, CtVal *d) {
+  if (!ct_eval(nt, e, node, d)) return 0;
+  if (d->k == CT_VALUE) return 1;
+  if (!e->more || d->k != CT_CONST || nt_kind(nt, node) != NK_ConstantReadNode) return 0;
+  ct_hidden_value(e, node, d);
+  return 1;
+}
+/* Is node an expression only the run time answers, which reads nothing of the frame or of self: `rand`, `rand(6)`,
+   `ENV["HOME"]`? */
+int ct_run_value(const NodeTable *nt, int node) {
+  int n = 0, r = nt_kind(nt, node) == NK_CallNode ? nt_ref(nt, node, "receiver") : -1;
+  if (nt_kind(nt, node) != NK_CallNode || nt_ref(nt, node, "block") >= 0) return 0;
+  if (r < 0 ? strcmp(nt_str(nt, node, "name"), "rand")
+            : nt_kind(nt, r) != NK_ConstantReadNode || strcmp(nt_str(nt, r, "name"), "ENV") || strcmp(nt_str(nt, node, "name"), "[]")) return 0;
+  const int *a = ct_args(nt, node, &n);
+  for (int i = 0; i < n; i++)
+    if (nt_kind(nt, a[i]) != NK_IntegerNode && nt_kind(nt, a[i]) != NK_FloatNode && nt_kind(nt, a[i]) != NK_StringNode) return 0;
+  return n == 1 || r < 0;
 }
 static int ct_bind_params(const NodeTable *nt, CtEnv *e, int def, const CtVal *pv, int np, const char **kn, const CtVal *kv, int nk) {
   int nfx0 = e->nfx;
@@ -944,7 +1557,7 @@ static int ct_bind_params(const NodeTable *nt, CtEnv *e, int def, const CtVal *p
     CtVal d;
     const char *pname = nt_str(nt, opt[i], "name");
     if (rn + i < np) d = pv[rn + i];
-    else if (!ct_eval(nt, e, nt_ref(nt, opt[i], "value"), &d) || d.k != CT_VALUE) return 0;
+    else if (!ct_default_value(nt, e, nt_ref(nt, opt[i], "value"), &d)) return 0;
     if (nt_kind(nt, opt[i]) != NK_OptionalParameterNode || !pname || !ct_env_set(e, pname, d)) return 0;
     ct_param_holder(e, opt[i], pname, d);
   }
@@ -954,10 +1567,10 @@ static int ct_bind_params(const NodeTable *nt, CtEnv *e, int def, const CtVal *p
     r.mv = mv_nil(); r.mv.k = MV_ARR; r.mv.n = cnt;
     r.mv.a = sp_xcalloc((size_t)cnt + 1, sizeof(Mv));
     for (int i = 0; i < cnt; i++) {
-      if (pv[from + i].k != CT_VALUE) return 0;
-      r.mv.a[i] = pv[from + i].mv;
-      r.shared |= pv[from + i].shared || pv[from + i].tmp != 0;
+      if (!ct_arg_element(pv[from + i], &r.mv.a[i])) return 0;
+      r.shared |= pv[from + i].k == CT_VALUE && (pv[from + i].shared || pv[from + i].tmp != 0);
     }
+    r.shared = r.shared && mv_holds_mutable(r.mv);   /* (a new Array: the elements alone are another's) */
     if (!ct_env_set(e, rname, r)) return 0;
     ct_param_holder(e, rest, rname, r);
   }
@@ -969,7 +1582,7 @@ static int ct_bind_params(const NodeTable *nt, CtEnv *e, int def, const CtVal *p
     if (!kname) return 0;
     if (q < nk) { d = kv[q]; used++; taken[q] = 1; }
     else if (nt_kind(nt, kws[i]) != NK_OptionalKeywordParameterNode ||
-             !ct_eval(nt, e, nt_ref(nt, kws[i], "value"), &d) || d.k != CT_VALUE) return 0;
+             !ct_default_value(nt, e, nt_ref(nt, kws[i], "value"), &d)) return 0;
     if (!ct_env_set(e, kname, d)) return 0;
     ct_param_holder(e, kws[i], kname, d);
   }
@@ -999,7 +1612,10 @@ static int ct_bind_params(const NodeTable *nt, CtEnv *e, int def, const CtVal *p
   /* a block the macro takes by no parameter: yield and block_given? are
      not followed */
   else if (e->frames[e->frame].blk != -1 &&
-           !(e->more && e->frames[e->frame].blk >= 0 && nt_walk_preorder(nt, nt_ref(nt, def, "body"), ct_yields_cb, NULL))) return 0;
+           !(e->more && e->frames[e->frame].blk >= 0 && nt_walk_preorder(nt, nt_ref(nt, def, "body"), ct_yields_cb, NULL)) &&
+           /* (the class's own define_method hands it to Module's, by its super) */
+           !(e->self_macro && e->frames[e->frame].blk >= 0 && is_define_method_name(nt_str(nt, def, "name")) &&
+             !nt_walk_preorder(nt, nt_ref(nt, def, "body"), ct_yields_cb, NULL))) return 0;
   /* (a String parameter a later default holds too, `holder = [s]`: one
      object, which a fresh literal of its bytes would not be -- unpromoted) */
   for (int i = e->nfx - 1; i >= nfx0; i--) {
@@ -1031,20 +1647,44 @@ static int ct_block_passed(const NodeTable *nt, CtEnv *e, int call) {
   if (blk < 0) return -1;
   if (nt_kind(nt, blk) == NK_BlockNode) return e->depth ? -2 : blk;
   int x = nt_kind(nt, blk) == NK_BlockArgumentNode ? nt_ref(nt, blk, "expression") : -1;
-  CtVal *v = e->more && nt_kind(nt, x) == NK_LocalVariableReadNode && nt_int(nt, x, "depth", 0) <= e->blk ? ct_lookup(e, nt_str(nt, x, "name")) : NULL;
+  /* (a super's in the class's own define_method: the one use of the block on the first try) */
+  CtVal *v = (e->more || nt_is_super_kind(nt_kind(nt, call))) && nt_kind(nt, x) == NK_LocalVariableReadNode && nt_int(nt, x, "depth", 0) <= e->blk ? ct_lookup(e, nt_str(nt, x, "name")) : NULL;
   return !v ? -2 : v->k == CT_BLOCK ? v->node : v->k == CT_VALUE && v->mv.k == MV_NIL ? -1 : -2;
 }
 static NtWalkAction ct_yields_cb(const NodeTable *nt, int id, int depth, void *ud) {
   (void)depth; (void)ud;
   return nt_kind(nt, id) == NK_YieldNode ? NT_WALK_STOP : NT_WALK_CONTINUE;
 }
+static int ct_effect_answer(const CtEnv *e, const CtFx *f, CtVal *out);
+static int ct_names_answer(const NodeTable *nt, const CtFx *f);
+/* What the frame's last statement, which has run, answers: the names an attr_* word or a super that reaches Module's
+   declared, nil for a puts, or its value */
+static int ct_frame_answer(const NodeTable *nt, CtEnv *e, int st, CtVal *value) {
+  int n = 0;
+  if (nt_kind(nt, st) == NK_ParenthesesNode) {
+    int body = nt_ref(nt, st, "body");
+    const int *b = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &n) : NULL;
+    if (n) return ct_frame_answer(nt, e, b[n - 1], value);
+  }
+  const CtFx *f = e->nfx ? &e->fx[e->nfx - 1] : NULL;
+  if (f && f->site == st && (ct_names_answer(nt, f) ||
+                             (f->k == CT_FX_RESIDUAL && nt_kind(nt, st) == NK_CallNode && !strcmp(nt_str(nt, st, "name"), "puts") &&
+                              ct_self_core(nt, e, st, "puts")))) {
+    memset(value, 0, sizeof *value);
+    value->mv = mv_nil();
+    return f->k == CT_FX_RESIDUAL || ct_effect_answer(e, f, value);
+  }
+  return ct_eval(nt, e, st, value);
+}
 static int ct_run_macro_as(const NodeTable *nt, CtEnv *e, int call, int def, CtVal *value) {
   int body = nt_ref(nt, def, "body"), np = 0, nk = 0, blk0 = e->blk;
   CtVal pv[CT_ARGS], kv[CT_ARGS];
   const char *kn[CT_ARGS];
-  int passed = ct_block_passed(nt, e, call);
+  int given = e->give_blk - 1, passed = given >= 0 ? given : ct_block_passed(nt, e, call);
+  e->give_blk = 0;
   if (!ct_step(e) || e->depth >= CT_MACRO_DEPTH || (body >= 0 && nt_kind(nt, body) != NK_StatementsNode) ||
-      !ct_call_values(nt, e, call, pv, &np, kn, kv, &nk)) return 0;
+      !(nt_kind(nt, call) == NK_ForwardingSuperNode ? ct_zsuper_values(nt, e, pv, &np, kn, kv, &nk) : ct_call_values(nt, e, call, pv, &np, kn, kv, &nk)))
+    return 0;
   /* an Array or Hash argument the caller's local or self's instance
      variable holds too (`inner(items)`, `build(@names)`, `inner(opts[:x])`):
      the one object, which a literal in the callee's statements would not
@@ -1061,6 +1701,7 @@ static int ct_run_macro_as(const NodeTable *nt, CtEnv *e, int call, int def, CtV
   e->frames[f].def = def;
   e->frames[f].call = call;
   e->frames[f].blk = passed;
+  e->frames[f].blk_call = given >= 0 ? call : -1;
   e->frames[f].parent = e->depth ? caller : -1;
   e->frames[f].loc = NULL;
   e->frames[f].nloc = 0;
@@ -1076,7 +1717,7 @@ static int ct_run_macro_as(const NodeTable *nt, CtEnv *e, int call, int def, CtV
     const int *ss = body >= 0 ? nt_arr(nt, body, "body", &sn) : NULL;
     if (e->returning) *value = e->ret;
     else if (!sn) { memset(value, 0, sizeof *value); value->mv = mv_nil(); }
-    else ok = ct_eval(nt, e, ss[sn - 1], value);
+    else ok = ct_frame_answer(nt, e, ss[sn - 1], value);
   }
   e->returning = returning;
   e->ret = ret;
@@ -1105,14 +1746,14 @@ static int ct_run_macro_as(const NodeTable *nt, CtEnv *e, int call, int def, CtV
   return ok;
 }
 
-int ct_macro_call(const NodeTable *nt, CtEnv *e, int call) {
+int ct_macro_call(const NodeTable *nt, CtEnv *e, int call, CtVal *value) {
   const char *name = nt_str(nt, call, "name");
   int rv = nt_ref(nt, call, "receiver");
   int blk = nt_ref(nt, call, "block");
   if (!e->self_macro || !name || (blk >= 0 && nt_kind(nt, blk) != NK_BlockNode) ||
       (rv >= 0 && nt_kind(nt, rv) != NK_SelfNode && !nt_int(nt, call, "self_call", 0))) return 0;
   int def = e->self_macro(e->host, name);
-  return def >= 0 && ct_run_macro(nt, e, call, def);
+  return def >= 0 && ct_run_macro_as(nt, e, call, def, value);
 }
 
 /* name argument `arg` is written as the Symbol `name` where f's code runs */
@@ -1156,6 +1797,16 @@ static int ct_self_instance_method(const NodeTable *nt, CtEnv *e, int v, Mv *nam
          (name->k == MV_SYM || name->k == MV_STR) && name->s[0] && mv_sym_plain(name->s);
 }
 
+/* Is node v a lambda or a proc made of a block written there: `->(x) { }`, `lambda { }`, `proc { }`? */
+static int ct_proc_literal(const NodeTable *nt, CtEnv *e, int v) {
+  if (!e->self_macro || v < 0) return 0;
+  if (nt_kind(nt, v) == NK_LambdaNode) return 1;
+  const char *nm = nt_kind(nt, v) == NK_CallNode ? nt_str(nt, v, "name") : NULL;
+  int blk = nm ? nt_ref(nt, v, "block") : -1;
+  return blk >= 0 && nt_kind(nt, blk) == NK_BlockNode && nt_ref(nt, v, "receiver") < 0 && nt_ref(nt, v, "arguments") < 0 &&
+         (!strcmp(nm, "lambda") || !strcmp(nm, "proc")) && ct_self_core(nt, e, v, nm);
+}
+
 /* a constant name const_set accepts and the program could have written */
 static int ct_const_name(Mv n) {
   if ((n.k != MV_STR && n.k != MV_SYM) || !n.s[0] || n.s[0] < 'A' || n.s[0] > 'Z' || !mv_sym_plain(n.s)) return 0;
@@ -1174,7 +1825,7 @@ static int ct_cvar_set(const NodeTable *nt, CtEnv *e, int call, CtCvarCond cond)
   if (!cv || !ct_self_core(nt, e, call, "class_variable_set") || !ct_eval(nt, e, av[1], &v)) return 0;
   if (v.k != CT_CODE && v.k != CT_VALUE) return 0;
   /* (an object the macro made has one place it is written at: only the hidden local's may be set twice) */
-  if (v.k == CT_VALUE && !v.tmp && v.mv.k != MV_NIL && v.mv.k != MV_TRUE && v.mv.k != MV_FALSE && v.mv.k != MV_INT && v.mv.k != MV_SYM &&
+  if (v.k == CT_VALUE && !v.tmp && v.mv.k != MV_NIL && v.mv.k != MV_TRUE && v.mv.k != MV_FALSE && v.mv.k != MV_INT && v.mv.k != MV_SYM && v.mv.k != MV_FLT &&
       !(v.mv.k == MV_STR && v.mv.frozen && v.mv.lit)) return 0;
   CtFx *f = ct_fx(e, CT_FX_CVAR_SET, call);
   f->name = ct_strdup(cv);
@@ -1272,6 +1923,31 @@ static int ct_more_stmt(const NodeTable *nt, CtEnv *e, int call, const char *nam
     ct_fx_snap(e, f);
     return ct_env_write(e, nm, v, call);
   }
+  /* `names.map!(&:to_sym)` and its kin on a local's own Array: the local's next value is the plain method's */
+  static const char *const own[][2] = { { "map!", "map" }, { "collect!", "map" }, { "select!", "select" }, { "filter!", "select" },
+    { "reject!", "reject" }, { "uniq!", "uniq" }, { "flatten!", "flatten" }, { "compact!", "compact" }, { "sort!", "sort" }, { "reverse!", "reverse" } };
+  for (size_t i = 0; i < sizeof own / sizeof own[0]; i++) {
+    if (strcmp(name, own[i][0])) continue;
+    const char *nm = rv >= 0 && nt_kind(nt, rv) == NK_LocalVariableReadNode ? nt_str(nt, rv, "name") : NULL;
+    CtVal *l = nm && argc == 0 && nt_int(nt, rv, "depth", 0) <= e->blk ? ct_lookup(e, nm) : NULL, v;
+    if (!l || l->k != CT_VALUE || l->mv.k != MV_ARR || l->stale || l->shared || l->tmp || l->mv.frozen || ct_mv_holds_rstr(e, l->mv) ||
+        mv_holds_mutable(l->mv) || ct_held(e, l->mv, nm)) return 0;
+    for (int k = 0; k < e->nesc; k++) if (mv_shares(e->esc[k].obj, l->mv)) return 0;
+    memset(&v, 0, sizeof v);
+    if (blk >= 0 ? !ct_block_value(nt, e, call, own[i][1], rv, &v) : i < 5 || !mv_call(own[i][1], l->mv, 0, mv_nil(), &v.mv)) return 0;
+    /* (the value is written anew, so it holds no object another local does) */
+    for (int k = 0; k < v.mv.n; k++) {
+      Mv x = v.mv.a[k];
+      if (x.k == MV_ARR || x.k == MV_HASH || x.k == MV_UNDEF || (x.k == MV_STR && !(x.frozen && x.lit) && ct_str_held(e, x.s, ""))) return 0;
+    }
+    if (blk < 0) ct_ran_elements(e, l->mv, own[i][1]);
+    ct_env_ran(e, "Array", name);
+    CtFx *f = ct_fx(e, CT_FX_LOCAL, call);
+    f->name = ct_strdup(nm);
+    f->val = v;
+    ct_fx_snap(e, f);
+    return ct_env_write(e, nm, v, call);
+  }
   if ((!strcmp(name, "each") || !strcmp(name, "each_with_index") || !strcmp(name, "each_pair")) && argc == 0 && rv >= 0 && nt_kind(nt, blk) == NK_BlockNode) {
     int wi = !strcmp(name, "each_with_index"), pairs = !strcmp(name, "each_pair"), bp = nt_ref(nt, blk, "parameters"), ps = bp >= 0 ? nt_ref(nt, bp, "parameters") : -1;
     int rn = 0, sn = 0, bb = nt_ref(nt, blk, "body"), other = 0;
@@ -1309,6 +1985,8 @@ static int ct_more_stmt(const NodeTable *nt, CtEnv *e, int call, const char *nam
         /* (several parameters take an Array's elements apart) */
         Mv x = hash ? arr.a[2 * i + k] : arr.a[i];
         int apart = !hash && !wi && rn > 1;
+        /* (one not known may be an Array) */
+        if (apart && x.k == MV_REF) return 0;
         /* (another value is asked for to_ary, which the program may define) */
         if (apart && x.k != MV_ARR && ct_class_of(x)) ct_env_ran(e, ct_class_of(x), "to_ary");
         if (apart) x = x.k == MV_ARR ? (k < x.n ? x.a[k] : mv_nil()) : k ? mv_nil() : x;
@@ -1316,7 +1994,7 @@ static int ct_more_stmt(const NodeTable *nt, CtEnv *e, int call, const char *nam
         CtVal v; memset(&v, 0, sizeof v);
         v.mv = x;
         v.shared = (arr_shared || hash || apart) && (x.k == MV_ARR || x.k == MV_HASH || (x.k == MV_STR && !x.frozen));
-        if (!ct_env_set(e, own[k], v)) return 0;
+        if (!ct_env_set(e, own[k], ct_element_val(v))) return 0;
       }
       e->dead = 0;
       for (int j = 0; j < sn && !e->returning && !e->leaves; j++) {
@@ -1367,6 +2045,156 @@ static int ct_defines_named(const NodeTable *nt, int node) {
   return nm && (is_define_method_name(nm) || is_attr_reader_family(nm) || is_attr_writer_family(nm));
 }
 
+/* Adds the names value m gives, an Array's where it is a splat's, to list *v (*n of them, room for *cap): 0 where it is
+   no name (attr: 1 of an attribute, 2 a Symbol). */
+static int ct_names_add(Mv m, int splat, int attr, char ***v, int *n, int *cap) {
+  if (splat && m.k != MV_ARR) return 0;
+  int cnt = splat ? m.n : 1;
+  for (int j = 0; j < cnt; j++) {
+    Mv x = splat ? m.a[j] : m;
+    if ((x.k != MV_SYM && (x.k != MV_STR || attr == 2)) || !(attr == 1 ? ct_attr_name(x.s) : x.s[0] != 0)) return 0;
+    SP_VEC_ENSURE(*v, *cap, *n + 1, 8);
+    (*v)[(*n)++] = ct_strdup(x.s);
+  }
+  return 1;
+}
+/* A visibility word's one argument, or the one a splat gives (`*[[:a, :b]]`), may be an Array of the names. */
+static Mv ct_lone_names(Mv m, int splat) { return splat && m.k == MV_ARR && m.n == 1 && m.a[0].k == MV_ARR ? m.a[0] : m; }
+/* The names the arguments of `call`, an attr_* call (attr, ct_names_add) or a visibility word, give, a splat's Array
+   (`attr_reader(*names)`) spelled out: an array of *n of them, NULL where one is not known. A bare super gives the
+   parameters of the def that runs, as they stand. */
+static char **ct_word_names(const NodeTable *nt, CtEnv *e, int call, int attr, int *n) {
+  int ok = 1, cap = 4, argc = 0;
+  char **v = sp_xcalloc((size_t)cap, sizeof *v);
+  *n = 0;
+  if (nt_kind(nt, call) == NK_ForwardingSuperNode) {
+    static const char *const arrs[] = { "requireds", "optionals", "posts", "keywords" };
+    int ps = nt_ref(nt, e->frames[e->frame].def, "parameters"), rest = ps >= 0 ? nt_ref(nt, ps, "rest") : -1;
+    ok = ps < 0 || nt_ref(nt, ps, "keyword_rest") < 0;
+    for (int a = 0; a < 4 && ok && ps >= 0; a++) {
+      int pn = 0;
+      const int *pv = nt_arr(nt, ps, arrs[a], &pn);
+      ok = a < 2 || !pn;
+      for (int i = 0; i < pn + (a == 1 && rest >= 0) && ok; i++) {
+        const char *nm = nt_str(nt, i < pn ? pv[i] : rest, "name");
+        const CtVal *x = nm ? ct_lookup(e, nm) : NULL;
+        ok = x && x->k == CT_VALUE && !x->stale && ct_names_add(attr == 2 && i == pn && !*n ? ct_lone_names(x->mv, 1) : x->mv, i == pn || (attr == 2 && pn == 1 && rest < 0 && x->mv.k == MV_ARR), attr, &v, n, &cap);
+      }
+    }
+  }
+  else {
+    const int *av = nt_call_args(nt, call, &argc);
+    for (int i = 0; i < argc && ok; i++) {
+      int splat = nt_kind(nt, av[i]) == NK_SplatNode, alone = argc == 1 && attr == 2;
+      Mv m;
+      ok = (splat || !nt_is_nonpos_arg_kind(nt_kind(nt, av[i]))) &&
+           ct_value(nt, e, splat ? nt_ref(nt, av[i], "expression") : av[i], &m) && ct_names_add(alone ? ct_lone_names(m, splat) : m, splat || (alone && m.k == MV_ARR), attr, &v, n, &cap);
+    }
+  }
+  if (ok) return v;
+  for (int i = 0; i < *n; i++) free(v[i]);
+  free(v);
+  *n = 0;
+  return NULL;
+}
+/* Does ct_effect_answer tell what the call effect f stands for answers? */
+static int ct_names_answer(const NodeTable *nt, const CtFx *f) {
+  if (f->sg) return 0;
+  return f->k == CT_FX_ATTR ? is_attr_name(f->name) || (nt_is_super_kind(nt_kind(nt, f->site)) && is_class_body_word_name(f->name)) : f->k == CT_FX_DEFINE_METHOD && f->passed;
+}
+/* What the word of effect f answers: the Array of Symbols of an attr_*, each name's reader and writer; the name
+   alias_method and define_method make; the one name a visibility word is given, or the Array of them; nil for
+   private_constant */
+static Mv ct_attr_answer(const CtFx *f) {
+  Mv v = mv_nil();
+  if (f->k == CT_FX_DEFINE_METHOD) return mv_str(f->name, strlen(f->name), MV_SYM);
+  if (is_alias_method_name(f->name)) return mv_str(f->attrs[0], strlen(f->attrs[0]), MV_SYM);
+  int vis = visibility_of_name(f->name) != 0;
+  if (vis && f->nattrs == 1) return mv_str(f->attrs[0], strlen(f->attrs[0]), MV_SYM);
+  if (!vis && !is_attr_name(f->name)) return v;
+  v.k = MV_ARR;
+  v.a = sp_xcalloc((size_t)f->nattrs * 2 + 1, sizeof(Mv));
+  for (int i = 0; i < f->nattrs; i++) {
+    size_t n = strlen(f->attrs[i]);
+    if (vis || is_attr_reader_family(f->name)) v.a[v.n++] = mv_str(f->attrs[i], n, MV_SYM);
+    if (!is_attr_writer_family(f->name)) continue;
+    char *w = sp_xmalloc(n + 2);
+    memcpy(w, f->attrs[i], n);
+    memcpy(w + n, "=", 2);
+    v.a[v.n++] = mv_str(w, n + 1, MV_SYM);
+    free(w);
+  }
+  return v;
+}
+/* ...as a value: the class itself for remove_method and undef_method. 0 where no node can read it. */
+static int ct_effect_answer(const CtEnv *e, const CtFx *f, CtVal *out) {
+  memset(out, 0, sizeof *out);
+  if (f->k != CT_FX_ATTR || !is_method_removal_name(f->name)) { out->mv = ct_attr_answer(f); return 1; }
+  out->mv.k = MV_REF;
+  out->mv.i = e->self_read ? e->self_read(e->host) : -1;
+  return out->mv.i >= 0;
+}
+/* A super in the program's method of an attr_* name (`def self.attr_accessor(*names) ... super`) that reaches Module's
+   own, which declares the names it is given. */
+static int ct_exec_super(const NodeTable *nt, CtEnv *e, int call) {
+  const char *name = e->self_macro && e->depth ? nt_str(nt, e->frames[e->frame].def, "name") : NULL;
+  int blk = nt_ref(nt, call, "block"), n = 0;
+  int to = name && (blk < 0 || is_define_method_name(name)) && e->self_super ? e->self_super(e->host, e->frames[e->frame].def) : -1;
+  if (to >= 0) {   /* (the program's next method of the name, a macro that runs in a frame of its own. A block goes on to it: not followed) */
+    if (blk >= 0 || e->frames[e->frame].blk != -1) return 0;
+    ct_env_relied(e, name);
+    return ct_run_macro(nt, e, call, to);
+  }
+  int attr = is_attr_name(name), dm = name && is_define_method_name(name);
+  if (to != CT_SUPER_CORE || !(attr || is_class_body_word_name(name))) return 0;
+  /* (the block define_method takes: the caller's own, which the super hands on) */
+  if (dm) blk = blk < 0 ? e->frames[e->frame].blk : ct_block_passed(nt, e, call);
+  if (dm && (blk < 0 || nt_kind(nt, blk) != NK_BlockNode || e->blk)) return 0;
+  char **v = ct_word_names(nt, e, call, attr ? 1 : visibility_of_name(name) ? 2 : 0, &n);
+  if (!v) return 0;
+  if (!attr && (dm ? n != 1 : is_alias_method_name(name) ? n != 2 : !n)) {
+    while (n > 0) free(v[--n]);
+    free(v);
+    return 0;
+  }
+  if (!n) { free(v); return 1; }
+  if (dm) {
+    CtFx *f = ct_fx(e, CT_FX_DEFINE_METHOD, call);
+    f->name = v[0];
+    f->block = blk;
+    f->passed = 1;
+    int at = e->frame;
+    while (e->frames[at].blk_call < 0 && e->frames[at].blk == blk && e->frames[at].parent >= 0) at = e->frames[at].parent;
+    if (e->frames[at].blk_call >= 0) { f->passed = 2; f->site = e->frames[at].blk_call; f->frame = e->frames[at].parent; }
+    free(v);
+    return 1;
+  }
+  CtFx *f = ct_fx(e, CT_FX_ATTR, call);
+  f->name = ct_strdup(name);
+  f->attrs = v;
+  f->nattrs = n;
+  return 1;
+}
+
+static NtWalkAction ct_frame_reads_cb(const NodeTable *nt, int id, int depth, void *ud) {
+  (void)depth; (void)ud;
+  NodeKind k = nt_kind(nt, id);
+  return k == NK_LocalVariableReadNode || k == NK_SelfNode || k == NK_InstanceVariableReadNode || k == NK_ClassVariableReadNode || k == NK_BlockNode ||
+         k == NK_YieldNode || k == NK_DefinedNode || nt_is_super_kind(k) || (k == NK_CallNode && nt_ref(nt, id, "receiver") < 0)
+         ? NT_WALK_STOP : NT_WALK_CONTINUE;
+}
+/* `super if ENV["X"]` in the class's own attr_* method, the condition one the run decides that reads nothing of the
+   frame's: what it declares, under the condition where the call stands */
+static int ct_cond_super(const NodeTable *nt, CtEnv *e, int n) {
+  int is_if = nt_kind(nt, n) == NK_IfNode, st = nt_ref(nt, n, "statements"), sn = 0, pred = nt_ref(nt, n, "predicate"), nfx0 = e->nfx;
+  const int *ss = st >= 0 ? nt_arr(nt, st, "body", &sn) : NULL;
+  if (!e->self_macro || e->blk || sn != 1 || !nt_is_super_kind(nt_kind(nt, ss[0])) || nt_ref(nt, n, is_if ? "subsequent" : "else_clause") >= 0 ||
+      nt_walk_preorder(nt, pred, ct_frame_reads_cb, NULL)) return 0;
+  if (!ct_exec_super(nt, e, ss[0]) || e->nfx != nfx0 + 1 || e->fx[nfx0].k != CT_FX_ATTR || e->fx[nfx0].under) return 0;
+  e->fx[nfx0].under = is_if ? pred + 1 : -(pred + 1);
+  return 1;
+}
+
 /* the statement call `call`: one of the effects the evaluator follows */
 static int ct_exec_call(const NodeTable *nt, CtEnv *e, int call) {
   const char *name = nt_str(nt, call, "name");
@@ -1391,8 +2219,23 @@ static int ct_exec_call(const NodeTable *nt, CtEnv *e, int call) {
   int on_sclass = e->self_name && argc == 1 && blk >= 0 && rv >= 0 && nt_kind(nt, rv) == NK_CallNode && is_define_method_name(name) &&
                   ct_self_singleton(nt, e, rv);
   if (on_sclass) { sg = 1; ct_env_ran(e, "Class", name); }
+  /* `Gen.define_method(name) { }`, Gen a class or module of the program's: that one's own */
+  CtNamed on = { -1, NULL, 0 };
+  int sent = e->self_macro && argc == 2 && rv >= 0 && nt_is_const_ref_kind(nt_kind(nt, rv)) && is_send_family(name) &&
+             nt_kind(nt, av[0]) == NK_SymbolNode && is_define_method_name(nt_str(nt, av[0], "value"));
+  const char *sender = name;
+  if (sent) name = nt_str(nt, av[0], "value"), av++, argc = 1;
+  if (e->self_macro && argc == 1 && blk >= 0 && nt_kind(nt, blk) == NK_BlockNode && rv >= 0 && nt_is_const_ref_kind(nt_kind(nt, rv)) &&
+      is_define_method_name(name) && !nt_safe_nav(nt, call)) {
+    CtVal k;
+    if (!ct_eval(nt, e, rv, &k) || !ct_named(e, &k, &on) || on.cls < 0 || !e->self_class_plain(e->host, &on, name) ||
+        (sent && !e->self_class_plain(e->host, &on, sender))) on.cls = -1;
+    else sg = 2, ct_env_ran(e, "Class", name);
+    if (on.cls >= 0 && sent) ct_env_ran(e, "Class", sender);
+  }
+  if (sent && on.cls < 0) name = sender, av--, argc = 2;
   if (name && argc == 1 && blk >= 0 && (nt_kind(nt, blk) == NK_BlockNode || lam) && (is_define_method_name(name) || sg) &&
-      (on_sclass || ct_self_core(nt, e, call, name))) {
+      (on_sclass || on.cls >= 0 || ct_self_core(nt, e, call, name))) {
     Mv mn;
     if (!ct_value(nt, e, av[0], &mn) || (mn.k != MV_SYM && mn.k != MV_STR) || !mn.s[0]) return 0;
     /* (a loop over a literal list, whose methods the scope walk made: collect_dm_each_unroll) */
@@ -1401,16 +2244,21 @@ static int ct_exec_call(const NodeTable *nt, CtEnv *e, int call) {
     f->name = ct_strdup(mn.s);
     f->block = blk;
     f->sg = sg;
+    f->on = on.cls >= 0 ? ct_strdup(on.name) : NULL;
     f->lam = lam;
     if (e->blk) ct_fx_round(e, f);
     return 1;
   }
   if (lam) { blk = -1; argc = 2; }
   /* another macro on self: what its frame does, this one does */
-  if (e->self_macro && name && (blk < 0 || (e->more && ct_block_passed(nt, e, call) > -2)) && (rv < 0 || nt_kind(nt, rv) == NK_SelfNode)) {
+  /* (a macro's own block literal to the class's own define_method: the super there hands it on) */
+  int give = e->self_macro && e->depth && !e->blk && argc == 1 && blk >= 0 && nt_kind(nt, blk) == NK_BlockNode && is_define_method_name(name) &&
+             !nt_int(nt, call, "define_method_name", 0);
+  if (e->self_macro && name && (blk < 0 || give || (e->more && ct_block_passed(nt, e, call) > -2)) && (rv < 0 || nt_kind(nt, rv) == NK_SelfNode)) {
     int def = e->self_macro(e->host, name);
     if (def >= 0) {
       ct_env_relied(e, name);
+      if (give) e->give_blk = blk + 1;
       int nfx0 = e->nfx, ok = ct_run_macro(nt, e, call, def), defines = 0, left = 0;
       for (int i = nfx0; ok && i < e->nfx; i++) {
         left |= e->fx[i].k == CT_FX_RESIDUAL;
@@ -1481,7 +2329,7 @@ static int ct_exec_call(const NodeTable *nt, CtEnv *e, int call) {
       if (!ct_step(e)) { ok = 0; break; }
       CtVal v; memset(&v, 0, sizeof v);
       v.mv = arr.a[i];
-      ok = ct_env_set(e, pn[0], v);
+      ok = ct_env_set(e, pn[0], ct_element_val(v));
       if (ok && wi) { v.mv = mv_nil(); v.mv.k = MV_INT; v.mv.i = i; ok = ct_env_set(e, pn[1], v); }
       for (int j = 0; j < sn && ok; j++) ok = ct_step(e) && nt_kind(nt, body[j]) == NK_CallNode && ct_exec_call(nt, e, body[j]);
       if (ok) ct_round_over(e, nfx0, nloc0, pn, rn);
@@ -1519,36 +2367,32 @@ static int ct_exec_call(const NodeTable *nt, CtEnv *e, int call) {
     return ok;
   }
   /* attr_* of self or of its singleton class, by names the frame computes */
-  if (e->self_name && name && argc > 0 && blk < 0 && (is_attr_reader_family(name) || is_attr_writer_family(name))) {
+  if (e->self_name && name && argc && blk < 0 && (is_attr_reader_family(name) || is_attr_writer_family(name))) {
     sg = rv >= 0 && nt_kind(nt, rv) != NK_SelfNode;
     if (sg ? !ct_self_singleton(nt, e, rv) : !ct_self_core(nt, e, call, name)) return 0;
-    char **v = sp_xcalloc((size_t)argc, sizeof *v);
-    int ok = 1;
-    for (int i = 0; i < argc && ok; i++) {
-      Mv mn;
-      ok = ct_value(nt, e, av[i], &mn) && (mn.k == MV_SYM || mn.k == MV_STR) && ct_attr_name(mn.s);
-      if (ok) v[i] = ct_strdup(mn.s);
-    }
-    if (!ok) {
-      for (int i = 0; i < argc; i++) free(v[i]);
-      free(v);
-      return 0;
-    }
+    int nn;
+    char **v = ct_word_names(nt, e, call, 1, &nn);
+    if (!v) return 0;
+    if (!nn) { free(v); return 1; }   /* (`attr_reader(*[])` declares nothing) */
     if (sg) ct_env_ran(e, "Class", name);   /* the singleton class's own: a Class's */
     CtFx *f = ct_fx(e, CT_FX_ATTR, call);
     f->name = ct_strdup(name);
     f->attrs = v;
-    f->nattrs = argc;
+    f->nattrs = nn;
     f->sg = sg;
     return 1;
   }
   /* `private name`, `private define_method(name) { }`, `private attr_reader(name)` and their kin: the word
      is written back with the names it gives a visibility, after what its argument defines */
-  if (e->self_macro && argc > 0 && blk < 0 && visibility_of_name(name) > BVIS_MODULE_FUNCTION && ct_self_core(nt, e, call, name)) {
+  if (e->self_macro && argc && blk < 0 && visibility_of_name(name) > BVIS_MODULE_FUNCTION && ct_self_core(nt, e, call, name)) {
     int nfx0 = e->nfx, n = 0, ok = 1;
     char **v = NULL;
-    if (argc == 1 && ct_defines_named(nt, av[0])) {
-      ok = ct_exec_call(nt, e, av[0]) && e->nfx == nfx0 + 1 && !e->fx[nfx0].sg &&
+    /* (`private(*attr_reader(name))`: the names are the splat's Array) */
+    int an = 0, def = -1;
+    const int *all = nt_call_args(nt, call, &an);
+    if (an == 1) def = nt_kind(nt, all[0]) == NK_SplatNode ? nt_ref(nt, all[0], "expression") : all[0];
+    if (def >= 0 && ct_defines_named(nt, def) && (def == all[0] || is_attr_name(nt_str(nt, def, "name")))) {
+      ok = ct_exec_call(nt, e, def) && e->nfx == nfx0 + 1 && !e->fx[nfx0].sg &&
            (e->fx[nfx0].k == CT_FX_DEFINE_METHOD || e->fx[nfx0].k == CT_FX_ATTR);
       const CtFx *d = ok ? &e->fx[nfx0] : NULL;
       int m = !ok ? 0 : d->k == CT_FX_DEFINE_METHOD ? 1 : d->nattrs;
@@ -1564,12 +2408,8 @@ static int ct_exec_call(const NodeTable *nt, CtEnv *e, int call) {
       }
     }
     else {
-      v = sp_xcalloc((size_t)argc, sizeof *v);
-      for (int i = 0; i < argc && ok; i++) {
-        Mv mn;
-        ok = ct_value(nt, e, av[i], &mn) && (mn.k == MV_SYM || mn.k == MV_STR) && mn.s[0];
-        if (ok) v[n++] = ct_strdup(mn.s);
-      }
+      v = ct_word_names(nt, e, call, 0, &n);
+      ok = v && n > 0;
     }
     if (!ok) {
       while (n > 0) free(v[--n]);
@@ -1680,8 +2520,18 @@ static int ct_exec_one(const NodeTable *nt, CtEnv *e, int n) {
   switch (nt_kind(nt, n)) {
   case NK_LocalVariableOrWriteNode: {   /* `location ||= caller_locations(1, 1).first` */
     const char *nm = nt_str(nt, n, "name");
-    CtVal *l = e->more && nm && nt_int(nt, n, "depth", 0) == 0 && !e->blk ? ct_lookup(e, nm) : NULL, v;
-    if (!l || (l->k == CT_VALUE && l->stale) || (l->k != CT_VALUE && l->k != CT_PLACE)) return 0;
+    CtVal *l = e->self_macro && nm && nt_int(nt, n, "depth", 0) == 0 && !e->blk ? ct_lookup(e, nm) : NULL, v;
+    if (l && (l->k == CT_BLOCK || l->k == CT_METHOD)) return 1;   /* (`conv ||= ->(v) { v }` where the call passes a block) */
+    if (l && l->k == CT_VALUE && (l->mv.k == MV_NIL || l->mv.k == MV_FALSE) && ct_proc_literal(nt, e, nt_ref(nt, n, "value"))) {
+      memset(&v, 0, sizeof v);
+      v.k = CT_METHOD;
+      CtFx *f = ct_fx(e, CT_FX_LOCAL, n);
+      f->name = ct_strdup(nm);
+      f->val = v;
+      ct_fx_snap(e, f);
+      return ct_env_write(e, nm, v, n);
+    }
+    if (!e->more || !l || (l->k == CT_VALUE && l->stale) || (l->k != CT_VALUE && l->k != CT_PLACE)) return 0;
     if (l->k == CT_VALUE && l->mv.k == MV_REF) return 0;   /* (an object of a table, which may be nil or false) */
     if (l->k == CT_PLACE || mv_truthy(l->mv)) return 1;
     if (!ct_eval(nt, e, nt_ref(nt, n, "value"), &v) || (v.k != CT_PLACE && (v.k != CT_VALUE || v.mv.k == MV_STR || v.mv.k == MV_ARR || v.mv.k == MV_HASH)))
@@ -1700,6 +2550,49 @@ static int ct_exec_one(const NodeTable *nt, CtEnv *e, int n) {
     if (!ct_eval(nt, e, nt_ref(nt, n, "value"), &v)) { memset(&v, 0, sizeof v); v.mv.k = MV_UNDEF; }
     ct_env_ivar_set(e, nt_str(nt, n, "name"), v);
     return 0;
+  }
+  case NK_LocalVariableOperatorWriteNode: {   /* `list -= [:id]`: the local's next value, a new object that is written anew */
+    const char *nm = nt_str(nt, n, "name"), *op = nt_str(nt, n, "binary_operator");
+    int d = (int)nt_int(nt, n, "depth", 0);
+    CtVal *l = e->self_macro && nm && op && (d == 0 || (e->more && d <= e->blk)) ? ct_lookup(e, nm) : NULL, v;
+    Mv a;
+    if (!l || l->k != CT_VALUE || l->stale || ct_mv_holds_rstr(e, l->mv) || !ct_value(nt, e, nt_ref(nt, n, "value"), &a) || a.k == MV_REF) return 0;
+    Mv r = l->mv;
+    memset(&v, 0, sizeof v);
+    if (!mv_call(op, r, 1, a, &v.mv) || mv_holds_mutable(v.mv) || !ct_class_of(r)) return 0;
+    if (r.k == MV_ARR) ct_ran_elements(e, r, op);
+    ct_env_ran(e, ct_class_of(r), op);
+    CtFx *f = ct_fx(e, CT_FX_LOCAL, n);
+    f->name = ct_strdup(nm);
+    f->val = v;
+    ct_fx_snap(e, f);
+    return ct_env_write(e, nm, v, n);
+  }
+  case NK_MultiWriteNode: {   /* `first, *rest = names`, of locals and an Array the run knows */
+    int ln = 0, rn = 0, sp = nt_ref(nt, n, "rest"), to = sp >= 0 && nt_kind(nt, sp) == NK_SplatNode ? nt_ref(nt, sp, "expression") : -1;
+    const int *lv = nt_arr(nt, n, "lefts", &ln);
+    CtVal a;
+    nt_arr(nt, n, "rights", &rn);
+    if (!e->self_macro || e->blk || rn || (sp >= 0 && (to < 0 || nt_kind(nt, to) != NK_LocalVariableTargetNode)) ||
+        !ct_eval(nt, e, nt_ref(nt, n, "value"), &a) || a.k != CT_VALUE || a.mv.k != MV_ARR || mv_holds_mutable(a.mv)) return 0;
+    for (int i = 0; i < ln; i++) if (nt_kind(nt, lv[i]) != NK_LocalVariableTargetNode) return 0;
+    for (int i = 0; i < ln + (to >= 0); i++) {
+      const char *nm = nt_str(nt, i < ln ? lv[i] : to, "name");
+      CtVal v;
+      memset(&v, 0, sizeof v);
+      if (i < ln) v.mv = i < a.mv.n ? a.mv.a[i] : mv_nil();
+      else {
+        Mv cut = mv_nil();
+        cut.k = MV_INT; cut.i = ln;
+        if (!mv_call("drop", a.mv, 1, cut, &v.mv)) return 0;
+      }
+      CtFx *f = ct_fx(e, CT_FX_LOCAL, n);
+      f->name = ct_strdup(nm);
+      f->val = v;
+      ct_fx_snap(e, f);
+      if (!ct_env_write(e, nm, v, n)) return 0;
+    }
+    return 1;
   }
   case NK_NextNode: case NK_BreakNode:   /* of a loop's block the run is in */
     if (!e->more || !e->blk || nt_ref(nt, n, "arguments") >= 0) return 0;
@@ -1733,6 +2626,55 @@ static int ct_exec_one(const NodeTable *nt, CtEnv *e, int n) {
       ct_fx_snap(e, f);
       return ct_env_write(e, nm, v, n);
     }
+    /* (in a loop's block, `old = instance_method(n)`: each round takes a method of its own, which a hidden local holds) */
+    if (e->more && e->blk && nt_int(nt, n, "depth", 0) == 0 && ct_self_instance_method(nt, e, nt_ref(nt, n, "value"), &mn)) {
+      CtFx *f = ct_fx(e, CT_FX_CODE, n);
+      int argc = 0;
+      f->block = nt_ref(nt, n, "value");
+      f->cls = ++e->ntmp;
+      ct_fold_name(f, ct_args(nt, f->block, &argc)[0], mn.s);
+      memset(&v, 0, sizeof v);
+      v.mv = mv_nil(); v.mv.k = MV_REF; v.mv.i = -(long long)f->cls;
+      return ct_env_write(e, nm, v, n);
+    }
+    /* (the call's block, under another name: `conv ||= ->(v) { v }` moves the parameter to a local of its own) */
+    const CtVal *from = nt_int(nt, n, "depth", 0) == 0 && !e->blk && e->self_macro && nt_kind(nt, nt_ref(nt, n, "value")) == NK_LocalVariableReadNode
+                        ? ct_lookup(e, nt_str(nt, nt_ref(nt, n, "value"), "name")) : NULL;
+    if (from && from->k == CT_BLOCK) {
+      v = *from;
+      CtFx *f = ct_fx(e, CT_FX_LOCAL, n);
+      f->name = ct_strdup(nm);
+      f->val = v;
+      ct_fx_snap(e, f);
+      return ct_env_write(e, nm, v, n);
+    }
+    if (nt_int(nt, n, "depth", 0) == 0 && !e->blk && e->self_macro && e->more && nt_kind(nt, nt_ref(nt, n, "value")) == NK_ConstantReadNode &&
+        ct_default_value(nt, e, nt_ref(nt, n, "value"), &v) && v.k == CT_CODE) return ct_env_write(e, nm, v, n);
+    if (nt_int(nt, n, "depth", 0) == 0 && !e->blk && e->self_macro && e->more && ct_run_value(nt, nt_ref(nt, n, "value"))) {
+      ct_hidden_value(e, nt_ref(nt, n, "value"), &v);
+      return ct_env_write(e, nm, v, n);
+    }
+    /* (a lambda or a proc written there: the object the local holds, which the kept code calls) */
+    if (nt_int(nt, n, "depth", 0) == 0 && !e->blk && ct_proc_literal(nt, e, nt_ref(nt, n, "value"))) {
+      memset(&v, 0, sizeof v);
+      v.k = CT_METHOD;
+      CtFx *f = ct_fx(e, CT_FX_LOCAL, n);
+      f->name = ct_strdup(nm);
+      f->val = v;
+      ct_fx_snap(e, f);
+      return ct_env_write(e, nm, v, n);
+    }
+    /* `made = attr_accessor(*names)`, and a super that reaches it: what it declares, and an Array of the names */
+    int val = nt_ref(nt, n, "value"), nfx0 = e->nfx;
+    if (e->self_macro && !e->blk && val >= 0 && (nt_is_super_kind(nt_kind(nt, val)) || (ct_defines_named(nt, val) && is_attr_name(nt_str(nt, val, "name"))))) {
+      if (!(nt_is_super_kind(nt_kind(nt, val)) ? ct_exec_super(nt, e, val) : ct_exec_call(nt, e, val)) || e->nfx != nfx0 + 1 ||
+          !ct_names_answer(nt, &e->fx[nfx0]) || !ct_effect_answer(e, &e->fx[nfx0], &v)) return 0;
+      CtFx *f = ct_fx(e, CT_FX_LOCAL, val);
+      f->name = ct_strdup(nm);
+      f->val = v;
+      ct_fx_snap(e, f);
+      return ct_env_write(e, nm, v, val);
+    }
     e->yields = e->more;
     int known = ct_eval(nt, e, nt_ref(nt, n, "value"), &v);
     e->yields = 0;
@@ -1761,7 +2703,7 @@ static int ct_exec_one(const NodeTable *nt, CtEnv *e, int n) {
     CtVal *pl = pnm ? ct_lookup(e, pnm) : NULL;
     if (pl && pl->k == CT_BLOCK) { memset(&pv, 0, sizeof pv); pv.k = MV_TRUE; }
     else
-    if (ct_decides_on_rstr(nt, e, nt_ref(nt, n, "predicate")) || !ct_value(nt, e, nt_ref(nt, n, "predicate"), &pv)) return 0;
+    if (ct_decides_on_rstr(nt, e, nt_ref(nt, n, "predicate")) || !ct_test(nt, e, nt_ref(nt, n, "predicate"), &pv)) return ct_cond_super(nt, e, n);
     if (mv_truthy(pv) == is_if) return ct_exec(nt, e, nt_ref(nt, n, "statements"));
     int el = nt_ref(nt, n, is_if ? "subsequent" : "else_clause");
     if (el < 0) return 1;
@@ -1769,9 +2711,10 @@ static int ct_exec_one(const NodeTable *nt, CtEnv *e, int n) {
     return ct_exec_one(nt, e, el);
   }
   case NK_CaseNode: {
-    Mv v;
+    CtVal v;
     int pred = nt_ref(nt, n, "predicate"), wn = 0;
-    if (pred < 0 || ct_decides_on_rstr(nt, e, n) || !ct_value(nt, e, pred, &v)) return 0;
+    if (pred < 0 || ct_decides_on_rstr(nt, e, n) || !ct_eval(nt, e, pred, &v) ||
+        (v.k == CT_VALUE ? v.mv.k == MV_REF : !ct_named(e, &v, &(CtNamed){0}))) return 0;
     const int *ws = nt_arr(nt, n, "conditions", &wn);
     for (int i = 0; i < wn; i++) {
       if (nt_kind(nt, ws[i]) != NK_WhenNode) return 0;
@@ -1779,13 +2722,14 @@ static int ct_exec_one(const NodeTable *nt, CtEnv *e, int n) {
       const int *cs = nt_arr(nt, ws[i], "conditions", &cn);
       for (int j = 0; j < cn; j++) {
         int hit = 0;
-        if (!ct_when_matches(nt, e, cs[j], v, &hit)) return 0;
+        if (!ct_when_matches(nt, e, cs[j], &v, &hit)) return 0;
         if (hit) return ct_exec(nt, e, nt_ref(nt, ws[i], "statements"));
       }
     }
     int el = nt_ref(nt, n, "else_clause");
     return el >= 0 ? ct_exec(nt, e, nt_ref(nt, el, "statements")) : 1;
   }
+  case NK_SuperNode: case NK_ForwardingSuperNode: return ct_exec_super(nt, e, n);
   case NK_CallNode: {
     if (ct_exec_call(nt, e, n)) return 1;
     /* a core method's answer on a value (`[..].join("_")`, a body's value
@@ -1809,7 +2753,8 @@ static int ct_exec_one(const NodeTable *nt, CtEnv *e, int n) {
   /* an expression that does nothing but answer (a body's value, read by
      the caller), followed when the evaluator knows it */
   case NK_InstanceVariableReadNode: case NK_LocalVariableReadNode: case NK_DefinedNode:
-  case NK_NilNode: case NK_TrueNode: case NK_FalseNode: case NK_IntegerNode: case NK_StringNode: case NK_SymbolNode: {
+  case NK_NilNode: case NK_TrueNode: case NK_FalseNode: case NK_IntegerNode: case NK_FloatNode: case NK_StringNode: case NK_SymbolNode:
+  case NK_OrNode: case NK_AndNode: {
     CtVal v;
     return e->self_macro && ct_eval(nt, e, n, &v);
   }
@@ -1859,14 +2804,22 @@ static int ct_store_call(const char *nm) {
   for (int i = 0; nm && S[i]; i++) if (strcmp(S[i], nm) == 0) return 1;
   return 0;
 }
-/* the instance variable or frame local node id reads, by name; NULL for another node */
+/* ...one that copies what its argument holds, not the argument itself */
+static int ct_copy_call(const char *nm) {
+  static const char *const S[] = { "concat", "replace", "merge!", "update", NULL };
+  for (int i = 0; nm && S[i]; i++) if (strcmp(S[i], nm) == 0) return 1;
+  return 0;
+}
+static int ct_literal_kind(NodeKind k);
+/* the instance variable or frame local node id reads, by name (`(@names ||= [])`, too); NULL for another node */
 static const char *ct_holder(const NodeTable *nt, int id) {
   if (id < 0) return NULL;
   NodeKind k = nt_kind(nt, id);
+  if (k == NK_InstanceVariableOrWriteNode) return ct_literal_kind(nt_kind(nt, nt_ref(nt, id, "value"))) ? nt_str(nt, id, "name") : NULL;
   return k == NK_InstanceVariableReadNode || k == NK_LocalVariableReadNode ? nt_str(nt, id, "name") : NULL;
 }
 static int ct_literal_kind(NodeKind k) {
-  return k == NK_ArrayNode || k == NK_HashNode || k == NK_StringNode || k == NK_SymbolNode || k == NK_IntegerNode ||
+  return k == NK_ArrayNode || k == NK_HashNode || k == NK_StringNode || k == NK_SymbolNode || k == NK_IntegerNode || k == NK_FloatNode ||
          k == NK_InterpolatedStringNode || k == NK_NilNode || k == NK_TrueNode || k == NK_FalseNode;
 }
 /* does node id read an instance variable or local named nm, anywhere under it */
@@ -1963,6 +2916,56 @@ static void ct_escape(CtEnv *e, Mv obj, const char *into, int direct) {
   e->esc[e->nesc].into = ct_strdup(into);
   e->esc[e->nesc++].direct = direct;
 }
+/* the methods that show value m, its own and those of what it holds, ran */
+static void ct_shown(CtEnv *e, Mv m, int depth) {
+  const char *cn = ct_class_of(m);
+  if (cn) { ct_env_ran(e, cn, "to_s"); ct_env_ran(e, cn, "inspect"); }
+  if ((m.k != MV_ARR && m.k != MV_HASH) || depth > 16) return;
+  for (int i = 0, n = (m.k == MV_HASH ? 2 : 1) * m.n; i < n; i++) ct_shown(e, m.a[i], depth + 1);
+}
+static int ct_prints_known(const NodeTable *nt, CtEnv *e, int id);
+/* ...for each entry of an Array it knows (`names.each { |n| puts n }`) */
+static int ct_prints_each(const NodeTable *nt, CtEnv *e, int id) {
+  int blk = nt_ref(nt, id, "block"), bp = blk >= 0 && nt_kind(nt, blk) == NK_BlockNode ? nt_ref(nt, blk, "parameters") : -1;
+  int ps = bp >= 0 ? nt_ref(nt, bp, "parameters") : -1, body = ps >= 0 ? nt_ref(nt, blk, "body") : -1, rn = 0, sn = 0, an = 0, more = 0;
+  const int *req = ps >= 0 ? nt_arr(nt, ps, "requireds", &rn) : NULL, *ss = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &sn) : NULL;
+  const char *pn = rn == 1 && nt_kind(nt, req[0]) == NK_RequiredParameterNode ? nt_str(nt, req[0], "name") : NULL;
+  static const char *const other[] = { "optionals", "keywords", "posts" };
+  for (int i = 0; ps >= 0 && i < 3; i++) { int n = 0; nt_arr(nt, ps, other[i], &n); more += n; }
+  if (bp >= 0) { int n = 0; nt_arr(nt, bp, "locals", &n); more += n; }
+  ct_args(nt, id, &an);
+  Mv arr;
+  if (!pn || !sn || an || more || nt_ref(nt, ps, "rest") >= 0 || nt_ref(nt, ps, "keyword_rest") >= 0 || nt_ref(nt, ps, "block") >= 0 || nt_safe_nav(nt, id) ||
+      ct_lookup(e, pn) || !ct_value(nt, e, nt_ref(nt, id, "receiver"), &arr) || arr.k != MV_ARR || arr.n > 64) return 0;
+  int ok = 1, nloc = e->nloc;
+  e->blk++;
+  for (int i = 0; i < arr.n && ok; i++) {
+    CtVal v; memset(&v, 0, sizeof v);
+    v.mv = arr.a[i];
+    ok = ct_env_set(e, pn, ct_element_val(v));
+    for (int j = 0; j < sn && ok; j++) ok = ct_step(e) && ct_prints_known(nt, e, ss[j]);
+  }
+  e->blk--;
+  ct_drop_locals(e, nloc);
+  if (ok) ct_env_ran(e, "Array", "each");
+  return ok;
+}
+/* Does node id write values the run knows with Kernel's puts, print or p (`puts "#{name} #{names}"`)? It changes
+   and keeps nothing. */
+static int ct_prints_known(const NodeTable *nt, CtEnv *e, int id) {
+  int an = 0;
+  if (nt_kind(nt, id) == NK_CallNode && nt_ref(nt, id, "receiver") >= 0 && !strcmp(nt_str(nt, id, "name"), "each")) return ct_prints_each(nt, e, id);
+  const char *nm = nt_kind(nt, id) == NK_CallNode ? nt_str(nt, id, "name") : NULL;
+  if (!nm || !is_stmt_output_name(nm) || nt_ref(nt, id, "receiver") >= 0 || nt_ref(nt, id, "block") >= 0) return 0;
+  const int *av = ct_args(nt, id, &an);
+  if (an < 0 || !ct_self_core(nt, e, id, nm)) return 0;
+  for (int i = 0; i < an; i++) {
+    Mv m;
+    if (!ct_value(nt, e, av[i], &m) || mv_holds_ref(m)) return 0;
+    ct_shown(e, m, 0);
+  }
+  return 1;
+}
 /* Phase one of a statement left as written: may it change an object that
    escaped from an earlier one? A call of a method that is not read-only
    on self (a method of the program's: anything), on a value the run does
@@ -1976,7 +2979,8 @@ static void ct_escape(CtEnv *e, Mv obj, const char *into, int direct) {
 static void ct_residual_mutates(const NodeTable *nt, CtEnv *e, int id) {
   if (id < 0) return;
   NodeKind k = nt_kind(nt, id);
-  if (k == NK_DefNode || k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode) return;
+  if (k == NK_DefNode || k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode ||
+      (e->nesc && ct_prints_known(nt, e, id))) return;
   if (k == NK_CallNode && e->nesc && (!ct_readonly_call(nt_str(nt, id, "name")) || nt_ref(nt, id, "block") >= 0)) {
     int rv = nt_ref(nt, id, "receiver");
     const char *h = ct_holder(nt, rv);
@@ -2127,12 +3131,12 @@ static void ct_residual_takes(const NodeTable *nt, CtEnv *e, int id, CtResCtx x)
   case NK_InstanceVariableWriteNode: case NK_InstanceVariableOperatorWriteNode: case NK_InstanceVariableOrWriteNode:
   case NK_InstanceVariableAndWriteNode:
     ct_ivar_forget(e, nt_str(nt, id, "name"));
-    in = top; in.into = nt_str(nt, id, "name"); in.direct = 1;
+    in = top; in.into = x.mut ? NULL : nt_str(nt, id, "name"); in.direct = 1;   /* (`(@a = names) << x` changes the value) */
     ct_residual_takes(nt, e, nt_ref(nt, id, "value"), in);
     return;
   case NK_InstanceVariableTargetNode: ct_ivar_forget(e, nt_str(nt, id, "name")); return;
   case NK_LocalVariableWriteNode: case NK_LocalVariableOperatorWriteNode: case NK_LocalVariableOrWriteNode: case NK_LocalVariableAndWriteNode:
-    in = top; in.into = nt_str(nt, id, "name"); in.direct = 1;
+    in = top; in.into = x.mut ? NULL : nt_str(nt, id, "name"); in.direct = 1;
     ct_residual_takes(nt, e, nt_ref(nt, id, "value"), in);
     return;
   case NK_LocalVariableReadNode: {
@@ -2158,6 +3162,7 @@ static void ct_residual_takes(const NodeTable *nt, CtEnv *e, int id, CtResCtx x)
     return;
   }
   case NK_CallNode: {
+    if (!x.into && !x.arg && !x.mut && ct_prints_known(nt, e, id)) return;
     int rv = nt_ref(nt, id, "receiver"), an = 0, blk = nt_ref(nt, id, "block");
     const char *nm = nt_str(nt, id, "name"), *h = ct_holder(nt, rv);
     const int *av = nt_call_args(nt, id, &an);
@@ -2171,7 +3176,14 @@ static void ct_residual_takes(const NodeTable *nt, CtEnv *e, int id, CtResCtx x)
       else { r = x; r.direct = x.into ? 1 : x.direct; }   /* the answer may be the receiver: it goes where the answer goes */
     }
     ct_residual_takes(nt, e, rv, r);
-    for (int i = 0; i < an; i++) ct_residual_takes(nt, e, av[i], a);
+    for (int i = 0; i < an; i++) {
+      Mv m;
+      if (h && ct_copy_call(nm) && ct_value(nt, e, av[i], &m) && (m.k == MV_ARR || m.k == MV_HASH) && !mv_holds_container(m)) {
+        int budget = 4096;   /* (its Strings are handed on, as a splat's are) */
+        ct_rstr_add(e, m, 0, &budget);
+      }
+      else ct_residual_takes(nt, e, av[i], a);
+    }
     if (blk >= 0) ct_residual_takes(nt, e, nt_kind(nt, blk) == NK_BlockNode ? nt_ref(nt, blk, "body") : blk, top);
     return;
   }
@@ -2207,6 +3219,14 @@ static void ct_residual_takes(const NodeTable *nt, CtEnv *e, int id, CtResCtx x)
     return;
   }
   case NK_ArrayNode: case NK_HashNode: case NK_KeywordHashNode: case NK_AssocNode: in.direct = 0; break;
+  case NK_EmbeddedStatementsNode: {
+    /* (`"#{names}"`: the bytes of an Array or Hash of values the run knows, which its own to_s reads) */
+    int one = ct_single(nt, nt_ref(nt, id, "statements"));
+    Mv m;
+    if (nt_kind(nt, one) != NK_LocalVariableReadNode || !ct_value(nt, e, one, &m) || mv_holds_ref(m)) break;
+    ct_shown(e, m, 0);
+    return;
+  }
   default: break;
   }
   for (int i = 0, nr = nt_num_refs(nt, id); i < nr; i++) ct_residual_takes(nt, e, nt_ref_at(nt, id, i), in);
@@ -2224,6 +3244,18 @@ static void ct_residual_forgets(const NodeTable *nt, CtEnv *e, int stmt, int pla
   if (!plain) { ct_residual_takes(nt, e, stmt, (CtResCtx){ NULL, 0, 0, 0, 0 }); return; }
   CtResCtx in = { nt_str(nt, stmt, "name"), 1, 0, 0, 0 };
   ct_residual_takes(nt, e, nt_ref(nt, stmt, "value"), in);
+}
+
+/* ...for a store into the object self's instance variable iv holds (ct_store_only): that object alone changes, and what
+   is stored may be reached through the variable from now on */
+static void ct_store_forgets(const NodeTable *nt, CtEnv *e, int stmt, const char *iv) {
+  int n = 0;
+  const int *av = nt_call_args(nt, stmt, &n);
+  const CtLocal *l = ct_ivar(e, iv);
+  if (l && l->v.k == CT_VALUE && (l->v.mv.k == MV_ARR || l->v.mv.k == MV_HASH)) ct_stale_obj(e, l->v.mv);
+  for (int i = 0; i < e->nesc; i++) if (strcmp(e->esc[i].into, iv) == 0 && e->esc[i].direct) ct_stale_obj(e, e->esc[i].obj);
+  for (int i = 0; i < n; i++) ct_residual_takes(nt, e, ct_store_arg(nt, e, av[i]), (CtResCtx){ iv, 1, 0, 0, 0 });
+  ct_ivar_forget(e, iv);
 }
 
 /* Is statement n Kernel#raise on self (`raise ArgumentError, "..."`)? What
@@ -2293,8 +3325,11 @@ static int ct_leave_stmt(const NodeTable *nt, CtEnv *e, int stmt, int nfx) {
     e->raised = stmt + 1; e->raise_at = stmt; e->raise_unsure = 0;
     return 1;
   }
-  ct_residual_forgets(nt, e, stmt, nt_kind(nt, stmt) == NK_InstanceVariableWriteNode);
+  const char *iv = e->self_name ? ct_store_only(nt, e, stmt) : NULL;
+  if (iv) ct_store_forgets(nt, e, stmt, iv);
+  else ct_residual_forgets(nt, e, stmt, nt_kind(nt, stmt) == NK_InstanceVariableWriteNode);
   ct_cvars_forget(e);
+  if (iv) return 1;
   if (nt_kind(nt, stmt) == NK_InstanceVariableWriteNode &&
       nt_kind(nt, nt_ref(nt, stmt, "value")) == NK_LocalVariableReadNode)
     ; /* ct_exec_one already updated e->ivar and ct_residual_forgets handled escapes; no calls to scan */

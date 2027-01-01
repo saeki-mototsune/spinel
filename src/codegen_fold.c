@@ -1,3 +1,5 @@
+#define SP_CODEGEN_ALLOW_CALL_TARGET
+#define SP_CODEGEN_ALLOW_UNSUPPORTED
 #include "codegen_internal.h"
 #include "implicit_calls.h"
 #include "implied_calls.h"
@@ -1043,7 +1045,7 @@ int emit_transform_hash_expr(Compiler *c, int id, Buf *b) {
   int block = resolve_forwarded_block(c, nt_ref(nt, id, "block"));
   if (block < 0) return 0;
   const char *name = nt_str(nt, id, "name");
-  if (!name || (!sp_streq(name, "transform_keys") && !sp_streq(name, "transform_values"))) return 0;
+  if (!name || (!is_hash_transform(name))) return 0;
   int keys = sp_streq(name, "transform_keys");
   int recv = nt_ref(nt, id, "receiver");
   if (recv < 0) return 0;
@@ -1719,7 +1721,7 @@ int block_tail_is_unresolved(Compiler *c, int node) {
   Repr rr2 = repr_of(c, r);
   TyKind rt2 = rr2.as_ty;
   /* (the builtin tap or itself of one answers that one: `a.nope.tap { }`) */
-  if (rt2 == TY_UNKNOWN && rr2.kind != RK_BOXED && (sp_streq(nm, "tap") || sp_streq(nm, "itself")) &&
+  if (rt2 == TY_UNKNOWN && rr2.kind != RK_BOXED && (is_tap_name(nm) || is_itself_name(nm)) &&
       !diag_user_defines(c, node, nm))
     return block_tail_is_unresolved(c, r);
   if (rt2 == TY_UNKNOWN || rr2.kind == RK_BOXED) return 0;
@@ -1811,6 +1813,9 @@ int emit_poly_uniq_block(Compiler *c, int id, Buf *b) {
   int bare = !p0 && !gather;
   if (bn < 1) return 0;
   int bang = sp_streq(name, "uniq!");
+  /* an Array of at most one element is kept without a call of the block; the members of another value are not
+     (Enumerable#uniq), nor a lazy chain's */
+  int members = nt_int(nt, id, "lazy_stage", 0) || recv_holds_members(c, recv);
 
   /* Typed or poly array receiver (sp_<K>Array): dedup keeping the same element
      type, using the block's return value as the uniqueness key. */
@@ -1863,9 +1868,15 @@ int emit_poly_uniq_block(Compiler *c, int id, Buf *b) {
     buf_printf(g_pre, " %s = {0};", sel);
     emit_operand_root(c, et, handle, tel, g_pre);
     buf_puts(g_pre, "\n");
-    emit_indent(g_pre, g_indent); buf_printf(g_pre, "for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++) {\n", ti, ti, trecv, ti);
-    int din = g_indent + 1;
     fold_elem_getf(rd, sizeof rd, numeric, handle, rt, rk, trecv, "_t%d", ti);
+    emit_indent(g_pre, g_indent); buf_printf(g_pre, "sp_int _t%d = 0;\n", ti);
+    if (!args_view && !members) {
+      emit_indent(g_pre, g_indent); buf_printf(g_pre, "if (_t%d->len == 1) { %s = %s; _t%d = 1; ", trecv, sel, rd, ti);
+      emit_uniq_push(g_pre, rt, rk, numeric, tres, sel);
+      emit_indent(g_pre, g_indent); buf_puts(g_pre, "}\n");
+    }
+    emit_indent(g_pre, g_indent); buf_printf(g_pre, "for (; _t%d < _t%d->len; _t%d++) {\n", ti, trecv, ti);
+    int din = g_indent + 1;
     emit_indent(g_pre, din); buf_printf(g_pre, "%s = %s;\n", sel, rd);
     int view = use_shadow ? view_push_binding(c, block, &binding, bb, bn) : -1;
     if (gather) {
@@ -1964,9 +1975,15 @@ int emit_poly_uniq_block(Compiler *c, int id, Buf *b) {
   }
   emit_indent(g_pre, g_indent); buf_printf(g_pre, "sp_EqlSet _t%d = { NULL }; SP_GC_ROOT(_t%d.vals); SP_GC_ROOT(_t%d.tbl); sp_eqlset_init(&_t%d);\n", tseen, tseen, tseen, tseen);
   emit_indent(g_pre, g_indent); emit_root_new(g_pre, "sp_PolyArray", tres, "\n");
+  emit_indent(g_pre, g_indent); buf_printf(g_pre, "sp_int _t%d = 0;\n", ti);
+  if (!members) {
+    emit_indent(g_pre, g_indent);
+    buf_printf(g_pre, "if (_t%d && _t%d->len == 1 && sp_poly_face_array_ok(_t%d)) { sp_PolyArray_push(_t%d, _t%d->data[0]); _t%d = 1; }\n",
+               tarr, tarr, trecv, tres, tarr, ti);
+  }
   emit_indent(g_pre, g_indent);
-  if (bang) buf_printf(g_pre, "for (sp_int _t%d = 0; _t%d < sp_poly_arr_len(_t%d); _t%d++) {\n", ti, ti, trecv, ti);
-  else buf_printf(g_pre, "for (sp_int _t%d = 0; _t%d || _t%d < _t%d->len; _t%d++) {\n", ti, tend, ti, tarr, ti);
+  if (bang) buf_printf(g_pre, "for (; _t%d < sp_poly_arr_len(_t%d); _t%d++) {\n", ti, trecv, ti);
+  else buf_printf(g_pre, "for (; _t%d || _t%d < _t%d->len; _t%d++) {\n", tend, ti, tarr, ti);
   int tel = ++g_tmp;
   emit_indent(g_pre, g_indent + 1);
   if (bang) emit_root_rbvalf(g_pre, tel, "\n", "sp_poly_arr_get(_t%d, _t%d)", trecv, ti);
@@ -2078,7 +2095,7 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
   int block = resolve_forwarded_block(c, nt_ref(nt, id, "block"));
   if (block < 0) return 0;
   const char *name = view_call_name(c, id);
-  if (!name || (!sp_streq(name, "gsub") && !sp_streq(name, "sub"))) return 0;
+  if (!name || (!is_substitution(name))) return 0;
   int once = sp_streq(name, "sub");
   int recv = nt_ref(nt, id, "receiver");
   Repr recv_r = repr_of(c, recv);
@@ -2093,7 +2110,7 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
     if (npc > 0) return g_gsub_dispatch_id == id ? 0 : emit_gsub_block_split(c, id, recv, b);
   }
   int argc; const int *argv = nt_call_args(nt, id, &argc);
-  if (argc != 1) return 0;
+  if (argc != 1 || nt_kind(nt, argv[0]) == NK_SplatNode) return 0;   /* (a whole list is no pattern) */
   int reidx = re_lit_index(c, argv[0]);
   int strpat = 0, dynre = 0, polypat = 0;
   if (reidx < 0) {
@@ -2103,7 +2120,7 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
        `word.gsub!(inflections.acronyms_underscore_regex) { ... }` fell to
        a static NoMethodError. */
     if (repr_as_ty(c, argv[0]) == TY_REGEX) dynre = 1;
-    /* a plain-String pattern: the same scan loop, matching by strstr (an
+    /* a plain-String pattern: the same scan loop, matching by byte count (an
        empty needle degenerates to the zero-width branch, like CRuby) */
     else if (repr_as_ty(c, argv[0]) == TY_STRING) strpat = 1;
     /* a pattern that is a Regexp or a String only at run time (an element
@@ -2122,7 +2139,7 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
      it for a block form whose block runs a sub! or gsub! of its own: that
      one clears the flag between this match and the answer. A C local does. */
   StrTransform *transform = view_str_transform(c, id);
-  int tsm = transform && transform->own_match ? ++g_tmp : 0;
+  int tsm = !transform || !transform->own_match ? 0 : transform->match_decl ? transform->match_decl : ++g_tmp;
   /* a poly value is unboxed through sp_poly_recv_s to the same `const char *`
      the typed String receiver emits directly; one that is no String is
      CRuby's NoMethodError, where its #to_s rendering was substituted */
@@ -2257,6 +2274,7 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
      since it was written; the subject never was (#4369's rule, at the one site
      that walks a STRING rather than an array). */
   emit_indent(g_pre, g_indent); buf_printf(g_pre, "SP_GC_ROOT_STR(_t%d);\n", ts);
+  emit_indent(g_pre, g_indent); buf_printf(g_pre, "sp_String *_t%d = sp_String_new_empty_like(_t%d); SP_GC_ROOT(_t%d);\n", tout, ts, tout);
   /* (one representation: when the program reads the match registers, every
      turn's match keeps its target, sp_re_set_captures, and a live payload
      is kept as a copy; the subject is kept once here, not copied per match,
@@ -2266,7 +2284,6 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
   /* the SUBJECT's length bounds the scan, and strlen stops at an embedded
      NUL: `"a\0b".gsub(/./m) { }` walked one character and stopped. */
   emit_indent(g_pre, g_indent); buf_printf(g_pre, "sp_int _t%d = (sp_int)sp_str_byte_len(_t%d);\n", tslen, ts);
-  emit_indent(g_pre, g_indent); buf_printf(g_pre, "sp_String *_t%d = sp_String_new(\"\"); _t%d->binary = sp_str_is_binary(_t%d); SP_GC_ROOT(_t%d);\n", tout, tout, ts, tout);
   /* `$~` is each turn's match inside the block and the last one after the
      call, or nil when nothing matched: the registers start cleared, every
      match sets them, and the miss that ends the loop leaves them alone
@@ -2276,17 +2293,15 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
   /* (a gsub's: a sub leaves what its block matched) */
   int tkm = !once && block_may_set_match(c, block) ? ++g_tmp : 0;
   if (tkm) { emit_indent(g_pre, g_indent); emit_kept_match(tkm, g_pre); buf_puts(g_pre, "\n"); }
-  if (tsm) { emit_indent(g_pre, g_indent); buf_printf(g_pre, "int _t%d = 0;\n", tsm); }
+  if (tsm) { emit_indent(g_pre, g_indent); buf_printf(g_pre, "%s_t%d = 0;\n", transform->match_decl ? "" : "int ", tsm); }
   emit_indent(g_pre, g_indent); buf_printf(g_pre, "while (_t%d <= _t%d) {\n", tpos, tslen);
-  if (polypat) {
+  if (polypat || strpat) {
     emit_indent(g_pre, g_indent + 1);
-    buf_printf(g_pre, "sp_int _t%d = _t%d ? %s(_t%d, _t%d, _t%d) : ({ const char *_h = strstr(_t%d + _t%d, _t%d); _h ? (sp_int)(_h - (_t%d + _t%d)) : (sp_int)-1; });\n",
-               tm, tre, re_next, tre, ts, tpos, ts, tpos, tnd, ts, tpos);
-  }
-  else if (strpat) {
-    emit_indent(g_pre, g_indent + 1);
-    buf_printf(g_pre, "sp_int _t%d = ({ const char *_h = strstr(_t%d + _t%d, _t%d); _h ? (sp_int)(_h - (_t%d + _t%d)) : (sp_int)-1; });\n",
-               tm, ts, tpos, tnd, ts, tpos);
+    buf_printf(g_pre, "sp_int _t%d = ", tm);
+    if (polypat) buf_printf(g_pre, "_t%d ? %s(_t%d, _t%d, _t%d) : ", tre, re_next, tre, ts, tpos);
+    buf_printf(g_pre, "({ const char *_h = sp_bytestr(_t%d + _t%d, (size_t)(_t%d - _t%d), _t%d, (size_t)_t%d); "
+                      "_h ? (sp_int)(_h - (_t%d + _t%d)) : (sp_int)-1; });\n",
+               ts, tpos, tslen, tpos, tnd, tnl, ts, tpos);
   }
   else if (dynre) {
     emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "sp_int _t%d = %s(_t%d, _t%d, _t%d);\n", tm, re_next, tre, ts, tpos);
@@ -2296,7 +2311,7 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
   }
   /* the tail after the last match by its byte count: a NUL in it ends a C
      string, and the tail was cut there */
-  emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "if (_t%d < 0) { sp_String_append_n(_t%d, _t%d + _t%d, (size_t)(_t%d - _t%d)); break; }\n", tm, tout, ts, tpos, tslen, tpos);
+  emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "if (_t%d < 0) { sp_String_append_span(_t%d, _t%d, _t%d + _t%d, (size_t)(_t%d - _t%d)); break; }\n", tm, tout, ts, ts, tpos, tslen, tpos);
   emit_indent(g_pre, g_indent + 1); buf_puts(g_pre, "sp_re_sub_matched = 1;\n");   /* the bang forms' nil contract */
   if (tsm) { emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "_t%d = 1;\n", tsm); }
   if (polypat) {
@@ -2385,7 +2400,7 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
   }
   if (once) {
     /* (the tail by its byte count too: a NUL in it ended the C string) */
-    emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "sp_String_append_n(_t%d, _t%d + _t%d + _t%d, (size_t)(_t%d - _t%d - _t%d)); break;\n", tout, ts, tpos, tme, tslen, tpos, tme);
+    emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "sp_String_append_span(_t%d, _t%d, _t%d + _t%d + _t%d, (size_t)(_t%d - _t%d - _t%d)); break;\n", tout, ts, ts, tpos, tme, tslen, tpos, tme);
   }
   else {
     /* an empty match keeps the character after it and steps past the
@@ -2396,10 +2411,6 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
   }
   emit_indent(g_pre, g_indent); buf_puts(g_pre, "}\n");
   if (tkm) { emit_indent(g_pre, g_indent); buf_printf(g_pre, "sp_re_put_back_match(&_t%d);\n", tkm); }
-  /* the result of a binary subject is binary, as CRuby's gsub and the
-     non-block form's (sp_re_gsub) */
-  emit_indent(g_pre, g_indent);
-  buf_printf(g_pre, "if (sp_str_is_binary(_t%d) && !_t%d->binary) { _t%d->binary = 1; sp_fd_publish(_t%d); }\n", ts, tout, tout, tout);
   buf_printf(b, "_t%d->data", tout);
   if (tsm) transform->matched = tsm;
   return 1;
@@ -2436,7 +2447,7 @@ int emit_sum_block_poly_expr(Compiler *c, int id, Buf *b) {
   int block = resolve_forwarded_block(c, nt_ref(nt, id, "block"));
   if (block < 0) return 0;
   const char *name = nt_str(nt, id, "name");
-  if (!name || !sp_streq(name, "sum")) return 0;
+  if (!is_sum_name(name)) return 0;
   int recv = nt_ref(nt, id, "receiver");
   if (recv < 0) return 0;
   /* concrete typed arrays keep the tuned integer/float/string path below */
@@ -2527,7 +2538,7 @@ int emit_sum_block_expr(Compiler *c, int id, Buf *b) {
   int block = resolve_forwarded_block(c, nt_ref(nt, id, "block"));
   if (block < 0) return 0;
   const char *name = nt_str(nt, id, "name");
-  if (!name || !sp_streq(name, "sum")) return 0;
+  if (!is_sum_name(name)) return 0;
   int recv = nt_ref(nt, id, "receiver");
   if (recv < 0) return 0;
   return emit_sum_block_over(c, id, recv, block, b);
@@ -2540,7 +2551,7 @@ int emit_sum_of_map_expr(Compiler *c, int id, Buf *b) {
   const NodeTable *nt = c->nt;
   const char *name = nt_str(nt, id, "name");
   int map = nt_ref(nt, id, "receiver"), args = nt_ref(nt, id, "arguments");
-  if (!name || !sp_streq(name, "sum") || nt_ref(nt, id, "block") >= 0 || args >= 0 ||
+  if (!name || !is_sum_name(name) || nt_ref(nt, id, "block") >= 0 || args >= 0 ||
       map < 0 || nt_kind(nt, map) != NK_CallNode || !nt_int(nt, map, "sum_map", 0)) return 0;
   int recv = nt_ref(nt, map, "receiver");
   int block = resolve_forwarded_block(c, nt_ref(nt, map, "block"));
@@ -2613,9 +2624,12 @@ static int emit_sum_block_over(Compiler *c, int id, int recv, int block, Buf *b)
        onto the receiver), says whether the block ran; folded a value at a
        time (sp_sum_step) */
     buf_printf(b, "; sp_int _t%d = sp_%sArray_length(_t%d)", tn, k, ta);
-    buf_printf(b, "; sp_SumState _t%dS; sp_sum_init(&_t%dS, _t%d); SP_GC_ROOT_RBVAL(_t%dS.acc); "
-                  "for (sp_int _t%d = 0; _t%d < sp_%sArray_length(_t%d); _t%d++) { ",
-               tacc, tacc, tacc, tacc, ti, ti, k, ta, ti);
+    buf_printf(b, "; sp_SumState _t%dS; sp_sum_init(&_t%dS, _t%d); SP_GC_ROOT_RBVAL(_t%dS.acc); for (sp_int _t%d = 0; ",
+               tacc, tacc, tacc, tacc, ti);
+    int walk = sp_streq(k, "Int") ? open_walk_of(recv) : 0;
+    buf_printf(b, "_t%d < sp_%sArray_length(_t%d)", ti, k, ta);
+    emit_open_window(b, walk, ti, "1", "1");
+    buf_printf(b, "; _t%d++) { ", ti);
     /* A 2+-param block over an array of sub-arrays auto-splats each element
        into the params (`sum { |v, i| v }` over [v, i] pairs); a single param
        binds the whole element. Each param is gated on liveness. */
@@ -2723,7 +2737,11 @@ static int emit_sum_block_over(Compiler *c, int id, int recv, int block, Buf *b)
      stops sooner. _t<tn>, the length it started at, says whether the block
      ran at all: read after the seed ran, as the arm above reads it */
   buf_printf(b, "; sp_int _t%d = sp_%sArray_length(_t%d)", tn, k, ta);
-  buf_printf(b, "; for (sp_int _t%d = 0; _t%d < sp_%sArray_length(_t%d); _t%d++) { ", ti, ti, k, ta, ti);
+  buf_printf(b, "; for (sp_int _t%d = 0; ", ti);
+  int walk = sp_streq(k, "Int") ? open_walk_of(recv) : 0;
+  buf_printf(b, "_t%d < sp_%sArray_length(_t%d)", ti, k, ta);
+  emit_open_window(b, walk, ti, "1", "1");
+  buf_printf(b, "; _t%d++) { ", ti);
   /* A 2+-param block over an array of sub-arrays auto-splats each element into
      the params -- `sum { |v, i| a[i] }` over the [value, index] pairs an
      each_with_index enumerator answers. The poly-accumulator branch above does
@@ -2841,7 +2859,7 @@ static int chunk_key_int_fold(Compiler *c, int block, int key, int keeps_boxed, 
 int emit_slice_when_chunk_inspect_expr(Compiler *c, int id, Buf *b) {
   const NodeTable *nt = c->nt;
   const char *name = nt_str(nt, id, "name");
-  if (!name || !sp_streq(name, "inspect")) return 0;
+  if (!name || !is_inspect_name(name)) return 0;
   int recv = nt_ref(nt, id, "receiver");
   if (recv < 0) return 0;
   int materialized = nt_kind(nt, recv) == NK_CallNode && nt_name_is(nt, recv, SYM_TO_A);
@@ -3169,7 +3187,7 @@ static int emit_hash_chunk_first_class(Compiler *c, int pr, Repr hr, int block, 
 int emit_chunk_first_class_expr(Compiler *c, int id, Buf *b) {
   const NodeTable *nt = c->nt;
   const char *name = nt_str(nt, id, "name");
-  if (!name || !sp_streq(name, "to_a")) return 0;
+  if (!name || !is_to_a_name(name)) return 0;
   int recv = nt_ref(nt, id, "receiver");
   if (recv < 0 || nt_kind(nt, recv) != NK_CallNode) return 0;
   const char *m = nt_str(nt, recv, "name");
@@ -3252,7 +3270,7 @@ int emit_chunk_first_class_expr(Compiler *c, int id, Buf *b) {
 int emit_cycle_bounded_expr(Compiler *c, int id, Buf *b) {
   const NodeTable *nt = c->nt;
   const char *name = nt_str(nt, id, "name");
-  if (!name || (!sp_streq(name, "first") && !sp_streq(name, "take"))) return 0;
+  if (!name || (!is_first_or_take(name))) return 0;
   /* a program's own Enumerator#first / #take runs instead of the bounded fold */
   if (comp_builtin_kind_reopen_mi(c, id, TY_ENUMERATOR, name) >= 0) return 0;
   int ac; const int *av = nt_call_args(nt, id, &ac);
@@ -3694,7 +3712,7 @@ int emit_chunk_family_enum_expr(Compiler *c, int id, Buf *b) {
 int emit_product_inspect_expr(Compiler *c, int id, Buf *b) {
   const NodeTable *nt = c->nt;
   const char *name = nt_str(nt, id, "name");
-  if (!name || !sp_streq(name, "inspect")) return 0;
+  if (!name || !is_inspect_name(name)) return 0;
   int recv = nt_ref(nt, id, "receiver");
   if (recv < 0) return 0;
   /* allow an intervening .to_a */
@@ -3861,7 +3879,7 @@ int emit_step_array_expr(Compiler *c, int id, Buf *b) {
   const NodeTable *nt = c->nt;
   if (nt_ref(nt, id, "block") >= 0) return 0;
   const char *name = nt_str(nt, id, "name");
-  if (!name || !sp_streq(name, "step")) return 0;
+  if (!name || !is_step_call(name)) return 0;
   int recv = nt_ref(nt, id, "receiver");
   if (recv < 0) return 0;
   TyKind rt = repr_as_ty(c, recv);
@@ -4030,8 +4048,10 @@ int emit_inject_expr(Compiler *c, int id, Buf *b) {
       else { buf_printf(b, "_t%d > 0 ? sp_PolyArray_get(_t%d, 0) : sp_box_nil()", tn, ta); start = 1; }
       buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d);"
                     " for (sp_int _t%d = %d; _t%d < _t%d; _t%d++)"
-                    " _t%d = %s(_t%d, sp_PolyArray_get(_t%d, _t%d)); ",
-                 tacc, ti, start, ti, tn, ti, tacc, pfn, tacc, ta, ti);
+                    " ",
+                 tacc, ti, start, ti, tn, ti);
+      if (ext_classes_on()) buf_printf(b, "sp_ext_sub_recv(_t%d, \"%s\"), ", tacc, pop);
+      buf_printf(b, "_t%d = %s(_t%d, sp_PolyArray_get(_t%d, _t%d)); ", tacc, pfn, tacc, ta, ti);
       /* the fold accumulates boxed; unbox to the call's inferred scalar type
          so `c = [].reduce(5, :+)` lands in an sp_int slot (#2365) */
       {
@@ -4129,8 +4149,8 @@ int emit_inject_expr(Compiler *c, int id, Buf *b) {
     int symarg = (sym_node >= 0) ? sym_node : argv[argc - 1];
     int rinit = (init >= 0) ? init : ((block < 0 && argc == 2) ? argv[0] : -1);
     int ta = ++g_tmp, tacc = ++g_tmp, ti = ++g_tmp, tn = ++g_tmp, tsy = ++g_tmp;
-    const char *boxfn = et == TY_INT ? "sp_box_int" : et == TY_FLOAT ? "sp_box_float"
-                      : et == TY_STRING ? "sp_box_str_new" : NULL;
+    const char *boxfn = et == TY_STRING ? "sp_box_str_new" : NULL;
+    int num = ty_is_int_or_float(et);
     buf_printf(b, "({ sp_%sArray *_t%d = ", k, ta); emit_expr(c, recv, b);
     /* The receiver temp has to be a GC root for the whole fold: the boxed seed
        allocates before the loop and every sp_poly_binop_sym allocates inside
@@ -4150,20 +4170,24 @@ int emit_inject_expr(Compiler *c, int id, Buf *b) {
     if (rinit < 0) {
       buf_printf(b, "if (_t%d > 0) _t%d = ", tn, tacc);
       char rd[96]; typed_elem_getf(rd, sizeof rd, rt, k, "_t%d, 0", ta);
-      if (boxfn) buf_printf(b, "%s(%s)", boxfn, rd); else buf_puts(b, rd);
+      if (num) buf_printf(b, "sp_%sArray_box_elem(_t%d, 0)", k, ta);
+      else if (boxfn) buf_printf(b, "%s(%s)", boxfn, rd);
+      else buf_puts(b, rd);
       buf_puts(b, "; ");
     }
     buf_printf(b, "for (sp_int _t%d = %d; _t%d < _t%d; _t%d++) _t%d = sp_poly_binop_sym(_t%d, _t%d, ",
                ti, rinit < 0, ti, tn, ti, tacc, tacc, tsy);
     { char rd[96]; typed_elem_getf(rd, sizeof rd, rt, k, "_t%d, _t%d", ta, ti);
-      if (boxfn) buf_printf(b, "%s(%s)", boxfn, rd); else buf_puts(b, rd); }
+      if (num) buf_printf(b, "sp_%sArray_box_elem(_t%d, _t%d)", k, ta, ti);
+      else if (boxfn) buf_printf(b, "%s(%s)", boxfn, rd);
+      else buf_puts(b, rd); }
     buf_printf(b, "); _t%d; })", tacc);
     return 1;
   }
   if (!op) return 0;
 
   const char *ifn = (et == TY_INT) ? int_arith_fn(op) : NULL;
-  /* bitwise ops on integers: &, |, ^, <<, >> -- use operator directly */
+  /* Shifts use the same count checks as the binary operators. */
   int int_bitop = (et == TY_INT) && !ifn &&
                   is_int_bit_op(op);
   int float_op = (et == TY_FLOAT) && is_basic_arith(op);
@@ -4193,14 +4217,25 @@ int emit_inject_expr(Compiler *c, int id, Buf *b) {
     { char first[96]; typed_elem_getf(first, sizeof first, rt, k, "_t%d, 0", ta); buf_printf(b, "_t%d > 0 ? %s : %s", tn, first, mt); }
     start = 1;
   }
-  buf_printf(b, "; for (sp_int _t%d = %d; _t%d < _t%d; _t%d++) _t%d = ", ti, start, ti, tn, ti, tacc);
-  if (ifn) {
-    if (is_add_sub_mul(op) &&
-        (init < 0 || int_value_plain(c, init)))
-      buf_printf(b, "(SP_MAY_NIL(_t%d) ? %s(_t%d, sp_%sArray_get(_t%d, _t%d)) : %s_nn(_t%d, sp_%sArray_get(_t%d, _t%d)))",
-                 ta, ifn, tacc, k, ta, ti, ifn, tacc, k, ta, ti);
-    else buf_printf(b, "%s(_t%d, sp_%sArray_get(_t%d, _t%d))", ifn, tacc, k, ta, ti);
+  int num = ty_is_int_or_float(et);
+  /* a first element that is nil is the accumulator: the answer when it is the
+     only one, else the operator's receiver (NilClass answers &, | and ^ with
+     true or false, which no Integer slot holds) */
+  if (start == 1 && num) {
+    buf_printf(b, "; if (_t%d > 0 && sp_%sArray_elem_nil(_t%d, 0)) { if (_t%d > 1) ", tn, k, ta, tn);
+    buf_printf(b, int_bitop && !is_shift_op(op) ? "sp_raise_nil_bitop(\"%s\")" : "sp_nil_recv(\"%s\")", op);
+    buf_printf(b, "; _t%d = 0; }", tn);
   }
+  buf_printf(b, "; for (sp_int _t%d = %d; _t%d < _t%d; _t%d++) _t%d = ", ti, start, ti, tn, ti, tacc);
+  /* the element as the operator's right operand: a nil one raises its
+     TypeError, looked for only where the Array has nil bits */
+  char opnd[192] = "";
+  if (num)
+    snprintf(opnd, sizeof opnd, "(SP_MAY_NIL(_t%d) ? %s(sp_%sArray_oget(_t%d, _t%d)) : sp_%sArray_get(_t%d, _t%d))", ta,
+             et == TY_FLOAT ? "sp_ofloat_opnd" : is_shift_op(op) ? "sp_oint_arg_of" : "sp_oint_opnd", k, ta, ti, k, ta, ti);
+  if (ifn) buf_printf(b, "%s%s(_t%d, %s)", ifn, is_add_sub_mul(op) && (init < 0 || int_value_plain(c, init)) ? "_nn" : "", tacc, opnd);
+  /* (a shift by the operator's own rules: past the word, a negative count) */
+  else if (int_bitop && is_shift_op(op)) buf_printf(b, "%s(_t%d, %s)", sp_streq(op, "<<") ? "sp_int_shl_ck" : "sp_int_shr_ck", tacc, opnd);
   /* String#+'s nil checks, inline: a nil accumulator raises NoMethodError
      and a nil element TypeError, as CRuby's do, where sp_str_concat reads a
      nil as "" */
@@ -4212,7 +4247,7 @@ int emit_inject_expr(Compiler *c, int id, Buf *b) {
                   " sp_str_concat(_t%d, _t%d); })", te, rd, tacc, te, tacc, te);
   }
   else /* int_bitop or float direct-op */
-    buf_printf(b, "_t%d %s sp_%sArray_get(_t%d, _t%d)", tacc, op, k, ta, ti);
+    buf_printf(b, "_t%d %s %s", tacc, op, opnd);
   buf_puts(b, "; ");
   emit_seedless_fold_answer(c, id, start == 1 && oint_kind(et) ? et : TY_UNKNOWN, tn, tacc, b);
   buf_puts(b, "; })");
@@ -4341,7 +4376,7 @@ int emit_reduce_block_expr(Compiler *c, int id, Buf *b) {
      separator are always wanted. The Range arm holds only scalar bounds. */
   if (!range) { emit_gc_root_tmp(c, rt, ta, b); buf_puts(b, " "); }
   int walk = open_walk_of(recv);
-  if (walk && init < 0) { buf_puts(b, "(void)"); emit_open_window(b, walk, 0, "1", "1"); buf_puts(b, "; "); }   /* (the first item is the seed) */
+  if (walk && init < 0) { buf_puts(b, "(void)(0"); emit_open_window(b, walk, 0, "1", "1"); buf_puts(b, ")"); buf_puts(b, "; "); }   /* (the first item is the seed) */
   if (g_promote_mode && ty_is_numeric(acc_ty) && acc_ty != TY_BIGINT)
     acc_ty = fold_probe(c, block, acc_ty, et, 0, bb, bn);
   emit_repr_ctype(c, repr_rendered(c, acc_ty, acc_h), b); buf_printf(b, " _t%d = ", tacc);
@@ -4444,8 +4479,9 @@ int emit_reduce_block_expr(Compiler *c, int id, Buf *b) {
   }
   else {
     buf_printf(b, "for (sp_int _t%d = %d; ", ti, start);
-    if (walk) { emit_open_window(b, walk, ti, "1", "1"); buf_puts(b, " || "); }
-    buf_printf(b, "_t%d < sp_%sArray_length(_t%d); _t%d++) { ", ti, k, ta, ti);
+    buf_printf(b, "_t%d < sp_%sArray_length(_t%d)", ti, k, ta);
+    emit_open_window(b, walk, ti, "1", "1");
+    buf_printf(b, "; _t%d++) { ", ti);
   }
   buf_puts(b, "{ ");
   /* a parameter whose slot holds its nil (a desugared block splat's
@@ -4524,6 +4560,11 @@ int emit_reduce_block_expr(Compiler *c, int id, Buf *b) {
     else if (rbt == TY_NIL && acc_ty != TY_POLY && !fold_seed_slot_has_no_nil(acc_ty) &&
              !comp_ty_value_obj(c, acc_ty)) {
       buf_puts(&tail, "((void)("); emit_expr(c, bb[bn - 1], &tail); buf_puts(&tail, "), NULL)");
+    }
+    /* (a `break` or a `return`, in parentheses or not, gives no value, and renders as 0) */
+    else if (acc_ty == TY_POLY && (nt_kind(nt, an_paren_tail(nt, bb[bn - 1])) == NK_BreakNode ||
+                                   nt_kind(nt, an_paren_tail(nt, bb[bn - 1])) == NK_ReturnNode)) {
+      buf_puts(&tail, "((void)("); emit_expr(c, bb[bn - 1], &tail); buf_puts(&tail, "), sp_box_nil())");
     }
     else emit_expr(c, bb[bn - 1], &tail);
     g_pre = saved_pre;
@@ -5495,9 +5536,10 @@ int emit_sortby_expr(Compiler *c, int id, Buf *b) {
   else emit_indent(g_pre, g_indent);
   buf_printf(g_pre, "for (sp_int _t%d = 0; ", ti);
   int walk = is_bang ? 0 : open_walk_of(recv);
-  if (walk) { emit_open_window(g_pre, walk, ti, "1", "1"); buf_puts(g_pre, " || "); }
-  if (tvals) buf_printf(g_pre, "_t%d < sp_%sArray_length(_t%d); _t%d++) {\n", ti, k, trv, ti);
-  else buf_printf(g_pre, "_t%d < _t%d; _t%d++) {\n", ti, tn, ti);
+  if (tvals) buf_printf(g_pre, "_t%d < sp_%sArray_length(_t%d)", ti, k, trv);
+  else buf_printf(g_pre, "_t%d < _t%d", ti, tn);
+  emit_open_window(g_pre, walk, ti, "1", "1");
+  buf_printf(g_pre, "; _t%d++) {\n", ti);
   int onum_v = is_numeric_literal_tag(k);
   if (tvals) {
     emit_indent(g_pre, g_indent + 1);
@@ -5585,6 +5627,12 @@ int emit_sortby_expr(Compiler *c, int id, Buf *b) {
     emit_elem_entry(g_pre, 0, rt, k, "set", "");
     buf_printf(g_pre, "(_t%d, _t%d, sp_%sArray_get%s(_t%d, _t%d));\n", trv, tw, k, typed_elem_store_sfx(rt), tres, tw);
     buf_printf(b, "_t%d", trv);
+    return 1;
+  }
+  /* (a send of the name beside a top-level def of it is typed boxed, as either may answer) */
+  if (repr_of(c, id).kind == RK_BOXED) {
+    char rs[24]; snprintf(rs, sizeof rs, "_t%d", tres);
+    emit_boxed_text(c, rt, rs, b);
     return 1;
   }
   buf_printf(b, "_t%d", tres);
@@ -6538,7 +6586,7 @@ static int emit_collect_each_cons_with_index_map(Compiler *c, int id, int recv, 
 static int emit_collect_poly_expr(Compiler *c, int id, int recv, int block, const char *name, Buf *b) {
   const NodeTable *nt = c->nt;
   int is_map2 = ty_iter_shape(name) == TY_ITER_MAP;
-  int is_flat2 = (sp_streq(name, "flat_map") || sp_streq(name, "collect_concat")) && !user_defines_or_reads(c, name);
+  int is_flat2 = is_flat_map_alias(name) && !user_defines_or_reads(c, name);
   if (!is_map2 && !is_flat2) return 0;
   Repr res_r2 = repr_of(c, id);
   TyKind restype2 = res_r2.as_ty;
@@ -6855,7 +6903,8 @@ static void emit_collect_typed_filter_body(Compiler *c, int block, const int *bb
     emit_elem_entry(g_pre, 0, array_kind_ty(rk), rk, "push", "_o");
     buf_printf(g_pre, "(_t%d, sp_%sArray_oget(_t%d, _t%d));\n", tres, k, trecv, ti);
   }
-  else if (p0 && !boxed_cell && !splat_bound) {
+  /* A range yields its original element even if the block reassigns p0. */
+  else if (!range_recv && p0 && !boxed_cell && !splat_bound) {
     if (rk && typed_elem_is_handle(array_kind_ty(rk))) {
       int p0_h = use_shadow ? sh_h : (as_handle || (clv0 && repr_of_slot(c, clv0).handle));
       int p0_poly = !use_shadow && !as_handle && clv0 && clv0->type == TY_POLY;
@@ -7507,7 +7556,7 @@ int emit_enum_find_expr(Compiler *c, int id, Buf *b) {
   const NodeTable *nt = c->nt;
   const char *name = nt_str(nt, id, "name");
   int take = name && sp_streq(name, "take_while");
-  int inc = name && (is_membership_alias(name));
+  int inc = name && is_membership_alias(name);
   /* any? / all? / none? / one? with no block: each element's truth, or a
      pattern's === of it, pulled until the answer is known */
   int quant = name && is_quantifier(name) && nt_ref(nt, id, "block") < 0;
@@ -7740,7 +7789,7 @@ int emit_enum_find_expr(Compiler *c, int id, Buf *b) {
   if (region) emit_walk_ensure_finish(c, &completed, g_pre, g_indent);
   if (f_ifnone) {
     emit_indent(g_pre, g_indent);
-    buf_printf(g_pre, "if (!_tf%d) _t%d = ((void)sp_proc_call(_t%d, 0, (sp_int[16]){0}), _sp_proc_poly_ret);\n",
+    buf_printf(g_pre, "if (!_tf%d) _t%d = ((void)sp_proc_call(_t%d, 0, SP_PROC_NOARGS), _sp_proc_poly_ret);\n",
                tfn, tres, tfn);
   }
   if (q_one) buf_printf(b, "(_t%d == 1)", tres);
@@ -7926,7 +7975,7 @@ static void emit_pred_cond(Buf *b, int pred_kind, const char *cond, int acc, int
 int emit_find_index_poly_expr(Compiler *c, int id, Buf *b) {
   const NodeTable *nt = c->nt;
   const char *name = nt_str(nt, id, "name");
-  if (!name || !(is_string_index(name))) return 0;
+  if (!name || !is_string_index(name)) return 0;
   int block = resolve_forwarded_block(c, nt_ref(nt, id, "block"));
   int recv = nt_ref(nt, id, "receiver");
   if (block < 0 || recv < 0) return 0;
@@ -7936,7 +7985,7 @@ int emit_find_index_poly_expr(Compiler *c, int id, Buf *b) {
   int body = nt_ref(nt, block, "body");
   int bn = 0; const int *bb = body >= 0 ? nt_arr(nt, body, "body", &bn) : NULL;
   if (bn < 1) return 0;
-  int rev = sp_streq(name, "rindex");
+  int rev = is_rindex_name(name);
   const char *p0raw = block_param_name(c, block, 0);
   const char *p0 = p0raw ? rename_local(p0raw) : NULL;
   int trecv = ++g_tmp, tlen = ++g_tmp, ti = ++g_tmp, tres = ++g_tmp;
@@ -8651,14 +8700,17 @@ static int rbs_param_misfit(Compiler *c, const LocalVar *p, int provided, TyKind
          (ty_is_array(pt) || ty_is_hash(pt) || pt == TY_BOOL || conv_cls_name_of(c, pt));
 }
 
-/* The raise of such an argument; `tail` is the parameter's C value after it. */
-static void emit_rbs_param_misfit(Compiler *c, int provided, TyKind pt, const char *tail, Buf *out) {
+/* A nilable parameter takes its nil value (tail) when the argument
+   holds nil at run time. A bool has no nil value. */
+static void emit_rbs_param_misfit(Compiler *c, int provided, TyKind pt, int nilable, const char *tail, Buf *out) {
   const char *want = ty_is_array(pt) ? "Array" : ty_is_hash(pt) ? "Hash" : pt == TY_BOOL ? "true or false"
                    : conv_cls_name_of(c, pt);
   int tv = ++g_tmp;
   buf_printf(out, "({ sp_RbVal _t%d = ", tv);
   emit_boxed(c, provided, out);
-  buf_printf(out, "; sp_raise_cls(\"TypeError\", sp_sprintf(\"wrong argument type %%s (expected %s)\", "
+  if (nilable && pt != TY_BOOL) buf_printf(out, "; if (_t%d.tag != SP_TAG_NIL) ", tv);
+  else buf_puts(out, "; ");
+  buf_printf(out, "sp_raise_cls(\"TypeError\", sp_sprintf(\"wrong argument type %%s (expected %s)\", "
                   "sp_poly_class_name(_t%d))); %s; })", want, tv, tail);
 }
 
@@ -8957,7 +9009,7 @@ static void emit_arg_provided_fill(Compiler *c, Scope *m, int idx, LocalVar *p, 
   }
   if (oint_kind(pt) && slot_is_oint(p)) {
     if (at != TY_NIL && at != TY_POLY && !ty_is_numeric(at) && rbs_param_misfit(c, p, provided, at, pt))
-      emit_rbs_param_misfit(c, provided, pt, oint_nil(pt), out);
+      emit_rbs_param_misfit(c, provided, pt, p->rbs_nilable, oint_nil(pt), out);
     else emit_oint_expr(c, provided, pt, out);
     return;
   }
@@ -9005,7 +9057,7 @@ static void emit_arg_provided_fill(Compiler *c, Scope *m, int idx, LocalVar *p, 
   }
   if (pt == TY_STRING) { emit_str_expr(c, provided, out); return; }
   if (rbs_param_misfit(c, p, provided, at, pt)) {
-    emit_rbs_param_misfit(c, provided, pt, raise_tail_value_c(c, pt), out);
+    emit_rbs_param_misfit(c, provided, pt, p->rbs_nilable, raise_tail_value_c(c, pt), out);
     return;
   }
   emit_obj_upcast_prefix(c, pt, at, out);
@@ -9070,6 +9122,14 @@ static void emit_arg_or_default_fill(Compiler *c, Scope *m, int idx, int provide
   }
   if (provided < 0 && idx == m->kwrest_idx && (ty_is_hash(pt) || pt == TY_POLY)) {
     const char *hcn = ty_is_hash(pt) ? ty_hash_cname(pt) : NULL;
+    if (g_cg.arm.kwc.left && (pt == TY_POLY || pt == TY_SYM_POLY_HASH || pt == TY_POLY_POLY_HASH)) {
+      int any = pt == TY_POLY_POLY_HASH, t = ++g_tmp;
+      buf_puts(out, pt == TY_POLY ? "sp_box_obj(({ " : "({ ");
+      emit_root_new(out, any ? "sp_PolyPolyHash" : "sp_SymPolyHash", t, "");
+      emit_kw_left_out(c, m, any, t, out);
+      buf_printf(out, pt == TY_POLY ? " _t%d; }), SP_BUILTIN_SYM_POLY_HASH)" : " _t%d; })", t);
+      return;
+    }
     if (hcn) { buf_printf(out, "sp_%sHash_new()", hcn); return; }
     if (pt == TY_POLY) { buf_puts(out, "sp_box_obj(sp_SymPolyHash_new(), SP_BUILTIN_SYM_POLY_HASH)"); return; }
   }
@@ -9873,7 +9933,7 @@ static int kw_splat_operand_nilable(Compiler *c, int node, TyKind t) {
       /* nor is the object `Foo.new` builds, short of a `def self.new` */
       const char *cn = nt_str(c->nt, node, "name");
       int rcv = nt_ref(c->nt, node, "receiver");
-      if (cn && sp_streq(cn, "new") && rcv >= 0 &&
+      if (cn && is_new_name(cn) && rcv >= 0 &&
           (nt_is_const_ref_kind(nt_kind(c->nt, rcv)))) {
         int ci = const_node_class_index(c, rcv);
         if (ci >= 0 && cplan_user_new(c, node, ci) < 0) return 0;
@@ -10040,7 +10100,7 @@ void emit_dropped_value(Compiler *c, int v, Buf *b) {
 
 /* See codegen_internal.h. */
 int kwh_merged(Compiler *c, Scope *m, int kwh) {
-  return callee_declares_kwargs(c, m) && kwh_sources_overlap(c->nt, kwh);
+  return (callee_declares_kwargs(c, m) || (m && m->kwrest_idx >= 0)) && kwh_sources_overlap(c->nt, kwh);
 }
 
 /* See codegen_internal.h. */
@@ -10050,11 +10110,15 @@ int kwh_runs_ahead(Compiler *c, Scope *m, int kwh) {
   if (kwh < 0) return 0;
   int en = 0; const int *el = nt_arr(nt, kwh, "elements", &en);
   for (int e = 0; e < en; e++) {
-    if (nt_kind(nt, el[e]) != NK_AssocSplatNode) continue;
+    if (nt_kind(nt, el[e]) != NK_AssocSplatNode) {
+      if (!callee_declares_kwargs(c, m) && (!m || m->kwrest_idx < 0)) return 0;
+      continue;
+    }
     int v = nt_ref(nt, el[e], "value");
-    TyKind t = v >= 0 ? repr_as_ty(c, v) : TY_UNKNOWN;
-    return v >= 0 && subtree_has_side_effect(c, v) &&
-           (ty_is_hash(t) || t == TY_POLY || t == TY_NIL || kw_splat_bad_cls(c, t));
+    if (v < 0) return 0;
+    TyKind t = repr_as_ty(c, v);
+    return ty_is_hash(t) || t == TY_POLY || kw_splat_checked_boxed(c, v) ||
+           kw_splat_bad_cls(c, t) || (t == TY_NIL && nt_kind(nt, v) != NK_NilNode);
   }
   return 0;
 }
@@ -10349,12 +10413,17 @@ int hold_operand_pre_repr(Compiler *c, int node, Repr r, int t, int root) {
 }
 
 /* See codegen_internal.h. */
-int hold_and_bind_pre(Compiler *c, int node, int root) {
-  Repr r = repr_of(c, node);
+HeldOperand hold_for_binding_pre(Compiler *c, int node, Repr r, int root) {
   int t = hold_operand_pre_repr(c, node, r, ++g_tmp, root);
-  TyKind ty = r.as_ty;
-  ran_first_bind_o(node, t, repr_storage_is_handle(ty) ? t : -1, r.kind == RK_OPT && oint_kind(ty));
-  return t;
+  return (HeldOperand){ t, repr_storage_is_handle(r.as_ty) ? t : -1, r.kind == RK_OPT && oint_kind(r.as_ty) };
+}
+int bind_held_operand(int node, HeldOperand held) {
+  return ran_first_bind_o(node, held.temp, held.handle, held.optional);
+}
+int hold_and_bind_pre(Compiler *c, int node, int root) {
+  HeldOperand held = hold_for_binding_pre(c, node, repr_of(c, node), root);
+  bind_held_operand(node, held);
+  return held.temp;
 }
 
 /* The walk of read_rebound_by and read_code_rebound_by. `bound`: a node
@@ -10427,7 +10496,7 @@ int read_code_rebound_by(Compiler *c, int x, int after) { return rebound_walk(c,
    change what it reads (read_rebound_by): `m(b: x, a: (x = 2))` bound b the
    2. */
 static int g_arg_range_ends;
-static const char *splat_copy_fn(TyKind at) {
+const char *splat_copy_fn(TyKind at) {
   return at == TY_POLY ? "sp_splat_snapshot" :
          at == TY_INT_ARRAY ? "sp_IntArray_dup" : at == TY_FLOAT_ARRAY ? "sp_FloatArray_dup" :
          at == TY_STR_ARRAY ? "sp_StrArray_dup" : at == TY_POLY_ARRAY ? "sp_PolyArray_dup" : NULL;
@@ -10451,7 +10520,7 @@ static int spread_copy_temp(Compiler *c, int x, int start, const char *name) {
   return nt;
 }
 /* Hold a copy of the Array splat operand x ran into. */
-static void emit_splat_copy(Compiler *c, int x, int start) {
+void emit_splat_copy(Compiler *c, int x, int start) {
   const char *dup = splat_copy_fn(repr_as_ty(c, x));
   int from = ran_first_temp_of(x);
   if (!dup || from < 0 || view_copied(x)) return;
@@ -10736,17 +10805,26 @@ void emit_args_in_source_order(Compiler *c, const int *argv, int argc, Buf *b) {
 }
 
 /* See codegen_internal.h. */
-void emit_args_off_self(Compiler *c, const int *argv, int argc, Buf *b) {
+static void emit_args_off_self_ex(Compiler *c, const int *argv, int argc, int raising, Buf *b) {
   int nv = 0; char *ds = NULL;
   int *vals = source_values(c->nt, argv, argc, &nv, &ds);
   Buf *sv_pre = g_pre; g_pre = b;
   for (int i = 0; i < nv; i++) {
     int x = nt_kind(c->nt, vals[i]) == NK_SplatNode ? nt_ref(c->nt, vals[i], "expression") : vals[i];
-    emit_arg_first(c, vals[i], value_rebound(c, vals, ds, nv, i, NULL, 0) || fiber_body_uses_self(c, x), b);
+    int rb = raising && arg_may_raise(c, x) ? 2 : value_rebound(c, vals, ds, nv, i, NULL, 0) || fiber_body_uses_self(c, x);
+    int na = g_argov.n;
+    emit_arg_first(c, vals[i], rb, b);
+    /* (a boxed splat's to_a runs where it stands: its uses read the elements) */
+    if (!raising || x == vals[i] || repr_as_ty(c, x) != TY_POLY) continue;
+    if (!arg_ran_first(x, 0)) emit_arg_temp(c, x);
+    emit_splat_copy(c, x, na);
   }
   g_pre = sv_pre;
   free(vals); free(ds);
 }
+void emit_args_off_self(Compiler *c, const int *argv, int argc, Buf *b) { emit_args_off_self_ex(c, argv, argc, 0, b); }
+/* See codegen_internal.h. */
+void emit_args_off_self_raising(Compiler *c, const int *argv, int argc, Buf *b) { emit_args_off_self_ex(c, argv, argc, 1, b); }
 
 /* Box the merged keyword arguments into a rooted temporary. */
 int emit_merged_keyword_hash(Compiler *c, int kwh) {
@@ -10760,6 +10838,15 @@ int emit_merged_keyword_hash(Compiler *c, int kwh) {
   return ht;
 }
 
+/* The same as emit_kw_lone_copy, of the anonymous `**` in local name */
+static void emit_kw_lone_local(Compiler *c, TyKind dt, int dst, TyKind st, const char *name) {
+  char src[160];
+  snprintf(src, sizeof src, "lv_%s", rename_local(name));
+  if (!c->bivar_table && (!ext_classes_on() || st != TY_POLY_POLY_HASH)) return;
+  emit_indent(g_pre, g_indent);
+  emit_kw_lone_copy(c, dt, dst, st, src, g_pre);
+  buf_puts(g_pre, "\n");
+}
 /* See codegen_internal.h. */
 int emit_ds_hash_merge(Compiler *c, int kwh, int any_key, TyKind *out_type) {
   const NodeTable *nt = c->nt;
@@ -10814,6 +10901,7 @@ int emit_ds_hash_merge(Compiler *c, int kwh, int any_key, TyKind *out_type) {
         if (any_key && !aany) buf_printf(g_pre, "sp_kw_merge_any(_t%d, sp_box_obj(lv_%s, SP_BUILTIN_SYM_POLY_HASH));\n",
                                          mh, rename_local(akw));
         else buf_printf(g_pre, "sp_%sHash_update(_t%d, lv_%s);\n", hk, mh, rename_local(akw));
+        if (en == 1) emit_kw_lone_local(c, *out_type, mh, aany ? TY_POLY_POLY_HASH : TY_SYM_POLY_HASH, akw);
       }
     }
     else {
@@ -10826,12 +10914,26 @@ int emit_ds_hash_merge(Compiler *c, int kwh, int any_key, TyKind *out_type) {
         emit_root_ptr(g_pre, "sp_SymPolyHash", src, vb.p ? vb.p : "", "\n");
         emit_indent(g_pre, g_indent);
         buf_printf(g_pre, "sp_SymPolyHash_update(_t%d, _t%d);\n", mh, src);
+        if (en == 1 && c->bivar_table) {
+          char tn[24];
+          snprintf(tn, sizeof tn, "_t%d", src);
+          emit_indent(g_pre, g_indent);
+          emit_kw_lone_copy(c, *out_type, mh, TY_SYM_POLY_HASH, tn, g_pre);
+          buf_puts(g_pre, "\n");
+        }
       }
       else if (tr.key != TY_UNKNOWN || tr.kind == RK_BOXED) {
         /* another hash kind, or one only known at run time: merged by a
            runtime walk, which takes nil as no keywords and raises CRuby's
            TypeError for anything else that is not a Hash */
         emit_boxed(c, v, &vb);
+        if (en == 1 && (c->bivar_table || (any_key && ext_classes_on()))) {
+          emit_indent(g_pre, g_indent);
+          emit_kw_lone_merge(c, *out_type, mh, TY_POLY, vb.p, g_pre);
+          buf_puts(g_pre, "\n");
+          free(vb.p);
+          continue;
+        }
         emit_indent(g_pre, g_indent);
         buf_printf(g_pre, "%s(_t%d, %s);\n", any_key ? "sp_kw_merge_any" : "sp_kwrest_merge_poly",
                    mh, vb.p ? vb.p : "sp_box_nil()");
@@ -10908,7 +11010,10 @@ int emit_ds_hash_materialize(Compiler *c, Scope *m, int kwh, TyKind *out_type) {
   int en2 = 0; const int *elems2 = nt_arr(nt, kwh, "elements", &en2);
   for (int e = 0; e < en2; e++) {
     NodeKind ety2_k = nt_kind(nt, elems2[e]);
-    if (ety2_k != NK_AssocSplatNode) continue;
+    if (ety2_k != NK_AssocSplatNode) {
+      if (!callee_declares_kwargs(c, m) && (!m || m->kwrest_idx < 0)) return -1;
+      continue;
+    }
     int inner2 = nt_ref(nt, elems2[e], "value");
     if (inner2 >= 0) {
       *out_type = repr_as_ty(c, inner2);
@@ -11241,6 +11346,28 @@ int kwrest_any_key(Compiler *c, const Scope *m) {
    SymPolyHash, or a PolyPolyHash keeping a String or other key where some
    call brings one (kwrest_any_key). Returns the hash temp id. Shared by
    emit_args_filled and emit_dispatch. */
+/* The empty `**h` that the call being emitted left out, boxed, or NULL (the caller frees it) */
+char *emit_kw_left_text(Compiler *c) {
+  const char *nm = g_cg.arm.kwc.left;
+  LocalVar *lv = nm ? scope_local(comp_scope_of(c, g_cg.arm.kwc.call), nm) : NULL;
+  if (!lv || !(lv->type == TY_POLY || ty_is_hash(lv->type))) return NULL;
+  char src[160];
+  Buf bx = {0};
+  snprintf(src, sizeof src, "lv_%s", rename_local(nm));
+  emit_boxed_text(c, lv->type, src, &bx);
+  return bx.p;
+}
+/* The new Hash _t<dst>, the `**k` of m, is of a call whose empty `**h` was left out: a copy of that h still. */
+void emit_kw_left_out(Compiler *c, Scope *m, int any, int dst, Buf *b) {
+  char *h = emit_kw_left_text(c);
+  if (!h) return;
+  if (!any && ext_classes_on() && m->class_id >= 0)
+    emit_ext_param_check(c, m->class_id, m->idx, m->pnames[m->kwrest_idx], h, NULL, -1, b);
+  if (b == g_pre) emit_indent(b, g_indent);
+  emit_kw_lone_copy(c, any ? TY_POLY_POLY_HASH : TY_SYM_POLY_HASH, dst, TY_POLY, h, b);
+  if (b == g_pre) buf_puts(b, "\n");
+  free(h);
+}
 int emit_kwrest_collect(Compiler *c, Scope *m, int kwh, int ds_hash_tmp,
                                TyKind ds_hash_type, int argsNode) {
   const NodeTable *nt = c->nt;
@@ -11251,6 +11378,7 @@ int emit_kwrest_collect(Compiler *c, Scope *m, int kwh, int ds_hash_tmp,
   buf_printf(g_pre, "sp_%sHash *_t%d = sp_%sHash_new();\n", hk, krhash, hk);
   emit_indent(g_pre, g_indent);
   buf_printf(g_pre, "SP_GC_ROOT(_t%d);\n", krhash);
+  if (kwh < 0) emit_kw_left_out(c, m, any, krhash, g_pre);
   if (kwh >= 0) {
     int en3 = 0; const int *elems3 = nt_arr(nt, kwh, "elements", &en3);
     int splat_seen = 0, nsplat3 = 0, merged = kwh_merged(c, m, kwh);
@@ -11262,6 +11390,13 @@ int emit_kwrest_collect(Compiler *c, Scope *m, int kwh, int ds_hash_tmp,
       /* (a lone `**h` hands on h's identity mode, as CRuby's copy does) */
       if (en3 == 1 && nt_kind(nt, elems3[0]) == NK_AssocSplatNode)
         emit_hash_ident_copy(c, any ? TY_POLY_POLY_HASH : TY_SYM_POLY_HASH, krhash, ds_hash_type, ds_hash_tmp, g_pre, g_indent);
+      if (en3 == 1 && kw_lone_on(c) && nt_kind(nt, elems3[0]) == NK_AssocSplatNode) {
+        char tn[24];
+        snprintf(tn, sizeof tn, "_t%d", ds_hash_tmp);
+        emit_indent(g_pre, g_indent);
+        emit_kw_lone_copy(c, any ? TY_POLY_POLY_HASH : TY_SYM_POLY_HASH, krhash, ds_hash_type, tn, g_pre);
+        buf_puts(g_pre, "\n");
+      }
       splat_seen = 1;
     }
     for (int e3 = 0; e3 < en3 && !merged; e3++) {
@@ -11282,6 +11417,7 @@ int emit_kwrest_collect(Compiler *c, Scope *m, int kwh, int ds_hash_tmp,
             buf_printf(g_pre, "sp_kw_merge_any(_t%d, sp_box_obj(lv_%s, SP_BUILTIN_SYM_POLY_HASH));\n",
                        krhash, rename_local(akw));
           else buf_printf(g_pre, "sp_%sHash_update(_t%d, lv_%s);\n", hk, krhash, rename_local(akw));
+          if (en3 == 1) emit_kw_lone_local(c, any ? TY_POLY_POLY_HASH : TY_SYM_POLY_HASH, krhash, anon_kwrest_type(c, elems3[e3]), akw);
           continue;
         }
         TyKind sty = repr_as_ty(c, inner3);
@@ -11318,11 +11454,25 @@ int emit_kwrest_collect(Compiler *c, Scope *m, int kwh, int ds_hash_tmp,
           else emit_boxed(c, inner3, &pb);
           splat_seen = 1;
           emit_indent(g_pre, g_indent);
-          if (en3 == 1 && cg_program_cbi(c)) {
+          if (en3 == 1 && cg_program_cbi(c) && !kw_lone_on(c)) {
             /* (a lone `**h` hands on h's identity mode, as CRuby's copy does) */
             int tb = ++g_tmp;
             buf_printf(g_pre, "{ sp_RbVal _t%d = %s; SP_GC_ROOT_RBVAL(_t%d); %s(_t%d, _t%d); _t%d->ident = sp_poly_hash_ident(_t%d); }\n",
                        tb, pb.p ? pb.p : "sp_box_nil()", tb, any ? "sp_kw_merge_any" : "sp_kwrest_merge_poly", krhash, tb, krhash, tb);
+          }
+          else if (en3 == 1 && kw_lone_on(c)) {
+            int tb = ++g_tmp;
+            char tn[24];
+            snprintf(tn, sizeof tn, "_t%d", tb);
+            emit_root_rbval(g_pre, tb, pb.p ? pb.p : "sp_box_nil()", " ");
+            if (!any && ext_classes_on() && m->class_id >= 0) {
+              buf_puts(g_pre, "\n");
+              emit_ext_param_check(c, m->class_id, m->idx, m->pnames[m->kwrest_idx], tn, NULL, -1, g_pre);
+            }
+            buf_printf(g_pre, "%s(_t%d, _t%d); ", any ? "sp_kw_merge_any" : "sp_kwrest_merge_poly", krhash, tb);
+            if (cg_program_cbi(c)) buf_printf(g_pre, "_t%d->ident = sp_poly_hash_ident(_t%d); ", krhash, tb);
+            emit_kw_lone_copy(c, any ? TY_POLY_POLY_HASH : TY_SYM_POLY_HASH, krhash, TY_POLY, tn, g_pre);
+            buf_puts(g_pre, "\n");
           }
           else
             buf_printf(g_pre, "%s(_t%d, %s);\n", any ? "sp_kw_merge_any" : "sp_kwrest_merge_poly",
@@ -11370,6 +11520,13 @@ int emit_kwrest_collect(Compiler *c, Scope *m, int kwh, int ds_hash_tmp,
         if (en3 == 1) {
           TyKind kt = any ? TY_POLY_POLY_HASH : TY_SYM_POLY_HASH;
           emit_hash_ident_copy(c, kt, krhash, kt, src, g_pre, g_indent);
+          if (kw_lone_on(c)) {
+            char tn[24];
+            snprintf(tn, sizeof tn, "_t%d", src);
+            emit_indent(g_pre, g_indent);
+            emit_kw_lone_copy(c, kt, krhash, kt, tn, g_pre);
+            buf_puts(g_pre, "\n");
+          }
         }
         continue;
       }
@@ -11551,6 +11708,25 @@ static void emit_arg_spread(Compiler *c, int v) {
   else if (kw_splat_bad_cls(c, t)) emit_kw_splat_bad_operand(c, v);
 }
 
+/* Copy a `**` hash operand into its own storage so a later argument or
+   default cannot mutate it in place before binding. */
+static void emit_kw_splat_snapshot(Compiler *c, int v, int start) {
+  if (view_copied(v)) return;
+  int t = ran_first_temp_of(v);
+  if (t < 0) return;
+  Repr r = repr_of(c, v);
+  if (r.kind != RK_BOXED && !ty_is_hash(r.as_ty)) return;
+  char name[24]; snprintf(name, sizeof name, "_t%d", t);
+  t = spread_copy_temp(c, v, start, name);
+  view_mark_copied(v, start);
+  emit_indent(g_pre, g_indent);
+  if (r.kind == RK_BOXED)
+    buf_printf(g_pre, "if (_t%d.tag != SP_TAG_NIL) _t%d = sp_box_obj(sp_poly_hash_merge(_t%d, sp_box_nil()), SP_BUILTIN_POLY_POLY_HASH);\n",
+               t, t, t);
+  else
+    buf_printf(g_pre, "if (_t%d) _t%d = sp_%sHash_dup(_t%d);\n", t, t, ty_hash_cname(r.as_ty), t);
+}
+
 /* A dynamic call can use the whole keyword Hash or bind the individual
    arguments. Keep each operand as the literal encounters it. */
 void emit_kw_arg_first(Compiler *c, int elem, int snapshot) {
@@ -11566,18 +11742,7 @@ void emit_kw_arg_first(Compiler *c, int elem, int snapshot) {
   emit_arg_spread(c, v);
   /* A later expression can mutate the source before an initializer binds
      it. Copy the storage without calling a subclass's initialize_copy. */
-  int t = ran_first_temp_of(v);
-  if (!snapshot || t < 0) return;
-  Repr r = repr_of(c, v);
-  if (r.kind != RK_BOXED && !ty_is_hash(r.as_ty)) return;
-  char name[24]; snprintf(name, sizeof name, "_t%d", t);
-  t = spread_copy_temp(c, v, start, name);
-  view_mark_copied(v, start);
-  if (r.kind == RK_BOXED)
-    buf_printf(g_pre, "if (_t%d.tag != SP_TAG_NIL) _t%d = sp_box_obj(sp_poly_hash_merge(_t%d, sp_box_nil()), SP_BUILTIN_POLY_POLY_HASH);\n",
-               t, t, t);
-  else
-    buf_printf(g_pre, "if (_t%d) _t%d = sp_%sHash_dup(_t%d);\n", t, t, ty_hash_cname(r.as_ty), t);
+  if (snapshot) emit_kw_splat_snapshot(c, v, start);
 }
 
 /* A parameter binder can read a keyword's value directly. Hold every
@@ -11617,9 +11782,19 @@ int arg_may_raise(Compiler *c, int v) {
 static void args_run(Compiler *c, const int *argv, int argc, int raising) {
   int nv = 0; char *ds = NULL;
   int *vals = source_values(c->nt, argv, argc, &nv, &ds);
+  int last_eff = -1;
+  for (int i = 0; i < nv; i++)
+    if (subtree_has_side_effect(c, vals[i])) last_eff = i;
   for (int i = 0; i < nv; i++) {
-    emit_arg_first(c, vals[i], raising && arg_may_raise(c, vals[i]) ? 2 : value_rebound(c, vals, ds, nv, i, NULL, 0), g_pre);
-    if (ds[i] == 1) emit_arg_spread(c, vals[i]);
+    int start = g_argov.n;
+    int snap = ds[i] == 1 && i < last_eff;
+    int rb = raising && arg_may_raise(c, vals[i]) ? 2 :
+             snap || value_rebound(c, vals, ds, nv, i, NULL, 0);
+    emit_arg_first(c, vals[i], rb, g_pre);
+    if (ds[i] == 1) {
+      emit_arg_spread(c, vals[i]);
+      if (snap) emit_kw_splat_snapshot(c, vals[i], start);
+    }
   }
   free(vals); free(ds);
 }
@@ -11789,13 +11964,15 @@ int emit_unknown_kwarg_raise(Compiler *c, Scope *m, const int *argv, int argc) {
 }
 
 /* 1 when m's first parameter is the receiver slot of an Enumerable copy
-   (desugar_builtins' `__enum_<name>__<k>`, enum_bi on its def): the call
+   (desugar_builtins' `__enum_<name>__<k>`, enum_bi on its def) or of a
+   copy of a method the program gives a scalar class (bx_own): the call
    rewritten onto the copy passes its receiver there. It is judged as a
    required positional, and left out of the count CRuby reports, which is
    the method's own: `[5].pick(*[])` against `def pick(i, j = 0)` is
    "given 0, expected 1..2". */
 static int arity_recv_slot(Compiler *c, const Scope *m) {
-  return m && m->def_node >= 0 && nt_int(c->nt, m->def_node, "enum_bi", -1) >= 0 &&
+  return m && m->def_node >= 0 &&
+         (nt_int(c->nt, m->def_node, "enum_bi", -1) >= 0 || nt_int(c->nt, m->def_node, "bx_own", 0)) &&
          m->nparams > 0 && is_reopen_self_name(m->pnames[0]);
 }
 
@@ -11925,7 +12102,7 @@ static int bam_variadic_kernel(const Compiler *c, const Scope *m) {
   if (nt_ref(nt, bb[0], "receiver") >= 0) return 0;   /* (Kernel's own call, where the program defines the name) */
   const char *nm = nt_str(nt, bb[0], "name");
   if (!nm) return 0;
-  return sp_streq(nm, "puts") || sp_streq(nm, "print") || sp_streq(nm, "p") ||
+  return is_puts_name(nm) || sp_streq(nm, "print") || sp_streq(nm, "p") ||
          sp_streq(nm, "pp") || sp_streq(nm, "Rational") || sp_streq(nm, "Complex");
 }
 
@@ -13340,6 +13517,21 @@ static int kw_value_plain(const NodeTable *nt, int x) {
   }
 }
 
+/* Does a call of argv read its splat after the positionals that follow it: keywords, one splat, and no keyword more
+   than a plain read, as CRuby takes such a splat's elements (`m(*b, b.pop, k: 5)` spreads what the pop left)? */
+int call_reads_splat_late(Compiler *c, const int *argv, int argc, int kwh) {
+  const NodeTable *nt = c->nt;
+  if (kwh < 0) return 0;
+  int nsplat = 0, kn = 0;
+  for (int i = 0; i < argc; i++) nsplat += nt_kind(nt, argv[i]) == NK_SplatNode;
+  const int *el = nt_arr(nt, kwh, "elements", &kn);
+  for (int j = 0; j < kn; j++) {
+    int key = kw_operand_key(nt, el[j]), v = nt_ref(nt, el[j], "value");
+    if ((key >= 0 && !kw_value_plain(nt, key)) || (v >= 0 && !kw_value_plain(nt, v))) return 0;
+  }
+  return nsplat == 1;
+}
+
 /* The operands of a call with keywords, ahead of the defaults it fills. A
    spread is copied only where a later operand or such a default runs code
    that may change its source. CRuby takes the elements of the one splat
@@ -13348,14 +13540,10 @@ static int kw_value_plain(const NodeTable *nt, int x) {
    left, and `m(*b, b.pop, k: f)` what b held before it. */
 static void emit_operands_before_defaults(Compiler *c, Scope *m, const ArgLayout *L, const int *argv, int argc, int kwh) {
   const NodeTable *nt = c->nt;
-  int dflt_runs = 0, nsplat = 0, kn = 0, plain = 1;
+  int dflt_runs = 0, nsplat = 0, kn = 0, reads_late = call_reads_splat_late(c, argv, argc, kwh);
   for (int i = 0; m->pdefault && i < m->nparams && !dflt_runs; i++)
     dflt_runs = m->pdefault[i] >= 0 && call_fills_default(c, m, L, i) && subtree_may_change_object(c, m->pdefault[i]);
   const int *el = nt_arr(nt, kwh, "elements", &kn);
-  for (int j = 0; j < kn && plain; j++) {
-    int key = kw_operand_key(nt, el[j]), v = nt_ref(nt, el[j], "value");
-    plain = (key < 0 || kw_value_plain(nt, key)) && (v < 0 || kw_value_plain(nt, v));
-  }
   for (int i = 0; i < argc; i++) nsplat += nt_kind(nt, argv[i]) == NK_SplatNode;
   int kw_runs = 0, late = -1, start = g_argov.n;
   for (int j = 0; j < kn && !kw_runs; j++) kw_runs = dispatch_operand_runs(c, el[j]);
@@ -13363,7 +13551,7 @@ static void emit_operands_before_defaults(Compiler *c, Scope *m, const ArgLayout
     if (nt_kind(nt, argv[i]) != NK_SplatNode) { emit_arg_first(c, argv[i], 1, g_pre); continue; }
     int later = kw_runs;
     for (int j = i + 1; j < argc && !later; j++) later = subtree_may_change_object(c, argv[j]);
-    if (later && (nsplat > 1 || !plain)) { emit_arg_first(c, argv[i], 1, g_pre); continue; }
+    if (later && !reads_late) { emit_arg_first(c, argv[i], 1, g_pre); continue; }
     /* the Array itself, which a later operand may still change */
     int x = nt_ref(nt, argv[i], "expression");
     if (x < 0) continue;
@@ -13379,6 +13567,314 @@ static void emit_operands_before_defaults(Compiler *c, Scope *m, const ArgLayout
   }
 }
 
+/* Emit placeholder missing-argument values for all parameters of `m` when a
+   compile-time-known arity or keyword refusal already raised in the prelude
+   (defaults are suppressed so they cannot reference unbound earlier params). */
+static void emit_missing_params_fallback(Compiler *c, Scope *m, const char *lead, Buf *out) {
+  for (int i = 0; i < m->nparams; i++) {
+    buf_puts(out, i == 0 ? lead : ", ");
+    int dflt = m->pdefault ? m->pdefault[i] : -1;
+    if (m->pdefault) m->pdefault[i] = -1;
+    emit_arg_or_default(c, m, i, -1, out);
+    if (m->pdefault) m->pdefault[i] = dflt;
+  }
+}
+
+/* Collect and emit the **kwrest argument value for parameter `i`, boxing it
+   when the parameter settled to TY_POLY (#3176). */
+static void emit_kwrest_param_val(Compiler *c, Scope *m, int i, int kwh,
+                                  int ds_hash_tmp, TyKind ds_hash_type, int argsNode, Buf *out) {
+  int krhash = emit_kwrest_collect(c, m, kwh, ds_hash_tmp, ds_hash_type, argsNode);
+  LocalVar *krp = m->pnames[i] ? scope_local(m, m->pnames[i]) : NULL;
+  if (krp && krp->type == TY_POLY)
+    buf_printf(out, "sp_box_obj(_t%d, SP_BUILTIN_SYM_POLY_HASH)", krhash);
+  else
+    buf_printf(out, "_t%d", krhash);
+}
+
+/* `bar(...)`: forward the enclosing `def foo(...)` method's synthesized
+   `__fwd_*` params directly to `m` positionally (#1288). */
+static void emit_args_forwarding(Compiler *c, Scope *m, const int *argv, const char *lead, Buf *out) {
+  char amsg[512];
+  if (fwd_arity_count_error(c, m, argv[0], amsg, sizeof amsg)) {
+    emit_arity_presence(c, m);
+    emit_argument_error(amsg);
+    emit_missing_params_fallback(c, m, lead, out);
+    return;
+  }
+  Scope *encl = comp_scope_of(c, argv[0]);
+  /* the enclosing method's leading concrete params are not forwarded (fwd_slot_base) */
+  int fwd_base = encl ? fwd_slot_base(c, encl) : 0;
+  for (int i = 0; i < m->nparams; i++) {
+    buf_puts(out, i == 0 ? lead : ", ");
+    int ei = fwd_base + i;
+    if (encl && ei < encl->nparams) {
+      LocalVar *ep = scope_local(encl, encl->pnames[ei]);
+      LocalVar *mp = scope_local(m, m->pnames[i]);
+      TyKind et = ep ? ep->type : TY_POLY;
+      TyKind mt = mp ? mp->type : TY_POLY;
+      char txt[80]; snprintf(txt, sizeof txt, "lv_%s", encl->pnames[ei]);
+      if (mt == TY_POLY && et != TY_POLY)
+        emit_boxed_repr(c, repr_rendered(c, et, ep && repr_of_slot(c, ep).handle), txt, out);
+      else buf_puts(out, txt);
+    }
+    else emit_arg_rooted(c, m, i, -1, 0, out);
+  }
+}
+
+/* Pre-evaluate gathered or in-place positional splats into a temporary and
+   emit positional count checks as needed. */
+static void emit_args_splat_setup(Compiler *c, Scope *m, const int *argv, int argc, int pos_argc,
+                                  const ArgLayout *L, int *splat_idx_out, int *splat_tmp_out,
+                                  TyKind *splat_at_out) {
+  const NodeTable *nt = c->nt;
+  int splat_idx = -1, splat_tmp = -1;
+  TyKind splat_at = TY_UNKNOWN;
+  if (L->gather) {
+    splat_idx = 0;
+    splat_tmp = emit_splat_gather(c, m, argv, L);
+    splat_at = TY_POLY_ARRAY;
+  }
+  else {
+    for (int k = 0; k < pos_argc; k++) {
+      if (!argv || nt_kind(nt, argv[k]) != NK_SplatNode) continue;
+      int need_expand = (m->rest_idx >= 0 && k < m->rest_idx) ||
+                        (m->rest_idx < 0 && k < m->nparams);
+      if (need_expand) {
+        splat_idx = k;
+        if (k == L->splat) {
+          splat_tmp = emit_splat_in_place(c, argv[k], &splat_at);
+          int gv = emit_splat_given_count(c, m, L, splat_tmp);
+          if (gv >= 0) {
+            char gvn[32]; snprintf(gvn, sizeof gvn, "_t%d", gv);
+            emit_positional_count_check(c, m, gvn);
+          }
+        }
+      }
+      else if (m->rest_idx < 0) emit_unreached_splat_count(c, m, argv, argc, pos_argc, &L->kw);
+      break;
+    }
+  }
+  *splat_idx_out = splat_idx;
+  *splat_tmp_out = splat_tmp;
+  *splat_at_out = splat_at;
+}
+
+/* Bind parameters in left-to-right order into call-site temps when defaults
+   reference earlier parameters or run side effects (call_defaults_ordered). */
+static void emit_args_ordered_defaults(Compiler *c, Scope *m, const ArgLayout *L, const int *argv,
+                                       int argsNode, int kwh, int kw_merged, int ds_hash_tmp,
+                                       TyKind ds_hash_type, int splat_all, int splat_tmp,
+                                       TyKind splat_at, const char *lead, Buf *out) {
+  const NodeTable *nt = c->nt;
+  int uid = ++g_tmp;
+  int ren_base = g_ren.n;
+  char tmpnames[ORDERED_BIND_MAX][64];
+  for (int i = 0; i < m->nparams; i++) {
+    int is_rest = L->from[i] == ARG_REST, is_kwrest = i == m->kwrest_idx;
+    int from_gather = L->from[i] == ARG_GATHERED || L->from[i] == ARG_ELEM;
+    int provided = L->from[i] == ARG_NODE ? argv[L->arg[i]] : L->from[i] == ARG_KWH ? kwh : -1;
+    /* only a keyword parameter binds a key by name (#4869) */
+    if (provided < 0 && kwh >= 0 && !kw_merged && m->pnames[i] && callee_has_kwarg(c, m, m->pnames[i]))
+      provided = kwh_lookup(nt, kwh, m->pnames[i]);
+    Buf vb = {0};
+    /* A provided (caller) argument is emitted with sibling-param renames OFF. */
+    RenHide act;
+    int hid = !from_gather && (provided >= 0 || is_rest || is_kwrest);
+    if (hid) ren_hide(&act, ren_base);
+    if (from_gather && !splat_all)
+      emit_elem_param(c, m, i, L->arg[i], splat_tmp, splat_at, 0, 0, &vb);
+    else if (from_gather)
+      emit_gathered_param(c, m, i, splat_tmp, &vb);
+    else if (is_rest)
+      emit_layout_rest(c, m, L, argv, splat_tmp, splat_at, 1, &vb);
+    else if (is_kwrest)
+      emit_kwrest_param_val(c, m, i, kwh, ds_hash_tmp, ds_hash_type, argsNode, &vb);
+    else if (provided < 0 && ds_hash_tmp >= 0 && m->pnames[i] && callee_has_kwarg(c, m, m->pnames[i]))
+      emit_ds_param_extract(c, m, i, ds_hash_tmp, ds_hash_type, &vb);
+    else emit_arg_or_default(c, m, i, provided, &vb);
+    if (hid) ren_unhide(&act);
+    emit_pd_param_bind(c, m, i, uid, vb.p, tmpnames[i], sizeof tmpnames[0]);
+    free(vb.p);
+  }
+  emit_pd_cell_copyback(c, m, uid, tmpnames);
+  g_ren.n = ren_base;  /* pop the renames before emitting the call args */
+  for (int i = 0; i < m->nparams; i++) {
+    buf_puts(out, i == 0 ? lead : ", ");
+    buf_puts(out, tmpnames[i]);
+  }
+}
+
+/* Does plain positional argument `arg` (of type `at`) allocate a fresh
+   GC-reference-bearing value that must be hoisted and rooted before later
+   arguments run? */
+static int arg_needs_hoist_root(Compiler *c, int arg, TyKind at, int argov_saved) {
+  if (!ty_gc_holds_refs(c, at)) return 0;
+  NodeKind ak = nt_kind(c->nt, arg);
+  if (ak == NK_SplatNode || ak == NK_LocalVariableReadNode ||
+      ak == NK_InstanceVariableReadNode || ak == NK_ConstantReadNode ||
+      ak == NK_SelfNode || ak == NK_NilNode || ak == NK_StringNode)
+    return 0;
+  if (arg_ran_first(arg, argov_saved) || view_held(arg)) return 0;
+  return subtree_allocates(c, arg);
+}
+
+/* Pre-evaluate plain positional arguments into left-to-right sequenced and
+   GC-rooted call-site temporaries. Returns a `pos_argc`-element array of
+   rooted temp IDs (caller frees), or NULL when nothing to hoist. */
+static int *emit_args_hoist_plain(Compiler *c, Scope *m, const int *argv, int pos_argc, int argov_saved) {
+  if (!argv || pos_argc <= 0) return NULL;
+  const NodeTable *nt = c->nt;
+  int n = pos_argc < m->nparams ? pos_argc : m->nparams;
+  int *held = sp_xcalloc((size_t)pos_argc, sizeof *held);
+  TyKind stack_at[64];
+  TyKind *ats = n <= 64 ? stack_at : sp_xmalloc((size_t)n * sizeof *ats);
+  /* Ruby evaluates arguments left to right; C leaves operand order
+     unspecified. Sequence every non-literal before a later side-effecting
+     argument, and root every fresh heap-allocating argument. */
+  int last_se = -1, last_root = -1, hoisted_str = 0;
+  for (int k = 0; k < n; k++) {
+    ats[k] = repr_as_ty(c, argv[k]);
+    if (subtree_has_side_effect(c, argv[k])) last_se = k;
+    if (arg_needs_hoist_root(c, argv[k], ats[k], argov_saved)) last_root = k;
+  }
+  for (int k = 0; k < n; k++) {
+    argov_reserve();   /* past MAX_ARG_OVERRIDE arguments too */
+    TyKind at = ats[k];
+    NodeKind ak = nt_kind(nt, argv[k]);
+    /* a splat at/after the rest slot is consumed by rest collection (#3242) */
+    if (ak == NK_SplatNode || arg_ran_first(argv[k], argov_saved) || view_held(argv[k])) continue;
+    int has_storage = ty_is_object(at) || c_type_name(at) != NULL;
+    int const_lit = (ak == NK_IntegerNode || ak == NK_FloatNode ||
+                     ak == NK_TrueNode || ak == NK_FalseNode ||
+                     ak == NK_NilNode || ak == NK_SymbolNode ||
+                     ak == NK_StringNode || ak == NK_SelfNode);
+    int seq = (has_storage &&
+               ((k < last_se && !const_lit) ||
+                (k < last_root && subtree_has_side_effect(c, argv[k])) ||
+                (hoisted_str && k <= last_se)));
+    int root = arg_needs_hoist_root(c, argv[k], at, argov_saved);
+    if (!root && !seq) continue;
+    int ht = ++g_tmp;
+    /* Evaluate into a side buffer first so any setup pushed to g_pre flushes
+       before this temp's declaration line. */
+    Buf hb = {0};
+    LocalVar *hp = m->pnames[k] ? scope_local(m, m->pnames[k]) : NULL;
+    if (repr_of_slot(c, hp).handle &&
+        emit_strbuf_local_write_handle(c, argv[k], &hb)) {
+      emit_indent(g_pre, g_indent);
+      emit_root_ptr(g_pre, "sp_String", ht, hb.p, "\n");
+      free(hb.p);
+      view_hold_handle(view_bind_temp(argv[k], ht));
+      held[k] = ht;
+      continue;
+    }
+    if (repr_write_share(c, nt_paren_single(nt, argv[k]))) {
+      emit_arg_temp(c, argv[k]);
+      if (ty_is_string(at)) hoisted_str = 1;
+      continue;
+    }
+    if (ty_is_string(at) && arg_native_string_tail(c, argv[k]) >= 0) {
+      emit_arg_temp(c, argv[k]);
+      hoisted_str = 1;
+      continue;
+    }
+    /* an Integer / Float argument that can be nil is held with its nil */
+    if (oint_kind(at) && repr_has_opt(c, argv[k])) {
+      emit_oint_expr(c, argv[k], at, &hb);
+      emit_indent(g_pre, g_indent);
+      buf_printf(g_pre, "%s _t%d = %s;\n", oint_ctype(at), ht, hb.p ? hb.p : oint_nil(at));
+      free(hb.p);
+      view_bind_temp_form(argv[k], ht, 1);
+      continue;
+    }
+    if (at == TY_STRING) emit_strbuf_handle_of(c, argv[k], &hb);
+    else emit_expr(c, argv[k], &hb);
+    emit_indent(g_pre, g_indent);
+    if (at == TY_POLY) {
+      if (root) emit_root_rbval(g_pre, ht, hb.p ? hb.p : "sp_box_nil()", "\n");
+      else buf_printf(g_pre, "sp_RbVal _t%d = %s;\n", ht, hb.p ? hb.p : "sp_box_nil()");
+    }
+    else if (at == TY_STRING && hb.p) {
+      emit_root_ptr(g_pre, "sp_String", ht, hb.p, "\n");
+      free(hb.p);
+      ran_first_bind_read(argv[k], ht);
+      hoisted_str = 1;
+      continue;
+    }
+    else {
+      emit_ctype(c, at, g_pre);
+      buf_printf(g_pre, " _t%d = %s;", ht, hb.p ? hb.p : "0");
+      if (root) { buf_puts(g_pre, " "); emit_gc_root_tmp_refs(c, at, ht, g_pre); }
+      buf_puts(g_pre, "\n");
+    }
+    free(hb.p);
+    { int hs = view_bind_temp(argv[k], ht); if (root) view_hold(hs); }
+    if (root) held[k] = ht;
+  }
+  if (ats != stack_at) free(ats);
+  return held;
+}
+
+/* Emit each callee parameter's argument expression for the non-ordered path. */
+static void emit_args_emit_all(Compiler *c, Scope *m, const ArgLayout *L, const int *argv,
+                               int argc, int argsNode, int kwh, int kw_merged, int ds_hash_tmp,
+                               TyKind ds_hash_type, int splat_all, int splat_tmp, TyKind splat_at,
+                               int argov_saved, const int *held, const char *lead, Buf *out) {
+  const NodeTable *nt = c->nt;
+  for (int i = 0; i < m->nparams; i++) {
+    buf_puts(out, i == 0 ? lead : ", ");
+    if (L->from[i] == ARG_GATHERED && i == m->rest_idx) {
+      Buf rb = {0};
+      emit_gathered_param(c, m, i, splat_tmp, &rb);
+      LocalVar *rp = m->pnames[i] ? scope_local(m, m->pnames[i]) : NULL;
+      emit_rest_held(rp && rp->type == TY_POLY, rb.p, out);
+      free(rb.p);
+    }
+    else if (L->from[i] == ARG_GATHERED)
+      emit_gathered_param(c, m, i, splat_tmp, out);
+    else if (L->from[i] == ARG_REST)
+      emit_layout_rest(c, m, L, argv, splat_tmp, splat_at, 0, out);
+    else if (L->from[i] == ARG_ELEM)
+      emit_elem_param(c, m, i, L->arg[i], splat_tmp, splat_at, splat_all,
+                      elems_want_hold(c, m, L, argv, lead, splat_at, argov_saved), out);
+    else {
+      /* Only a true KEYWORD param consumes a key by name. */
+      int is_kwparam = m->pnames[i] && callee_has_kwarg(c, m, m->pnames[i]);
+      int kv = (kwh >= 0 && is_kwparam && !kw_merged) ? kwh_lookup(nt, kwh, m->pnames[i]) : -1;
+      if (kv >= 0) {
+        emit_arg_rooted(c, m, i, kv, 0, out);
+      }
+      else if (ds_hash_tmp >= 0 && is_kwparam && i != m->kwrest_idx) {
+        emit_ds_param_extract(c, m, i, ds_hash_tmp, ds_hash_type, out);
+      }
+      else if (m->kwrest_idx >= 0 && i == m->kwrest_idx) {
+        emit_kwrest_param_val(c, m, i, kwh, ds_hash_tmp, ds_hash_type, argsNode, out);
+      }
+      else if (L->from[i] == ARG_NODE) {
+        int av = argv[L->arg[i]];
+        LocalVar *pv = scope_local(m, m->pnames[i]);
+        if (pv && pv->type == TY_POLY && !(held && held[L->arg[i]]) &&
+            struct_box_beside_later(c, av, argv + L->arg[i] + 1, argc - L->arg[i] - 1, scope_is_initialize(m))) {
+          /* (a variable's Rational, Complex or Range boxed for a poly
+             parameter is a new cell, which a later argument or constructor
+             allocation could collect: route through a rooted temp) */
+          Buf ab = {0};
+          emit_arg_or_default(c, m, i, av, &ab);
+          emit_rooted_operand(c, TY_POLY, av, ab.p ? ab.p : "sp_box_nil()", out);
+          free(ab.p);
+        }
+        else emit_arg_rooted(c, m, i, av, held ? held[L->arg[i]] : 0, out);
+      }
+      else {
+        /* No positional arg and no keyword match: pack kwh positionally if the
+           layout assigned ARG_KWH (#2009, #3525, #4030), else default. */
+        emit_arg_rooted(c, m, i, L->from[i] == ARG_KWH ? kwh : -1, 0, out);
+      }
+    }
+  }
+}
+
 /* See codegen_internal.h. */
 void emit_args_filled_argv(Compiler *c, int callee_idx, const int *argv, int argc, int argsNode,
                            const char *lead, Buf *out) {
@@ -13391,42 +13887,8 @@ void emit_args_filled_argv(Compiler *c, int callee_idx, const int *argv, int arg
   }
   Scope *m = &c->scopes[callee_idx];
   const NodeTable *nt = c->nt;
-  /* `bar(...)`: the ArgumentsNode holds a single ForwardingArgumentsNode.
-     Forward the enclosing `def foo(...)` method's synthesized __fwd_* params
-     directly to the callee, positionally (#1288). The compiler already knows
-     foo's args; no rest array / splat is materialized. */
   if (nt_argv_only_forwarding(nt, argv, argc)) {
-    char amsg[512];
-    if (fwd_arity_count_error(c, m, argv[0], amsg, sizeof amsg)) {
-      emit_arity_presence(c, m);
-      emit_argument_error(amsg);
-      for (int i = 0; i < m->nparams; i++) {
-        buf_puts(out, i == 0 ? lead : ", ");
-        int dflt = m->pdefault ? m->pdefault[i] : -1;
-        if (m->pdefault) m->pdefault[i] = -1;
-        emit_arg_or_default(c, m, i, -1, out);
-        if (m->pdefault) m->pdefault[i] = dflt;
-      }
-      return;
-    }
-    Scope *encl = comp_scope_of(c, argv[0]);
-    /* the enclosing method's leading concrete params are not forwarded
-       (fwd_slot_base) */
-    int fwd_base = encl ? fwd_slot_base(c, encl) : 0;
-    for (int i = 0; i < m->nparams; i++) {
-      buf_puts(out, i == 0 ? lead : ", ");
-      int ei = fwd_base + i;
-      if (encl && ei < encl->nparams) {
-        LocalVar *ep = scope_local(encl, encl->pnames[ei]);
-        LocalVar *mp = scope_local(m, m->pnames[i]);
-        TyKind et = ep ? ep->type : TY_POLY;
-        TyKind mt = mp ? mp->type : TY_POLY;
-        char txt[80]; snprintf(txt, sizeof txt, "lv_%s", encl->pnames[ei]);
-        if (mt == TY_POLY && et != TY_POLY) emit_boxed_repr(c, repr_rendered(c, et, ep && repr_of_slot(c, ep).handle), txt, out);
-        else buf_puts(out, txt);
-      }
-      else emit_arg_rooted(c, m, i, -1, 0, out);
-    }
+    emit_args_forwarding(c, m, argv, lead, out);
     return;
   }
   /* Separate trailing keyword-hash arg (if any) from positional args. */
@@ -13436,22 +13898,10 @@ void emit_args_filled_argv(Compiler *c, int callee_idx, const int *argv, int arg
     kwh = argv[argc - 1];
     pos_argc = argc - 1;
   }
-  /* Which argument each positional parameter takes. A keyword hash that
-     binds positionally is one more argument, and with a leading optional it
-     moves the others too: `def h(a = {}, c)` called `h(1, k: 9)` gives `a`
-     the 1 and `c` the hash. */
   ArgLayout L;
   arg_layout(c, m, argv, pos_argc, kwh, 0, &L);
   int argov_saved = g_argov.n;
   emit_call_arity_check(c, m, argc, argv);
-  /* A count the check judged wrong here, or a keyword a `**nil` method
-     refuses, raises once the arguments have run (in the prelude, which
-     emit_call_arity_check wrote): the call after it never runs. Its
-     parameters take what a missing argument takes, not the arguments: a
-     String passed to an Integer parameter it can never reach was refused at
-     compile time, or written into the Integer slot as C that does not
-     compile, in a dispatch arm for a class whose method the call cannot
-     bind (`k.m("s", :sym)` where one class's `m` takes one argument). */
   {
     KwPlan P;
     kw_plan(c, m, kwh, &P);
@@ -13460,15 +13910,7 @@ void emit_args_filled_argv(Compiler *c, int callee_idx, const int *argv, int arg
                  (!nt_argv_has_splat(nt, argv, pos_argc) && P.count != KWC_NONEMPTY &&
                   arity_count_error(c, m, pos_argc + P.count, amsg, sizeof amsg));
     if (surely) {
-      /* (a default is not spelled: it may read an earlier parameter, which
-         this call binds to nothing) */
-      for (int i = 0; i < m->nparams; i++) {
-        buf_puts(out, i == 0 ? lead : ", ");
-        int dflt = m->pdefault ? m->pdefault[i] : -1;
-        if (m->pdefault) m->pdefault[i] = -1;
-        emit_arg_or_default(c, m, i, -1, out);
-        if (m->pdefault) m->pdefault[i] = dflt;
-      }
+      emit_missing_params_fallback(c, m, lead, out);
       view_unbind(argov_saved);
       arg_layout_free(&L);
       return;
@@ -13476,361 +13918,35 @@ void emit_args_filled_argv(Compiler *c, int callee_idx, const int *argv, int arg
   }
   emit_strict_args(c, callee_idx, argv, pos_argc, kwh, &L);
 
-  /* Detect double-splat (**hash) inside kwh: AssocSplatNode wrapping a hash expr.
-     Pre-evaluate the hash to a temp so we can do per-param lookups. */
   int kw_merged = kwh_merged(c, m, kwh);
   int ordered = m->nparams <= ORDERED_BIND_MAX && call_defaults_ordered(c, m, &L);
   if (ordered && kwh >= 0) {
-    /* Supplied operands precede every default. The first default can
-       mutate a ** source before a later keyword or keyword rest binds. */
     emit_operands_before_defaults(c, m, &L, argv, pos_argc, kwh);
   }
   else if (L.kw.args_first || kwh_runs_ahead(c, m, kwh)) emit_args_run(c, argv, argc);
-  /* the splat spread in place runs into its temp ahead of the call, so the
-     arguments written to its left run first, into theirs: `m(lg(1), *lg(a))`
-     ran lg(a) first */
   else if (!emit_args_before_binding(c, m, argv, argc, g_pre) && L.splat > 0)
     emit_args_in_source_order(c, argv, L.splat, g_pre);
   TyKind ds_hash_type = TY_UNKNOWN;
   int ds_hash_tmp = emit_ds_hash_materialize(c, m, kwh, &ds_hash_type);
 
-  /* Find the first SplatNode in positional args. If it comes before rest_idx
-     (or before nparams for rest-less methods), pre-evaluate it to a temp so
-     we can index into it per fixed param. */
-  int splat_idx = -1;  /* index into argv[] of the SplatNode */
-  int splat_tmp = -1;  TyKind splat_at = TY_UNKNOWN;
-  /* A call whose count is the run time's gathers every positional into one
-     array, as CRuby does, then checks the count and binds from it. */
-  int splat_all = L.gather;
-  if (splat_all) {
-    splat_idx = 0; splat_tmp = emit_splat_gather(c, m, argv, &L);
-    splat_at = TY_POLY_ARRAY;
-  }
-  for (int k = 0; k < pos_argc && !splat_all; k++) {
-    if (argv && nt_kind(nt, argv[k]) == NK_SplatNode) {
-      int need_expand = (m->rest_idx >= 0 && k < m->rest_idx) ||
-                        (m->rest_idx < 0 && k < m->nparams);
-      if (need_expand) {
-        splat_idx = k;
-        if (k == L.splat) {
-          splat_tmp = emit_splat_in_place(c, argv[k], &splat_at);
-          int gv = emit_splat_given_count(c, m, &L, splat_tmp);
-          if (gv >= 0) {
-            char gvn[32]; snprintf(gvn, sizeof gvn, "_t%d", gv);
-            emit_positional_count_check(c, m, gvn);
-          }
-        }
-      }
-      else if (m->rest_idx < 0) emit_unreached_splat_count(c, m, argv, argc, pos_argc, &L.kw);
-      break;
-    }
-  }
-  /* the keywords a `**` brings, judged once the count has been: CRuby
-     counts first, so `def r(a, k:)` called `r(*[], **h)` is given 0 */
+  int splat_idx = -1, splat_tmp = -1;
+  TyKind splat_at = TY_UNKNOWN;
+  emit_args_splat_setup(c, m, argv, argc, pos_argc, &L, &splat_idx, &splat_tmp, &splat_at);
+  /* the keywords a `**` brings, judged once the count has been */
   emit_ds_kwarg_check(c, m, kwh, ds_hash_tmp, ds_hash_type);
-  /* GC hazard: a freshly-allocated heap argument sits in an unrooted C
-     temporary while the rest of the call is evaluated AND while the callee
-     runs. Either a later argument or the callee's own body can trigger a
-     collection that sweeps it -- and a constructor (sp_X_new) always
-     allocates, so even `Ray.new(Vec.new(...), eye)` is exposed. Pre-evaluate
-     each allocating heap arg into a rooted temp, left to right; emit_expr
-     substitutes the temp via g_argov. Plain positional calls only -- the
-     splat/kwarg machinery has its own evaluation order. */
-  /* A parameter default that references an earlier parameter (`def f(a, b=a*2)`
-     or `def f(a:, b: a*2)`) must be evaluated with that parameter bound. Ruby
-     evaluates defaults left-to-right in the callee; spinel fills them at the
-     call site, where the sibling's binding is absent, so a naive emit produces
-     an undeclared `lv_<sibling>`. Bind each param to a uniquely-named call-site
-     temp in order, registering a rename so a later default reads the earlier
-     temp, then pass the temps. A *rest, its posts and a **kwrest are hoisted the
-     way the path below binds them: leaving them out let
-     `def m(n, *r, k: n + r.size)` and `def h(x, z = x * 2, **kw)` emit the
-     default against a parameter nothing at the call site declared. A keyword
-     a `**h` may supply is read out of h, its default under the same renames.
-     A gather binds each positional from the gathered array, its default under
-     the renames too. A call that fills two or more defaults, one of which
-     runs code, takes the same path for the order alone
-     (call_defaults_ordered). */
+
   if (ordered && (splat_idx < 0 || splat_tmp >= 0)) {
-    int uid = ++g_tmp;
-    int ren_base = g_ren.n;
-    char tmpnames[ORDERED_BIND_MAX][64];
-    for (int i = 0; i < m->nparams; i++) {
-      LocalVar *plv = m->pnames[i] ? scope_local(m, m->pnames[i]) : NULL;
-      TyKind pt = plv ? plv->type : TY_POLY;
-      int is_rest = L.from[i] == ARG_REST, is_kwrest = i == m->kwrest_idx;
-      int from_gather = L.from[i] == ARG_GATHERED || L.from[i] == ARG_ELEM;
-      int provided = L.from[i] == ARG_NODE ? argv[L.arg[i]] : L.from[i] == ARG_KWH ? kwh : -1;
-      /* only a keyword parameter binds a key by name; a keyword hash no
-         parameter takes is one more positional argument, and fills the
-         first unfilled slot -- the rules the path below follows (#4869) */
-      if (provided < 0 && kwh >= 0 && !kw_merged && m->pnames[i] && callee_has_kwarg(c, m, m->pnames[i]))
-        provided = kwh_lookup(nt, kwh, m->pnames[i]);
-      Buf vb; memset(&vb, 0, sizeof vb);
-      /* A provided (caller) argument is emitted with the sibling-param renames
-         OFF -- only a callee default expression should resolve param references
-         to the hoisted temps. */
-      RenHide act;
-      int hid = !from_gather && (provided >= 0 || is_rest || is_kwrest);
-      if (hid) ren_hide(&act, ren_base);
-      if (from_gather && !splat_all)
-        emit_elem_param(c, m, i, L.arg[i], splat_tmp, splat_at, 0, 0, &vb);
-      else if (from_gather)
-        emit_gathered_param(c, m, i, splat_tmp, &vb);
-      else if (is_rest)
-        emit_layout_rest(c, m, &L, argv, splat_tmp, splat_at, 1, &vb);
-      else if (is_kwrest) {
-        int krhash = emit_kwrest_collect(c, m, kwh, ds_hash_tmp, ds_hash_type, argsNode);
-        if (pt == TY_POLY) buf_printf(&vb, "sp_box_obj(_t%d, SP_BUILTIN_SYM_POLY_HASH)", krhash);
-        else buf_printf(&vb, "_t%d", krhash);
-      }
-      else if (provided < 0 && ds_hash_tmp >= 0 && m->pnames[i] && callee_has_kwarg(c, m, m->pnames[i]))
-        emit_ds_param_extract(c, m, i, ds_hash_tmp, ds_hash_type, &vb);
-      else emit_arg_or_default(c, m, i, provided, &vb);
-      if (hid) ren_unhide(&act);
-      emit_pd_param_bind(c, m, i, uid, vb.p, tmpnames[i], sizeof tmpnames[0]);
-      free(vb.p);
-    }
-    emit_pd_cell_copyback(c, m, uid, tmpnames);
-    g_ren.n = ren_base;  /* pop the renames before emitting the call args */
-    for (int i = 0; i < m->nparams; i++) {
-      buf_puts(out, i == 0 ? lead : ", ");
-      buf_puts(out, tmpnames[i]);
-    }
+    emit_args_ordered_defaults(c, m, &L, argv, argsNode, kwh, kw_merged,
+                               ds_hash_tmp, ds_hash_type, L.gather, splat_tmp, splat_at, lead, out);
     view_unbind(argov_saved);
     arg_layout_free(&L);
     return;
   }
 
-  /* the rooted temp each positional argument was hoisted into, or 0
-     (emit_arg_rooted passes such a temp as it is) */
-  int *held = splat_idx < 0 && kwh < 0 && argv && pos_argc > 0 ? sp_xcalloc((size_t)pos_argc, sizeof *held) : NULL;
-  if (splat_idx < 0 && kwh < 0 && argv) {
-    /* Ruby evaluates arguments left to right; C leaves a call's operand order
-       unspecified (gcc walks it right to left). Once two arguments can observe
-       each other's side effects, every one of them but the last has to be
-       sequenced into a temp -- including scalars, which need no root. */
-    int last_se = -1, last_root = -1, hoisted_str = 0;
-    for (int k = 0; k < pos_argc && k < m->nparams; k++) {
-      if (subtree_has_side_effect(c, argv[k])) last_se = k;
-      TyKind atk = repr_as_ty(c, argv[k]);
-      NodeKind akk = nt_kind(nt, argv[k]);
-      if ((atk == TY_POLY || needs_root(atk) || atk == TY_STR_RANGE) &&
-          akk != NK_SplatNode && akk != NK_LocalVariableReadNode &&
-          akk != NK_InstanceVariableReadNode && akk != NK_ConstantReadNode &&
-          akk != NK_SelfNode && akk != NK_NilNode && akk != NK_StringNode &&
-          !arg_ran_first(argv[k], argov_saved) && !view_held(argv[k]) &&
-          subtree_allocates(c, argv[k]))
-        last_root = k;
-    }
-    for (int k = 0; k < pos_argc && k < m->nparams; k++) {
-      argov_reserve();   /* past MAX_ARG_OVERRIDE arguments too */
-      TyKind at = repr_as_ty(c, argv[k]);
-      /* An argument emit_ctype would spell `void` has no C storage to
-         sequence into -- `void _tN = ...` is not a declaration C accepts.
-         Nor is there anything to sequence: a valueless argument is a raise
-         fallback (an unresolved call becomes sp_raise_nomethod), which does
-         not return, so no sibling can observe it. Leave it to the argument
-         slot below, which coerces it to the parameter's type. */
-      int has_storage = ty_is_object(at) || c_type_name(at) != NULL;
-      NodeKind ak = nt_kind(nt, argv[k]);
-      int const_lit = (ak == NK_IntegerNode || ak == NK_FloatNode ||
-                       ak == NK_TrueNode || ak == NK_FalseNode ||
-                       ak == NK_NilNode || ak == NK_SymbolNode ||
-                       ak == NK_StringNode || ak == NK_SelfNode);
-      /* Any non-literal argument before a later side-effecting argument can
-         observe that later argument's mutation if left inline (either because
-         the later argument is hoisted into g_pre or under right-to-left C
-         argument evaluation), so sequence it into a temp in left-to-right
-         order. */
-      int seq = (has_storage &&
-                 ((k < last_se && !const_lit) ||
-                  (k < last_root && subtree_has_side_effect(c, argv[k])) ||
-                  (hoisted_str && k <= last_se)));
-      /* a String Range is two Strings by value, each rooted as a local's are */
-      int root = (at == TY_POLY || needs_root(at) || at == TY_STR_RANGE);
-      if (!root && !seq) continue;
-      /* a splat at/after the rest slot (splat_idx only marks splats needing
-         ELEMENT expansion) is consumed by the rest collection below, which
-         evaluates and roots the operand itself -- hoisting here both
-         double-evaluates it and emits an ill-typed sp_RbVal temp (the splat
-         lowers to sp_PolyArray*) (#3242) */
-      if (ak == NK_SplatNode) continue;
-      /* one the call ran first (emit_args_before_binding) reads its temp, and
-         so does one an outer emitter bound to a rooted temp */
-      if (arg_ran_first(argv[k], argov_saved) || view_held(argv[k])) continue;
-      /* a bare read is already rooted where it lives */
-      if ((ak == NK_LocalVariableReadNode ||
-                       ak == NK_InstanceVariableReadNode ||
-                       ak == NK_ConstantReadNode ||
-                       ak == NK_SelfNode || ak == NK_NilNode ||
-                       ak == NK_StringNode)) root = 0;
-      /* only a fresh allocation needs protecting; a non-allocating heap
-         expression (e.g. a ternary over two already-live reads) does not.
-         Asked without the decision registry: a global or a class variable
-         is lent as its slot, and a temp here would be a copy of it. */
-      else if (!subtree_allocates(c, argv[k])) root = 0;
-      if (!root && !seq) continue;
-      int ht = ++g_tmp;
-      /* Evaluate into a side buffer first: the expression may push its own
-         setup into g_pre, which must be fully flushed before this temp's
-         declaration line is written. */
-      Buf hb; memset(&hb, 0, sizeof hb);
-      /* a write to a shared-string local handed to a mutable-string parameter
-         is sequenced as the local's handle, which is what the slot takes */
-      LocalVar *hp = m->pnames[k] ? scope_local(m, m->pnames[k]) : NULL;
-      if (repr_of_slot(c, hp).handle &&
-          emit_strbuf_local_write_handle(c, argv[k], &hb)) {
-        emit_indent(g_pre, g_indent);
-        emit_root_ptr(g_pre, "sp_String", ht, hb.p, "\n");
-        free(hb.p);
-        view_hold_handle(view_bind_temp(argv[k], ht));
-        if (held) held[k] = ht;
-        continue;
-      }
-      /* any other write whose slot holds the shared String handle runs
-         with its handle taken, which a box or a handle slot binds
-         (emit_arg_temp, ran_first_handle) */
-      if (repr_write_share(c, nt_paren_single(c->nt, argv[k]))) { emit_arg_temp(c, argv[k]); if (ty_is_string(at)) hoisted_str = 1; continue; }
-      if ((ty_is_string(at)) && arg_native_string_tail(c, argv[k]) >= 0) {
-        emit_arg_temp(c, argv[k]);
-        hoisted_str = 1;
-        continue;
-      }
-      /* an Integer / Float argument that can be nil is held with its nil
-         (emit_arg_temp's oint): the plain temp unwrapped it here, ahead of
-         the callee, with the wrong error */
-      if (oint_kind(at) && repr_has_opt(c, argv[k])) {
-        emit_oint_expr(c, argv[k], at, &hb);
-        emit_indent(g_pre, g_indent);
-        buf_printf(g_pre, "%s _t%d = %s;\n", oint_ctype(at), ht, hb.p ? hb.p : oint_nil(at));
-        free(hb.p);
-        view_bind_temp_form(argv[k], ht, 1);
-        continue;
-      }
-      if (at == TY_STRING) emit_strbuf_handle_of(c, argv[k], &hb);
-      else emit_expr(c, argv[k], &hb);
-      emit_indent(g_pre, g_indent);
-      if (at == TY_POLY) {
-        buf_printf(g_pre, "sp_RbVal _t%d = %s;", ht, hb.p ? hb.p : "sp_box_nil()");
-        if (root) buf_printf(g_pre, " SP_GC_ROOT_RBVAL(_t%d);", ht);
-        buf_puts(g_pre, "\n");
-      }
-      else if (at == TY_STRING && hb.p) {
-        /* Hold as a rooted handle (matching emit_arg_temp) so later arguments
-           that grow or replace the String preserve its identity and content. */
-        emit_root_ptr(g_pre, "sp_String", ht, hb.p, "\n");
-        free(hb.p);
-        ran_first_bind_read(argv[k], ht);
-        hoisted_str = 1;
-        continue;
-      }
-      else {
-        emit_ctype(c, at, g_pre);
-        buf_printf(g_pre, " _t%d = %s;", ht, hb.p ? hb.p : "0");
-        if (root && at == TY_STR_RANGE) { buf_puts(g_pre, " "); emit_gc_root_tmp_refs(c, at, ht, g_pre); }
-        else if (root) buf_printf(g_pre, " SP_GC_ROOT(_t%d);", ht);
-        buf_puts(g_pre, "\n");
-      }
-      free(hb.p);
-      { int hs = view_bind_temp(argv[k], ht); if (root) view_hold(hs); }
-      if (held && root) held[k] = ht;
-    }
-  }
-  for (int i = 0; i < m->nparams; i++) {
-    buf_puts(out, i == 0 ? lead : ", ");
-    if (L.from[i] == ARG_GATHERED && i == m->rest_idx) {
-      Buf rb; memset(&rb, 0, sizeof rb);
-      emit_gathered_param(c, m, i, splat_tmp, &rb);
-      LocalVar *rp = m->pnames[i] ? scope_local(m, m->pnames[i]) : NULL;
-      emit_rest_held(rp && rp->type == TY_POLY, rb.p, out);
-      free(rb.p);
-    }
-    else if (L.from[i] == ARG_GATHERED)
-      emit_gathered_param(c, m, i, splat_tmp, out);
-    else if (L.from[i] == ARG_REST)
-      emit_layout_rest(c, m, &L, argv, splat_tmp, splat_at, 0, out);
-    else if (L.from[i] == ARG_ELEM)
-      emit_elem_param(c, m, i, L.arg[i], splat_tmp, splat_at, splat_all,
-                      elems_want_hold(c, m, &L, argv, lead, splat_at, argov_saved), out);
-else {
-      /* Check if this param has a keyword match (lookup by param name in kwh).
-         Only a true KEYWORD param consumes a key -- a positional param whose
-         name happens to match (e.g. `def target(a, **info)` called as
-         `target(a, **info)`, the forwarding idiom) must take the provided
-         positional below, not steal the key from the kwargs. Same rule the
-         keyword-rest collection applies via callee_has_kwarg. */
-      int is_kwparam = m->pnames[i] && callee_has_kwarg(c, m, m->pnames[i]);
-      int kv = (kwh >= 0 && is_kwparam && !kw_merged) ? kwh_lookup(nt, kwh, m->pnames[i]) : -1;
-      if (kv >= 0) {
-        emit_arg_rooted(c, m, i, kv, 0, out);
-      }
-      else if (ds_hash_tmp >= 0 && is_kwparam && i != m->kwrest_idx) {
-        /* Double-splat: extract param by name from the pre-eval'd hash. */
-        emit_ds_param_extract(c, m, i, ds_hash_tmp, ds_hash_type, out);
-      }
-      else if (m->kwrest_idx >= 0 && i == m->kwrest_idx) {
-        /* Collect remaining (unbound) keyword args into a sp_SymPolyHash. When
-           the kwrest param is typed poly (sp_RbVal) rather than a concrete
-           SymPolyHash* -- as happens forwarding `**kwargs` into a `**extra`
-           where the param inference stayed poly -- box the collected hash so it
-           matches the C signature (#3176). */
-        int krhash = emit_kwrest_collect(c, m, kwh, ds_hash_tmp, ds_hash_type, argsNode);
-        LocalVar *krp = m->pnames[i] ? scope_local(m, m->pnames[i]) : NULL;
-        if (krp && krp->type == TY_POLY)
-          buf_printf(out, "sp_box_obj(_t%d, SP_BUILTIN_SYM_POLY_HASH)", krhash);
-        else
-          buf_printf(out, "_t%d", krhash);
-      }
-      else if (L.from[i] == ARG_NODE) {
-        /* a declared KEYWORD param is never bound by position: only a
-           positional param takes a surplus positional arg here. An unmatched
-           keyword param falls through to its default below (#3114). (A `...`
-           forwarding method's synthesized positional params are not declared
-           keywords, so they still bind here.) A post takes its argument from
-           the end of the call's, and a positional after a mid-list splat the
-           layout could not gather (`g(1, *m, 4)`) a tail parameter. */
-        int av = argv[L.arg[i]];
-        LocalVar *pv = scope_local(m, m->pnames[i]);
-        if (pv && pv->type == TY_POLY && !(held && held[L.arg[i]]) &&
-            struct_box_beside_later(c, av, argv + L.arg[i] + 1, argc - L.arg[i] - 1, scope_is_initialize(m))) {
-          /* (a variable's Rational, Complex or Range boxed for a poly
-             parameter is a new cell, which a later argument that allocates
-             collected, or a constructor's allocation of the object before
-             initialize roots its parameters: it goes into a rooted temp) */
-          Buf ab; memset(&ab, 0, sizeof ab);
-          emit_arg_or_default(c, m, i, av, &ab);
-          emit_rooted_operand(c, TY_POLY, av, ab.p ? ab.p : "sp_box_nil()", out);
-          free(ab.p);
-        }
-        else emit_arg_rooted(c, m, i, av, held ? held[L.arg[i]] : 0, out);
-      }
-      else {
-        /* No positional arg and no keyword match. If the param is hash-typed
-           (required `def f(attrs)` or optional `def f(opts = {})`) and the
-           call site passed a KeywordHashNode (e.g. `f(key: val)`), Ruby packs
-           the keywords into that hash parameter -- treat the whole kwh as the
-           implicit hash argument rather than using the default. */
-        /* a POLY POSITIONAL param (widened over hash + non-hash call sites)
-           takes the packed keywords boxed, same as a hash-typed one (#2009).
-           A declared KEYWORD param never takes the whole kwh: unmatched
-           keyword params fall back to their default. */
-        /* ...but only when nothing else consumed those keywords. A declared
-           keyword param that took a key means the hash was keywords, not a
-           positional argument, and passing it here binds it TWICE:
-           `def f(a = nil, k: :default); f(k: 1)` gave `a` the whole `{k: 1}`
-           while `k` also bound (#3525). The same call reached the right
-           binding as soon as some other call site in the program supplied `a`
-           positionally, because then `a` was not poly -- which is why it
-           looked environmental and why my own test file, holding both shapes,
-           immunised itself. */
-        /* ...and only into the FIRST unfilled positional slot. Every later
-           one hit this same fallback, so `def f(a = nil, b = nil); f(k: 1)`
-           handed the hash to both (found while fixing #4030). */
-        emit_arg_rooted(c, m, i, L.from[i] == ARG_KWH ? kwh : -1, 0, out);
-      }
-    }
-  }
+  int *held = (splat_idx < 0 && kwh < 0) ? emit_args_hoist_plain(c, m, argv, pos_argc, argov_saved) : NULL;
+  emit_args_emit_all(c, m, &L, argv, argc, argsNode, kwh, kw_merged,
+                     ds_hash_tmp, ds_hash_type, L.gather, splat_tmp, splat_at,
+                     argov_saved, held, lead, out);
   view_unbind(argov_saved);  /* drop this call's hoisted-arg overrides */
   free(held);
   arg_layout_free(&L);
@@ -13876,7 +13992,7 @@ static void emit_arm_arg(Compiler *c, Scope *arm, int a, int atmp_id, TyKind fro
    `&blk` used only by `.call`/`.nil?`) has no function of its own, and its
    arm was dropped, so the ancestor's method ran for that class (#3399 made
    the clone for the poly dispatch). -1 when neither exists. */
-/* dispatch_arm_scope, arm_takes_blk, and dispatch_arms_disagree are defined in call_plan.c / call_plan.h. */
+/* dispatch_arm_scope and arm_takes_blk are defined in call_plan.c / call_plan.h. */
 
 /* The method the shared temps of a dispatch on cid are laid out for when
    cid's chain has none: the first arm's, which every arm takes alike
@@ -15096,7 +15212,7 @@ static int disp_delegated_oint(Compiler *c, int cid, const char *name, int is_vi
   const int *ds = comp_descendants(c, cid, &nd);
   for (int i = 0; i < nd; i++) {
     if (c->classes[ds[i]].unreferenced) continue;
-    int kmi = call_target(c, call_id, ds[i], name, 0, NULL);
+    int kmi = cplan_method_target(c, call_id, ds[i], name, 0, NULL);
     if (kmi >= 0 && disp_arm_oint_or_nil(&c->scopes[kmi])) return 1;
   }
   return 0;
@@ -15263,7 +15379,6 @@ static void emit_dispatch_in(Compiler *c, int cid, const char *name,
         unsupported_feature(c, g_nd.call_id, msg.p);
       }
     }
-  emit_callee_name(c, mi, name);
   int form = dpl ? dpl->dispatch : cplan_dispatch_form(c, g_nd.call_id, cid, name, m != NULL && !root_m);
   int virtual = form >= CP_SWITCH;
   TyKind ret = m ? m->ret : TY_UNKNOWN;
@@ -15286,13 +15401,16 @@ static void emit_dispatch_in(Compiler *c, int cid, const char *name,
   nd_stamp(g_nd.call_id, virtual ? ND_SWITCH : ND_DIRECT);
   if (!virtual && m) nd_callee(c, g_nd.call_id, mi, defcls, 0);
   Repr slot = repr_dispatch_slot(c, virtual ? result_id : -1, ret, repr_storage_is_handle(ret));
-  if (result_id < 0 && sp_streq(name, "==") &&
+  /* A direct to_ary also boxes the selected method's return. Keep
+     a nullable Integer in that slot through a no-block proc form. */
+  if (result_id < 0 && (is_eqeq_name(name) || (!virtual && is_to_ary_name(name))) &&
       disp_delegated_oint(c, cid, name, virtual, m, ret, g_nd.call_id)) {
     slot.kind = RK_OPT;
     slot.opt_producer = 1;
     slot.may_nil = 1;
   }
   if (virtual && form == CP_PER_ARM) {
+    emit_callee_name(c, mi, name);
     unsigned char *held = disp_held_new(c, miss_id, cid, name);
     emit_dispatch_per_arm(c, cid, miss_id, name, selfptr, argsNode, blk_node, mi, defcls, slot, held, b);
     free(held);
@@ -15306,6 +15424,8 @@ static void emit_dispatch_in(Compiler *c, int cid, const char *name,
     buf_puts(b, disp_arity_zero_val(c, m, ret, slot, ret_is_void, virtual));
     return;
   }
+  /* An arity error never enters the method to consume its alias. */
+  emit_callee_name(c, mi, name);
   DispArgs da;
   disp_eval_args(c, cid, pm, selfptr, argsNode, argv, argc, judged_d, argov_saved_d, &da);
   int needs_blk_arg = m && m->blk_param && m->blk_param[0] && !m->yields;

@@ -13,10 +13,13 @@ enable :footer
 module Format
   def post_line(id, title) = "post #{id}: #{title}"
   def counted(text) = "#{text} (#{POSTS.size} in all)"
-  def shout(text) = text.upcase
 end
 
 helpers Format
+
+helpers do
+  def shout(text) = text.upcase
+end
 
 before { content_type "text/plain" }
 
@@ -55,7 +58,7 @@ get("/pages/:id") do
   erb :page, locals: { title: title, tags: %w[ruby spinel] }
 end
 
-get("/old/:id") { redirect "/posts/#{params["id"]}" }
+get("/old/:id") { redirect "/posts/#{params[:id]}" }
 
 get("/admin/stats") { "#{POSTS.size} posts of #{settings.title}" }
 

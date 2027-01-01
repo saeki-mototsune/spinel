@@ -4,6 +4,7 @@
    exceptions and containers (emit_new_call_arms, emit_class_new_call).
    Moved from codegen_call.c unchanged. */
 
+#define SP_CODEGEN_ALLOW_UNSUPPORTED
 #include "codegen_internal.h"
 #include "sp_strtab.h"
 #include "order_plan.h"
@@ -236,6 +237,20 @@ int emit_native_ctor(Compiler *c, int id, int ci, int argc, const int *argv, Buf
   return 1;
 }
 
+/* The ParametersNode of a method's definition, a def or the block of a `define_method(:initialize) { |a| }`; -1 for
+   none. *known 0 for a block with numbered parameters or `it`, or a body the call was handed */
+static int def_param_list(const NodeTable *nt, int def, int *known) {
+  *known = 1;
+  if (nt_kind(nt, def) == NK_CallNode) {
+    def = nt_ref(nt, def, "block");
+    if (def < 0 || nt_kind(nt, def) != NK_BlockNode) { *known = 0; return -1; }
+  }
+  int pn = nt_ref(nt, def, "parameters");
+  if (pn < 0 || nt_kind(nt, pn) == NK_ParametersNode) return pn;
+  *known = nt_kind(nt, pn) == NK_BlockParametersNode;
+  return *known ? nt_ref(nt, pn, "parameters") : -1;
+}
+
 /* Positional-arity bounds initialize initm accepts (the one a `new` runs,
    cplan_hook_target), for the `.new` arity check. Returns 1 and fills
    [*pmin,*pmax] only when the arity is a fixed positional window we can
@@ -248,7 +263,8 @@ static int class_new_pos_arity(Compiler *c, int initm, int *pmin, int *pmax) {
   if (initm < 0) { *pmin = 0; *pmax = 0; return 1; }
   int def = c->scopes[initm].def_node;
   if (def < 0) return 0;
-  int pn = nt_ref(c->nt, def, "parameters");
+  int known, pn = def_param_list(c->nt, def, &known);
+  if (!known) return 0;
   if (pn < 0) { *pmin = 0; *pmax = 0; return 1; }
   /* Any rest / keyword / kwrest / forwarding param makes the count variable. */
   if (nt_ref(c->nt, pn, "rest") >= 0 || nt_ref(c->nt, pn, "keyword_rest") >= 0)
@@ -266,7 +282,7 @@ static int class_new_pos_arity(Compiler *c, int initm, int *pmin, int *pmax) {
 int class_new_arity_window(Compiler *c, int initm, int *pmin, int *pmax) {
   if (class_new_pos_arity(c, initm, pmin, pmax)) return 1;
   int def = c->scopes[initm].def_node;
-  int pn = def >= 0 ? nt_ref(c->nt, def, "parameters") : -1;
+  int known, pn = def >= 0 ? def_param_list(c->nt, def, &known) : -1;
   int rn = 0, on = 0, postn = 0;
   if (pn < 0) { *pmin = *pmax = 0; return 0; }
   nt_arr(c->nt, pn, "requireds", &rn);
@@ -653,6 +669,8 @@ static int emit_no_param_arity(Compiler *c, const int *argv, int argc, int alway
    does not take: written into pre after the arguments run; 0 where none
    is raised. */
 int emit_new_arity_check(Compiler *c, int id, int ci, int argc, const int *argv, Buf *pre) {
+  /* An undefined allocator raises before initialize checks its arguments. */
+  if (ci >= 0 && c->classes[ci].cext_extension && c->classes[ci].cext_allocator < 0) return 0;
   const NodeTable *nt = c->nt;
   MethodLookup iml = { .def_class = -1 };
   int initm = cplan_hook_target(c, id, ci, "initialize", &iml);
@@ -1595,13 +1613,7 @@ static int subtree_sees_block(const NodeTable *nt, int node, const char *bname) 
   NodeKind k = nt_kind(nt, node);
   switch (k) {
     case NK_NONE: case NK_DefNode: case NK_ClassNode: case NK_ModuleNode:
-    case NK_SingletonClassNode:
-    /* the kinds that had no enumerator while this arm read them as NK_NONE */
-    case NK_ArgumentsNode: case NK_BlockLocalVariableNode: case NK_CallOperatorWriteNode: case NK_EnsureNode:
-    case NK_FindPatternNode: case NK_ForwardingParameterNode: case NK_ImplicitNode: case NK_ImplicitRestNode:
-    case NK_ItLocalVariableReadNode: case NK_ItParametersNode: case NK_MatchWriteNode:
-    case NK_NoKeywordsParameterNode: case NK_ProgramNode: case NK_RequiredKeywordParameterNode:
-    case NK_UnsupportedNode: case NK_WhenNode: return 0;
+    case NK_SingletonClassNode: return 0;
     case NK_BlockArgumentNode: case NK_YieldNode: case NK_SuperNode:
     case NK_ForwardingSuperNode: case NK_ForwardingArgumentsNode: return 1;
     case NK_CallNode: {
@@ -2338,8 +2350,7 @@ static int exc_sub_new_arm_text(Compiler *c, int id, int ci, int argc, const cha
   else {
     buf_printf(b, "case %d: { %ssp_dyn_new_arity(%s, 1); const char *_m = ", ci, pre, argc_txt);
     if (argc != 0)
-      buf_printf(b, "%s.tag == SP_TAG_NIL ? (&(\"\\xff\")[1]) : sp_exc_msg_given("
-                    "sp_rbval_is_string(%s) ? sp_rbval_string_bytes(%s) : sp_poly_to_s(%s)); ", a0, a0, a0, a0);
+      buf_printf(b, "%s.tag == SP_TAG_NIL ? (&(\"\\xff\")[1]) : sp_exc_msg_of(%s); ", a0, a0);
     else buf_puts(b, "(&(\"\\xff\")[1]); ");
   }
   if (comp_inst_ivar_count(&c->classes[ci]) > 0)
@@ -3284,8 +3295,8 @@ void emit_class_value_new_kw(Compiler *c, int id, int recv, int boxed, Buf *b) {
   const unsigned char *only = poly_new_only_for(id);
   int argc; const int *argv = call_args(nt, id, &argc);
   int kt = ++g_tmp, rt2 = ++g_tmp;
-  /* (the value the switch is on, which an arm's object is built for) */
-  char kv[24]; snprintf(kv, sizeof kv, "_t%d", kt);
+  /* (the value the switch is on, as the class it holds: which an arm's object is built for, or its own `new` runs on) */
+  char kv[40]; snprintf(kv, sizeof kv, boxed ? "sp_unbox_class(_t%d)" : "_t%d", kt);
   buf_printf(b, "({ %s _t%d = ", boxed ? "sp_RbVal" : "sp_Class", kt); emit_expr(c, recv, b);
   buf_puts(b, "; ");
   int kw_hash;
@@ -4932,7 +4943,7 @@ static void emit_exc_new_no_init_body(Compiler *c, int id, int ci, int argc, con
     }
     else {
       buf_printf(b, "_t%d.tag == SP_TAG_NIL ? (&(\"\\xff\")[1])"
-                    " : sp_exc_msg_given(sp_poly_to_s(_t%d))", bm, bm);
+                    " : sp_exc_msg_of(_t%d)", bm, bm);
     }
   }
   else buf_puts(b, "(&(\"\\xff\")[1])");
@@ -5199,9 +5210,8 @@ static int emit_array_new_from_value(Compiler *c, int id, int arg, int nb_id, Bu
     int th = nb_id >= 0 ? hold_operand_pre(c, arg, at, 0, ++g_tmp, 1) : -1;
     if (nb_id >= 0) emit_array_new_blk_effect(c, nb_id);
     buf_printf(b, "sp_%sArray_dup(", ar.elem == TY_POLY ? "Poly" : array_kind(at));
-    if (an_ary_viewed(c, arg)) {
-      /* an Array subclass instance viewed as its Array is a pointer that
-         holds nil as NULL (`t = c ? T.new : nil`), which is no size */
+    if (ar.may_nil || an_ary_viewed(c, arg)) {
+      /* A missing slice or a nil Array subclass value reaches Array.new as NULL. */
       int t = ++g_tmp;
       buf_printf(b, "({ %s _t%d = ", c_type_name(at), t);
       if (th >= 0) buf_printf(b, "_t%d", th);
@@ -5314,7 +5324,9 @@ static int emit_hash_new_block_arg(Compiler *c, int id, int argc, Buf *b) {
       if (ak == NK_SplatNode || ak == NK_ForwardingArgumentsNode) return 0;
       if (ak != NK_KeywordHashNode) { if (pos == 0) arg0 = av[ai]; pos++; }
     }
-    if (pos > 0 && nt_kind(nt, blk) != NK_BlockArgumentNode) {
+    /* (an inlined method's `&b` is its caller's block: a literal, or none) */
+    int fwd = nt_kind(nt, blk) == NK_BlockArgumentNode ? resolve_forwarded_block(c, blk) : -1;
+    if (pos > 0 && (nt_kind(nt, blk) != NK_BlockArgumentNode || (fwd >= 0 && nt_kind(nt, fwd) == NK_BlockNode))) {
       int hcap = nt_ref(nt, id, "hash_capacity"), thw = -1;
       buf_puts(b, "({ ");
       for (int ai = 0; ai < an; ai++) {
@@ -5338,11 +5350,11 @@ static int emit_hash_new_block_arg(Compiler *c, int id, int argc, Buf *b) {
     }
     if (pos > 0 && nt_kind(nt, blk) == NK_BlockArgumentNode) {
       int hcap = nt_ref(nt, id, "hash_capacity");
-      int fwd = resolve_forwarded_block(c, blk);
       int ex = fwd == blk ? nt_ref(nt, blk, "expression") : -1;
       Buf pb, pp; memset(&pb, 0, sizeof pb); memset(&pp, 0, sizeof pp);
       Buf *sv_pre = g_pre; g_pre = &pp;
       int ex_ok = fwd == blk && ex >= 0 && emit_block_arg_proc(c, ex, &pb);
+      if (fwd < 0) { buf_puts(&pb, "NULL"); ex_ok = 1; }
       g_pre = sv_pre;
       if (ex_ok) {
         int tp = ++g_tmp, tv = ++g_tmp, thw = -1;
@@ -5455,18 +5467,16 @@ static int emit_socket_constructor(Compiler *c, const char *cn, int argc, const 
      TCPSocket.new(host, port), which connect_timeout: bounds. The handle
      IS an sp_File with a socket-kind mode label (#2922). */
   if (sp_streq(cn, "TCPServer") && argc >= 1) {
-    buf_puts(b, "sp_sock_tcp_server(");
-    if (argc >= 2) { emit_native_value_arg(c, "string?", argv[0], b); buf_puts(b, ", "); emit_sock_port_arg(c, argv[1], b); }
-    else { buf_puts(b, "NULL, "); emit_sock_port_arg(c, argv[0], b); }
-    buf_puts(b, ")");
+    int th, tp;
+    buf_puts(b, "({ "); emit_sock_host_port(c, argc >= 2 ? argv[0] : -1, argv[argc >= 2], "_tcp", &th, &tp, b);
+    buf_printf(b, "sp_sock_tcp_server(_t%d, _t%d); })", th, tp);
     return 1;
   }
   if (sp_streq(cn, "TCPSocket") && argc >= 2) {
-    if (emit_tcp_connect_timeout(c, argc, argv, b)) return 1;
-    buf_puts(b, "sp_sock_tcp_client(");
-    emit_str_expr(c, argv[0], b); buf_puts(b, ", ");
-    emit_sock_port_arg(c, argv[1], b);
-    buf_puts(b, ")");
+    if (emit_tcp_connect_from(c, argc, argv, b)) return 1;
+    int th, tp;
+    buf_puts(b, "({ "); emit_sock_host_port(c, argv[0], argv[1], "_tcp", &th, &tp, b);
+    buf_printf(b, "sp_sock_tcp_client(_t%d, _t%d); })", th, tp);
     return 1;
   }
   /* UDPSocket.new / UDPSocket.new(Socket::AF_INET6) */
@@ -5718,11 +5728,10 @@ static void emit_regexp_args(Compiler *c, int argc, const int *argv, int kwv, in
                       "_t%d = sp_re_unfrozen(re_compile(sp_re_source(_t%d), (int64_t)sp_re_source_len(_t%d), sp_re_raw_flags(_t%d))); }\n",
                tv, tv, ts, tv, tp, ts, ts, ts);
     emit_indent(g_pre, g_indent);
-    buf_printf(g_pre, "else { const char *_t%d = sp_poly_arg_str_chk(_t%d); "
-                      "_t%d = sp_re_unfrozen(re_compile(_t%d, (int64_t)(_t%d ? sp_str_byte_len(_t%d) : 0), ",
-               ts, tv, tp, ts, ts, ts);
-    if (to >= 0) buf_printf(g_pre, "sp_re_opts_from_poly(_t%d))); }\n", to);
-    else buf_puts(g_pre, "0)); }\n");
+    buf_printf(g_pre, "else { const char *_t%d = sp_poly_arg_str_chk(_t%d); _t%d = sp_re_new_string(_t%d, ",
+               ts, tv, tp, ts);
+    if (to >= 0) buf_printf(g_pre, "sp_re_opts_from_poly(_t%d)); }\n", to);
+    else buf_puts(g_pre, "0); }\n");
     free(bv.p);
     buf_printf(b, "_t%d", tp);
     return;
@@ -5749,8 +5758,8 @@ static void emit_regexp_args(Compiler *c, int argc, const int *argv, int kwv, in
     emit_regexp_new_kw(c, kw);
   }
   emit_indent(g_pre, g_indent);
-  buf_printf(g_pre, "mrb_regexp_pattern *_t%d = sp_re_unfrozen(re_compile(_t%d, (int64_t)(_t%d ? sp_str_byte_len(_t%d) : 0), %s));\n",
-             tp, ts, ts, ts, flagbuf.p ? flagbuf.p : "0");
+  buf_printf(g_pre, "mrb_regexp_pattern *_t%d = sp_re_new_string(_t%d, %s);\n",
+             tp, ts, flagbuf.p ? flagbuf.p : "0");
   free(flagbuf.p);
   buf_printf(b, "_t%d", tp);
 }
@@ -6211,7 +6220,7 @@ static void emit_message_exception_new(Compiler *c, const char *cn, int argc, co
       /* nil is not a message: it falls back to the class name like the
          no-argument form, while an empty string stays empty (#3812) */
       buf_printf(b, "_t%d.tag == SP_TAG_NIL ? (&(\"\\xff\")[1])"
-                    " : sp_exc_msg_given(sp_poly_to_s(_t%d))", bm, bm);
+                    " : sp_exc_msg_of(_t%d)", bm, bm);
     }
   }
   else buf_puts(b, "(&(\"\\xff\")[1])");
@@ -6532,6 +6541,13 @@ static int emit_hash_new(Compiler *c, int id, int argc, const int *argv, Buf *b)
    a local holding that class use the same allocation/default decision. */
 static void emit_object_constructor(Compiler *c, int id, int ci, CtorPlan cp, const char *rcls,
                                     int argc, const int *argv, Buf *b) {
+  if (c->classes[ci].cext_extension && c->classes[ci].cext_allocator < 0) {
+    int mark = g_argov.n;
+    emit_args_run(c, argv, argc);
+    emit_obj_alloc_expr(c, ci, rcls, b);
+    view_unbind(mark);
+    return;
+  }
   if (ctor_run_allocates(c, id, cp.run) || ctor_needs_self_defaults_argv(c, cp.initm, argv, argc)) {
     emit_ctor_alloc_init(c, ci, cp.initm, nt_ref(c->nt, id, "arguments"), id, rcls, b);
     return;
@@ -6748,15 +6764,18 @@ static void emit_missing_constructor(Compiler *c, int id, int recv, const char *
                module ? "module" : "class", cn, ndflt);
     view_unbind(vmark);
   }
-  else if (!cn || (nt_kind(nt, recv) == NK_ConstantPathNode && nt_ref(nt, recv, "parent") >= 0)) {
+  else if (!cn || (nt_kind(nt, recv) == NK_ConstantPathNode && nt_ref(nt, recv, "parent") >= 0) ||
+           (nt_kind(nt, recv) == NK_ConstantReadNode && const_read_raises(c, recv))) {
     /* As for a missing rescue operand, name the first unresolved part,
-       even when the leaf is also a top-level class (#10577). */
+       even when the leaf is also a top-level class (#10577). A name alone
+       is looked up where it is written: `Holder::Nope` inside Holder. */
     buf_puts(b, "((void)(");
     emit_const_lookup_failure(c, recv, b);
     buf_printf(b, "), %s)", ndflt);
   }
-  /* (NameError#receiver: Object, the scope a top-level name is looked up in) */
-  else buf_printf(b, "(sp_exc_stage_recv(sp_box_class((sp_Class){%d, NULL})), sp_raise_cls(\"NameError\", \"uninitialized constant %s\"), %s)",
+  /* (NameError#receiver: Object, the scope a top-level name is looked up in. The raise leads the text: a typed slot
+     the value goes into knows it by that, emit_unresolved_text_into) */
+  else buf_printf(b, "(sp_raise_cls(\"NameError\", (sp_exc_stage_recv(sp_box_class((sp_Class){%d, NULL})), \"uninitialized constant %s\")), %s)",
                   builtin_class_id("Object"), cn, ndflt);
 }
 
@@ -6897,7 +6916,7 @@ int emit_class_new_call(Compiler *c, int id, Buf *b) {
     return 1;
   }
   /* Hash[] with no arguments constructs an empty hash. */
-  if (recv >= 0 && sp_streq(name, "[]") && argc == 0 &&
+  if (recv >= 0 && is_aref_name(name) && argc == 0 &&
       nt_kind(nt, recv) == NK_ConstantReadNode &&
       nt_name_is(nt, recv, SYM_HASH_CLS)) {
     buf_puts(b, "sp_StrPolyHash_new()");

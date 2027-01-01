@@ -48,7 +48,8 @@ typedef enum {
   CT_CLASS,      /* the class `cls` the evaluation made (CtEnv.cls) */
   CT_CODE,       /* a value the run does not know, which hidden local `tmp` holds (CT_FX_CODE) */
   CT_PLACE,      /* `caller_locations(1, 1).first` in the frame call `node` runs, read only for a text's file and line */
-  CT_METHOD,     /* `instance_method(name)` of self, name one the run knows: the write that keeps it names it (CtFx.foldv) */
+  CT_METHOD,     /* an object the write that keeps it makes: `instance_method(name)` of self, name one the run knows, which the
+                    write names (CtFx.foldv), or a lambda or a proc written there */
   CT_BLOCK       /* a macro's `&block` parameter: the block literal `node` the
                     class body's call passes (stale: no evaluation reads it;
                     a `&` argument of a statement left as written passes it) */
@@ -68,6 +69,9 @@ typedef struct { CtKind k; Mv mv; int node; int cls; int stale, shared, inner; i
 /* a class `Class.new(parent)` made: `parent` is the constant node; `name`
    is NULL until a const_set names it */
 typedef struct { int parent; char *name; } CtClass;
+
+/* a class or module a constant names, as the host knows it: cls the program's, or -1 and a builtin's name; mod: a module */
+typedef struct { int cls; const char *name; int mod; } CtNamed;
 
 typedef enum {
   CT_FX_CLASS_NEW,   /* cls: a class made, with its parent */
@@ -104,7 +108,7 @@ typedef struct {
   int vcode;   /* a macro's const_set whose value the run does not know: the value's node + 1 (0: val holds it) */
   /* ...and in that code, the name argument of each send on self the run
      knows (fold[i], a node of the macro's body), spelled foldv[i]; or the
-     name instance_method takes in a local's write (val CT_METHOD) */
+     name instance_method takes in a local's write (val CT_METHOD, or a CT_FX_CODE in a loop's block) */
   int *fold; char **foldv; int nfold;
   char **attrs; int nattrs;
   CtVal recv, key, val;
@@ -114,6 +118,11 @@ typedef struct {
   /* a define_method, or a statement left as written, in the blocks of `loops` loops: the locals there */
   CtRound *round; int nround, loops;
   int looped;   /* it ran in a loop, of this frame or of one that called it (CtEnv.more) */
+  int in_def;           /* CT_FX_CODE: a parameter's default, code of the frame's def */
+  int passed;           /* a define_method the class's own one hands on by a super: 1, its block the class body's, which reads no local
+                           of a frame; 2, one of the frame (whose call of the class's own is site) */
+  char *on;             /* a define_method on another class (sg 2), `Gen.define_method(name) { }`: its name in full, or NULL */
+  int under;            /* CT_FX_ATTR: the condition's node + 1 it is made under, negated for an unless; 0 for none */
 } CtFx;
 
 /* a core method the evaluation ran: on an instance of `cls`, or (a class
@@ -122,9 +131,11 @@ typedef struct { const char *cls; const char *meth; } CtRan;
 /* a name the evaluator took a call on self to reach what the record says,
    with how many effects had run before it did */
 typedef struct { char *name; int after; } CtRelied;
+enum { CT_SUPER_CORE = -2 };   /* (CtEnv.self_super) */
 /* a macro frame: the def whose body ran for call `call` of frame parent's
    (-1: the first), its locals as the body left them */
-typedef struct { int def, call, parent; CtLocal *loc; int nloc; int blk; } CtFrame;   /* blk: the block literal the call passes, or -1 */
+typedef struct { int def, call, parent; CtLocal *loc; int nloc; int blk, blk_call; } CtFrame;   /* blk: the block literal the call passes, or -1; blk_call: that call in its frame, the parent, where the block is
+                                               the parent's own code, else -1 */
 
 typedef struct {
   CtLocal loc[64]; int nloc;
@@ -141,9 +152,22 @@ typedef struct {
   int (*self_core)(void *host, const char *meth);
   /* does self answer respond_to?(meth) before the call: 1, 0, or -1 where that is not known */
   int (*self_responds)(void *host, const char *meth);
+  /* ...and method_defined?(meth), of its instances, in the same way */
+  int (*self_method_defined)(void *host, const char *meth);
   /* the def a call of meth on self finds when it is a macro the frame may
      run (one of the program's), or -1 */
   int (*self_macro)(void *host, const char *meth);
+  /* what a super in macro `def`, a method of self's, reaches: a def of the program's, Module's own method of the
+     name (CT_SUPER_CORE), or -1 where that is not known */
+  int (*self_super)(void *host, int def);
+  /* the class or module constant read `node` names at the call, which nothing changes before it: 0 for another */
+  int (*self_class)(void *host, int node, CtNamed *out);
+  /* is a class b or below it: 1, 0, or -1 where that is not known */
+  int (*self_class_below)(void *host, const CtNamed *a, const CtNamed *b);
+  /* does class or module a answer meth by Module's own method, no singleton method of the program's? */
+  int (*self_class_plain)(void *host, const CtNamed *a, const char *meth);
+  /* a node that reads the class self is, or -1 */
+  int (*self_read)(void *host);
   /* macro mode: the value of constant read `node` (a read in the macro's
      def, or in a constant's value this resolves in turn), when the host
      knows it as one object nothing changes before the call: its one final
@@ -151,6 +175,9 @@ typedef struct {
      method's answer on such a constant (`RESERVED_PARAMETERS_COMPAT.keys`,
      `%w[a b].freeze`). 0 leaves the read a name (CT_CONST). */
   int (*self_const)(void *host, int node, Mv *out);
+  /* macro mode: is constant read `node` the core class or module of its name (`Symbol`), and no constant of the
+     program's? eqq: and has it the core Module#===, no singleton method of its own? */
+  int (*self_core_class)(void *host, int node, int eqq);
   /* macro mode: may statement or code `stmt`, run as written, reach a send
      of a computed name, which may run any method of the program's: one that
      changes any object the run holds (ct_residual_opaque) */
@@ -177,6 +204,7 @@ typedef struct {
      set when more than CT_IVAR_LOST_MAX were) */
   CtVal *lost; int nlost, clost, ivar_lost;
   /* a `return` ran in the frame running (returning), with this value */
+  int give_blk;   /* the block literal + 1 the macro run next takes, a macro's own code; 0 for the one its call passes */
   CtVal ret; int returning;
   /* macro mode: the `raise` statement the run reached (its node + 1; 0:
      none). It is left as written, the last thing the call runs in any frame.
@@ -229,6 +257,8 @@ int ct_eval(const NodeTable *nt, CtEnv *e, int node, CtVal *out);
 /* run statements node `stmts` (a StatementsNode, or -1 for none), 1 when
    every statement was followed */
 int ct_exec(const NodeTable *nt, CtEnv *e, int stmts);
+/* May effect f of a run, a statement left as written, define a method? */
+int ct_fx_may_define(const NodeTable *nt, CtEnv *e, const CtFx *f);
 /* bind local `name` (the block's parameters); 0 when the table is full */
 int ct_env_set(CtEnv *e, const char *name, CtVal v);
 /* local `name` of macro frame `frame`, as its body left it; NULL when it
@@ -237,7 +267,7 @@ const CtLocal *ct_frame_local(const CtEnv *e, int frame, const char *name);
 /* macro mode: run class-body call `call` of a macro on self in a frame of
    its own, the def self_macro names with its parameters bound to the call's
    values; 1 when every statement was followed or left as written */
-int ct_macro_call(const NodeTable *nt, CtEnv *e, int call);
+int ct_macro_call(const NodeTable *nt, CtEnv *e, int call, CtVal *value);
 /* macro mode: self's instance variable `name` holds v before the call
    (an MV_UNDEF value: not known) */
 void ct_env_ivar_set(CtEnv *e, const char *name, CtVal v);
@@ -259,6 +289,7 @@ int ct_env_drop_past_raise(CtEnv *e);
 
 /* is nm a method that reads its receiver and changes nothing of it */
 int ct_readonly_call(const char *nm);
+int ct_run_value(const NodeTable *nt, int node);   /* an expression only the run time answers, of nothing of the frame's or self's */
 int ct_scalar_call(const char *nm);
 
 #endif
