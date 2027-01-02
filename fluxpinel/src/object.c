@@ -1155,6 +1155,7 @@ static int fx_check_respond_to(sp_RbVal v, const char *meth) {
   return sp_poly_truthy(fx_invoke(rt, v, fx_respond_to_two_args(rt) ? 2 : 1, args)) && L.ctl == FX_CTL_NONE;
 }
 
+static int fx_is_numeric_obj(sp_RbVal r);
 /* rb_check_funcall: the call of meth when v has it, by the respond_to? of the
    program, by the method, private too, or by its method_missing. Answers 0
    when v does not have it. A jump out of the methods is in L.ctl. */
@@ -1162,7 +1163,8 @@ static int fx_check_funcall(sp_RbVal v, const char *meth, int argc, sp_RbVal *ar
   SP_GC_ROOT_RBVAL(v);
   FxMethod *rt = fx_find_hook(v, "respond_to?");
   if (!fx_check_respond_to(v, meth)) return 0;
-  if (fx_find_hook(v, meth) || fx_env_responds(v, meth)) {
+  if (fx_find_hook(v, meth) || fx_env_responds(v, meth) ||
+      (!strcmp(meth, "coerce") && fx_is_numeric_obj(v) && !fx_undef_hides(v, sp_sym_intern(meth)))) {
     *out = fx_send(v, meth, argc, argv);
     return 1;
   }
@@ -3477,7 +3479,8 @@ static void fx_arysub_init(sp_RbVal v, int argc, sp_RbVal *argv, const FxBlock *
   for (sp_int i = 0; i < n; i++) sp_PolyArray_push(&s->a, sp_poly_arr_get(plain, i));
 }
 
-/* The entries and the default of the Hash from into the instance to. */
+/* The entries and the default of the Hash from into the instance to; one with no entries yet takes them as stored,
+   with no hash of a key computed again. */
 static void fx_hashsub_fill(sp_RbVal to, sp_RbVal from) {
   SP_GC_ROOT_RBVAL(to);
   SP_GC_ROOT_RBVAL(from);
@@ -3488,7 +3491,20 @@ static void fx_hashsub_fill(sp_RbVal to, sp_RbVal from) {
   h->dproc = o->dproc;
   h->dproc_self = o->dproc_self;
   h->ident = o->ident;
-  for (sp_int i = 0; i < SP_HLEN(o); i++) sp_PolyPolyHash_set(h, o->keys[o->order[i]], o->vals[o->order[i]]);
+  if (h->len) {
+    for (sp_int i = 0; i < SP_HLEN(o); i++) sp_PolyPolyHash_set(h, o->keys[o->order[i]], o->vals[o->order[i]]);
+    return;
+  }
+  while (h->cap < sp_hash_cap_for(SP_HLEN(o))) sp_PolyPolyHash_grow(h);
+  for (sp_int i = 0; i < SP_HLEN(o); i++) {
+    sp_int from_i = o->order[i], at = (sp_int)(o->hs[from_i] & h->mask);
+    while (h->occ[at]) at = (at + 1) & h->mask;
+    h->keys[at] = o->keys[from_i];
+    h->vals[at] = o->vals[from_i];
+    h->hs[at] = o->hs[from_i];
+    h->occ[at] = TRUE;
+    SP_HORD_APPEND(h, at, at);
+  }
 }
 
 /* Hash#initialize on an instance: the default of Hash.new with the same
@@ -3747,15 +3763,64 @@ static __attribute__((noreturn)) void fx_raise_frozen(sp_RbVal self) {
   sp_raise_cls("FrozenError", msg);
 }
 
+#ifdef FX_KERNEL_IVARS
+/* Writes v to the field of the ivar of an object of the kernel, as the
+   compiled code does: the store, then the write barrier. 1 for a write,
+   0 for a field with no write. A value that does not fit the C type of
+   the field raises TypeError, with no conversion. The fields with no
+   write:
+   - an Array, a Hash, and each other kind that tools/ivar_gen.rb has no
+     write for
+   - an object of a class with subclasses in use (obj 2), and an Array of
+     objects (obj 3)
+   - in a class that keeps the order of the first writes (ranked), an
+     ivar that the object has not set: the table has no way to the order
+   nil does not fit a field that is a pointer. The compiled code calls a
+   method on a pointer that it holds as never nil with no test, and the
+   table does not tell which pointer that is. */
+static int fx_kernel_ivar_put(const sp_insp_cls *d, sp_RbVal self, sp_sym name, sp_RbVal v) {
+  char *o = (char *)self.v.p;
+  const char *nm = sp_sym_to_s(name);
+  for (int i = 0; i < d->niv; i++) {
+    const sp_insp_iv *f = &d->ivs[i];
+    if (strcmp(sp_insp_pool + f->name, nm)) continue;
+    if (sp_gc_is_frozen(o)) fx_raise_frozen(self);
+    if (d->ranked) {
+      int ix[d->niv], set = 0;
+      const int n = d->order(o, ix);
+      for (int k = 0; k < n; k++) set |= ix[k] == i;
+      if (!set) return 0;
+    }
+    void *s = o + f->off;
+    int put;
+    if (f->obj == 1) {
+      put = v.tag == SP_TAG_OBJ && v.v.p && (int)v.cls_id == f->arg;
+      if (put) *(void **)s = v.v.p;
+    } else if (f->obj) {
+      put = -1;
+    } else {
+      put = fx_iv_put[f->arg](s, f->nb >= 0 ? (uint8_t *)(o + f->nb) : NULL, v);
+    }
+    if (put < 0) return 0;
+    if (!put)
+      sp_raise_cls("TypeError", sp_sprintf("%s of a native %s takes no %s", nm, sp_poly_class_name(self),
+                                           v.tag == SP_TAG_NIL ? "nil" : sp_poly_class_name(v)));
+    if (f->set == SP_INSP_SET_FLAG) *(sp_bool *)(o + f->setoff) = 1;
+    sp_gc_wb_stored(o);
+    return 1;
+  }
+  return 0;
+}
+#endif
+
 static void fx_ivar_set(sp_RbVal self, sp_sym name, sp_RbVal v) {
   SP_GC_ROOT_RBVAL(self);
   SP_GC_ROOT_RBVAL(v);
   /* An object of the kernel keeps an ivar that the kernel names in a
-     field of a C type. The walker has no conversion to that type, so a
-     method that the walker runs on such an object does not write such an
-     ivar. An ivar with no field goes to the table of the object. A class
-     with an inspect of its own has no row, so the walker does not know
-     its fields. */
+     field of a C type. The walker writes the field when the value fits
+     that type (fx_kernel_ivar_put). An ivar with no field goes to the
+     table of the object. A class with an inspect of its own has no row,
+     so the walker does not know its fields. */
 #ifdef FX_KERNEL
   if (self.tag == SP_TAG_OBJ && fx_kernel_cls(self.cls_id)) {
 #ifdef FX_KERNEL_IVARS
@@ -3764,6 +3829,7 @@ static void fx_ivar_set(sp_RbVal self, sp_sym name, sp_RbVal v) {
       sp_bivar_set(self, name, v);
       return;
     }
+    if (d && fx_kernel_ivar_put(d, self, name, v)) return;
 #endif
     sp_raise_cls("NotImplementedError",
                  sp_sprintf("the interpreter does not write %s of a native %s", sp_sym_to_s(name),
@@ -4896,7 +4962,7 @@ static const char *const fx_numeric_names[] = {
   "zero?", "nonzero?", "positive?", "negative?", "integer?", "real?", "real", "imaginary", "imag", "finite?", "infinite?",
   "-@", "+@", "abs", "magnitude", "abs2", "to_int", "conj", "conjugate", "rect", "rectangular", "polar", "arg", "angle",
   "phase", "div", "%", "modulo", "divmod", "remainder", "numerator", "denominator", "fdiv", "quo", "floor", "ceil",
-  "round", "truncate", "step", NULL };
+  "round", "truncate", "step", "coerce", "eql?", "dup", "clone", NULL };
 
 /* The Float or the Rational that r converts to, as rb_Float and
    rb_convert_type raise. */
@@ -4938,6 +5004,37 @@ static int fx_numeric_core(sp_RbVal r, const char *name, int argc, sp_RbVal *arg
                : two ? fx_numeric_to(r, "to_r", "Rational") : fx_send(r, "to_r", 0, NULL);
     SP_GC_ROOT_RBVAL(x);
     *out = two ? fx_call1(x, "/", argv[0]) : fx_send(x, name, 0, NULL);
+    return 1;
+  }
+  /* a Numeric is a value: a copy is itself */
+  if (!strcmp(name, "dup") || !strcmp(name, "clone")) {
+    const int kw = argc == 1 && name[0] == 'c' && fx_is_hash(argv[0]) && argv[0].v.p == L.kwhash;
+    if (argc != kw) fx_arity_error(argc, 0, 0, 0);
+    sp_RbVal fz = kw ? fx_clone_kwargs(argv[0]) : sp_box_nil();
+    if (fz.tag == SP_TAG_BOOL && !fz.v.i) sp_raise_cls("ArgumentError", sp_sprintf("can't unfreeze %s", fx_class_of(r)->name));
+    *out = r;
+    return 1;
+  }
+  if (!strcmp(name, "coerce") || !strcmp(name, "eql?")) {
+    if (argc != 1) fx_arity_error(argc, 1, 0, 0);
+    const int same = fx_class_of(argv[0]) == fx_class_of(r);
+    if (name[0] == 'e') {
+      *out = sp_box_bool(fx_is_fx_object(argv[0]) && sp_poly_truthy(fx_call1(r, "==", argv[0])));
+      return 1;
+    }
+    /* two values of one class as they are, and any others as two Floats */
+    sp_RbVal x = argv[0], y = r;
+    SP_GC_ROOT_RBVAL(x);
+    SP_GC_ROOT_RBVAL(y);
+    if (!same) {
+      y = fx_send(sp_box_nil(), "Float", 1, &y);
+      x = fx_send(sp_box_nil(), "Float", 1, &x);
+    }
+    sp_PolyArray *a = sp_PolyArray_new();
+    SP_GC_ROOT(a);
+    sp_PolyArray_push(a, x);
+    sp_PolyArray_push(a, y);
+    *out = sp_box_poly_array(a);
     return 1;
   }
   int want = !strcmp(name, "div") || !strcmp(name, "%") || !strcmp(name, "modulo") || !strcmp(name, "divmod") || !strcmp(name, "remainder");

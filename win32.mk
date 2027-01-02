@@ -114,7 +114,7 @@ TEST_SKIP += packages/etc/test/etc_sysconf.rb
 TEST_SKIP += test/file_expand_path_user.rb
 # Process.daemon and a real fork are unavailable on native Windows.
 TEST_SKIP += test/process_daemon.rb test/fork_hook.rb test/module_fn_marshal_daemon_encoding.rb
-TEST_SKIP += test/io_fcntl_lock_wait_trap.rb
+TEST_SKIP += test/io_fcntl_lock_wait_trap.rb test/io_wbuf_fin_nonblock.rb
 # fcntl and ioctl are POSIX's
 TEST_SKIP += test/io_advise_fcntl_arguments.rb test/io_descriptor_splat.rb
 # no pty package (PLATFORM_NO_PKG_OBJS above)
@@ -122,6 +122,8 @@ TEST_SKIP += $(wildcard packages/pty/test/*.rb)
 # no getifaddrs: Socket.ip_address_list raises ENOSYS; a struct linger is two
 # u_shorts, which Socket::Option.linger's packed data and inspect read as ints
 TEST_SKIP += test/socket_ip_address_list.rb test/socket_option_values.rb
+# setrlimit succeeds and sets no limit
+TEST_SKIP += test/io_close_at_descriptor_limit.rb
 # no job control: SIGSTOP ends a child, so no wait sees one stopped
 TEST_SKIP += test/process_wait_wuntraced.rb test/process_wait_flags_thread.rb
 # FIFOs (File.mkfifo)

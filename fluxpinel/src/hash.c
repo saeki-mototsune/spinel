@@ -64,11 +64,25 @@ static sp_RbVal fx_r2k_flag(sp_RbVal v) {
   return v;
 }
 
-/* A plain copy of h with the flag (the keywords of a call). */
+/* A copy of the keywords v of a call, of the class of v, without the flag. */
+static sp_RbVal fx_keywords_copy(sp_RbVal v) {
+  return fx_hashsub_of(v) ? fx_bsub_copy(v, 0) : fx_hash_box(fx_hash_dup(sp_poly_as_poly_poly_hash(v)));
+}
+
+/* The same copy with the flag. */
 static sp_RbVal fx_r2k_flag_copy(sp_PolyPolyHash *h) {
-  sp_PolyPolyHash *o = fx_hash_dup(h);
-  SP_GC_ROOT(o);
-  return fx_r2k_flag(fx_hash_box(o));
+  return fx_r2k_flag(fx_keywords_copy(fx_hash_box(h)));
+}
+
+static int fx_proc_arity(const FxBlock *b);
+
+/* TypeError for a lambda p that does not take the two arguments of a default Proc. */
+static void fx_default_proc_check(sp_RbVal p) {
+  const FxBlock *b = &((const FxProc *)p.v.p)->b;
+  if (!b->lambda) return;
+  int n = fx_proc_arity(b);
+  if (n != 2 && (n >= 0 || n < -3))
+    sp_raise_cls("TypeError", sp_sprintf("default_proc takes two arguments (2 for %d)", n < 0 ? -n - 1 : n));
 }
 
 /* Hash.new, Hash.new(default) and Hash.new { |h, k| }. */
@@ -136,6 +150,7 @@ static int fx_hash_class(sp_RbVal r, const char *name, int argc, sp_RbVal *argv,
     sp_gc_wb(h);
     h->dproc = fx_hash_dproc;
     h->dproc_self = p.v.p;
+    fx_default_proc_check(p);
   }
   *out = fx_hash_box(h);
   return 1;
@@ -238,7 +253,7 @@ static sp_bool fx_value_eql(sp_RbVal x, sp_RbVal y) {
     sp_sym eq = sp_sym_intern("eql?");
     const FxClass *xk = fx_lookup_class(x);
     /* (a class that undefines eql? sends it too: NoMethodError, or its method_missing) */
-    if (fx_find_method(xk, eq) || fx_undef_in(xk, eq, 0)) return sp_poly_truthy(fx_send(x, "eql?", 1, &y)) ? TRUE : FALSE;
+    if (fx_find_method(xk, eq) || fx_undef_in(xk, eq, 0) || fx_is_numeric_obj(x)) return sp_poly_truthy(fx_send(x, "eql?", 1, &y)) ? TRUE : FALSE;
   }
   int ax = x.tag == SP_TAG_OBJ && x.v.p && sp_poly_is_array_kind(x.cls_id);
   int ay = y.tag == SP_TAG_OBJ && y.v.p && sp_poly_is_array_kind(y.cls_id);
@@ -574,6 +589,7 @@ static int fx_hash_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, 
     if (p.tag != SP_TAG_NIL && !fx_is_proc(p))
       sp_raise_cls("TypeError", sp_sprintf("wrong default_proc type %s (expected Proc)", sp_poly_class_name(p)));
     sp_PolyPolyHash *m = fx_hash_mut(r, name);
+    if (p.tag != SP_TAG_NIL) fx_default_proc_check(p);
     sp_gc_wb(m);
     m->dproc = p.tag == SP_TAG_NIL ? NULL : fx_hash_dproc;
     m->dproc_self = p.tag == SP_TAG_NIL ? NULL : p.v.p;
@@ -982,7 +998,7 @@ static sp_bool fx_hook_eql(int cls_id, void *a, void *b) {
     return other.tag != SP_TAG_NIL && fx_is_ostruct(other) &&
            sp_OpenStruct_eql((sp_OpenStruct *)held.v.p, (sp_OpenStruct *)other.v.p);
   }
-  if (!m && fx_record_of(fx_class_of(x))) return sp_poly_truthy(fx_send(x, "eql?", 1, &y)) ? TRUE : FALSE;
+  if (!m && (fx_record_of(fx_class_of(x)) || fx_is_numeric_obj(x))) return sp_poly_truthy(fx_send(x, "eql?", 1, &y)) ? TRUE : FALSE;
   if (!m) return FALSE;
   return sp_poly_truthy(fx_invoke(m, x, 1, &y)) ? TRUE : FALSE;
 }

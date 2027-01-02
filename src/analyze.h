@@ -81,6 +81,8 @@ int poly_recv_cls_method_owns(Compiler *c, int call, const char *name);
    class's instance), which no class it lists stands for? 1 also when the
    walk cannot bound it. */
 int poly_recv_builtin(Compiler *c, int call);
+/* As poly_recv_builtin, but 0 where the analysis does not bound the receiver */
+int poly_recv_known_builtin(Compiler *c, int call);
 /* The same walk for a value no call takes as its receiver (an argument of
    `p`): the classes node v, or with elems one of its elements, can be an
    instance of, marked in set (c->nclasses entries); 0 when it cannot bound
@@ -233,6 +235,7 @@ int prog_node_in_dropped_file(Compiler *c, int node);
 int prog_is_top_scope(const Compiler *c, const Scope *s);
 int an_own_dsm_on_main(Compiler *c);   /* a define_singleton_method of the program's own that answers on main (analyze_scope.c) */
 int an_dsm_call_runs_own_on_main(Compiler *c, int id);   /* a top-level define_singleton_method call that runs it */
+int an_dsm_call_runs_own(Compiler *c, int id);   /* ...or the program's own on a class or module (analyze_scope.c) */
 int prog_is_root(const Compiler *c, int id);
 int prog_is_root_stmts(const Compiler *c, int st);
 int prog_root_stmts(const Compiler *c, int i);
@@ -923,6 +926,8 @@ int elab_vis_word_on_chain(Compiler *c, int cls, int sg, const char *name, int i
    short by a raise, in no body), so that the record's answer at a point is
    the visibility there? */
 int elab_method_vis_words_sure(Compiler *c, const char *name);
+/* ...and of cls's own history of instance method `name` alone */
+int elab_history_words_sure(Compiler *c, int cls, const char *name);
 /* ...does a visibility word of `name` stand under a condition the run decides, with a write that keeps the name's
    visibility cell (lr_vis_cellable), so that a call and a reader read that cell? The name's one def is versioned for
    it alone: a face entry over the def, whose arm tests the cell. Of the instance side's histories: a class method's
@@ -1562,6 +1567,9 @@ int elab_main_object_one_entry(Compiler *c, const char *name);
    calls, which the arm reads of the version's visibility cell. Asked once
    per version (LrDef.arm_vis). */
 int elab_version_vis(Compiler *c, const ElabVersion *ev);
+/* The initial visibility of an inherited method before a conditional
+   override, or -1 without a proven initial visibility word. */
+int elab_initial_word_vis(Compiler *c, const ElabVersion *ev);
 /* Does another version, an undef or a removal end the version of cls's method `name` that node makes? *end is its point. */
 int elab_version_end(Compiler *c, int cls, const char *name, int sg, int node, LoadPoint *end);
 /* The visibility method `name` (a class method when sg) has for call id on class cls by a word of a subclass
@@ -2342,6 +2350,7 @@ void infer_subtree(Compiler *c, int id);
 TyKind ie_block_break_next_ty(Compiler *c, int node);
 TyKind then_block_value_ty(Compiler *c, int body, TyKind tail);
 TyKind hash_merge_block_value_ty(Compiler *c, int id);
+int miss_block_gives_no_value(Compiler *c, int blk);   /* does fetch's literal block only raise, exit or return */
 /* The value type of every `next` that leaves the block whose body is `node`.
    Only `next`: a `break` leaves the ITERATOR, so its value is the iterator
    call's, not the block's. The analysis joins this with the block's tail to
@@ -2354,7 +2363,7 @@ TyKind block_next_value_ntype(const Compiler *c, int node);
    container handed to `next` included. */
 TyKind block_value_join_ty(Compiler *c, int body, TyKind tail);
 /* A fold's Array or Hash accumulator beside a `next` value of another kind */
-int fold_container_next_other_kind(Compiler *c, int body, TyKind acc);
+int fold_next_other_kind(Compiler *c, int body, TyKind acc);
 int block_leaving_jump(Compiler *c, int blk);
 int block_next_value_nullable(Compiler *c, int blk);
 /* The slots a block reads under an iteration arm, resolved through the
@@ -2598,6 +2607,7 @@ int an_program_names_path_exc(Compiler *c);   /* the program names LoadError, Sy
 int an_program_makes_bsearch_enum(Compiler *c);   /* Array#bsearch without a block, anywhere */
 int an_program_makes_collector_enum(Compiler *c);   /* a blockless, argless map, select, index, ... anywhere */
 const char *enum_walk_name(Compiler *c, int id, int recv, const char *name);
+int an_program_reads_enum_block_shape(Compiler *c);
 int an_each_collector_arm(Compiler *c, int id);   /* an `each { }` a collector's Enumerator takes as a proc */
 int an_enum_each_source(Compiler *c, int recv);   /* the Enumerator an `each { }` on recv walks, or -1 */
 int an_block_in_collector_arm(Compiler *c, int id); /* its block also runs as a proc beside the inline walk */
@@ -2871,6 +2881,32 @@ int std_stream_io_frozen(Compiler *c);   /* the program calls freeze on an IO */
 int strh_call_op(Compiler *c, int call, TyKind rt);
 int strh_var_read(const NodeTable *nt, int n);   /* a variable's read, whatever its kind of variable */
 int oa_args_plain(const NodeTable *nt, int id);
+
+/* Pure Layer 1 queries (analyze_util.c): class-method receiving class,
+   builtin display reopening, scope shadowing, and null-nil node check. */
+enum { CM_SELF_LIST = 2 };
+int cm_self_cls_node(const Scope *s);
+int env_per_class(Compiler *c, const Scope *dm);
+int dsm_memo_host(Compiler *c, int si);
+int cm_versioned(const Compiler *c, int si);
+int cm_civ_family(Compiler *c, int d, const char *nm, int *out, int cap);
+int cm_versioned_civ(Compiler *c, int si);
+int cmethod_takes_self_cls(Compiler *c, const Scope *s);
+
+typedef struct {
+  const char *cls;
+  int to_s_only;
+  int guarded;
+} BuiltinDisplayRow;
+#define BUILTIN_DISPLAY_COUNT 15
+extern const BuiltinDisplayRow builtin_display_rows[BUILTIN_DISPLAY_COUNT + 1];
+int builtin_display_mi(Compiler *c, int row, int inspect);
+int builtin_display_has_to_s(Compiler *c, const char *cls);
+int builtin_display_has(Compiler *c, const char *cls, int inspect);
+int builtin_display_any(Compiler *c);
+
+int scope_is_shadowed(Compiler *c, int s);
+int node_may_be_null_nil(Compiler *c, int node);
 int ie_trace_bodies(Compiler *c, int x, int *out, int cap, int depth);
 int file_stat_nil_call(Compiler *c, int v);
 int init_accepts_kw_call(Compiler *c, int initm, const int *argv, int argc);
@@ -2880,6 +2916,7 @@ int dsend_env_mode(void);
 const int *comp_parent_map(Compiler *c);
 int *du_parent_map(const NodeTable *nt);
 int du_read_maybe_unset(Compiler *c, int rd, const char *nm);
+void du_hold(int on);
 int enum_call_blockless_enumerator(const NodeTable *nt, int id);
 int gvar_seeded_before_read(Compiler *c, const char *gname);
 int an_calls_named_first(Compiler *c, const char *name);
@@ -2894,6 +2931,7 @@ void anh_add(ANameHash *st, const char *nm);
 void anh_free(ANameHash *st);
 void anh_free_owned(ANameHash *st);   /* free owned key strings, anh_free, and zero *st */
 void anh_copy(ANameHash *dst, const ANameHash *src);   /* dst, empty, takes src's names (keys shared) */
+const char *cext_numeric_to_int_route(Compiler *c, const char *cn, int bit);
 
 /* A Lazy held as a value: whether the program calls `lazy`; what tells the driver that a compile met a chain no loop
    takes in, `refused` refusals after its start, whose `lazy` stands at file and line; and that the second compile
@@ -2902,4 +2940,17 @@ int lazy_program_calls(const NodeTable *nt);
 void lazy_retry_note(int refused, const char *file, int line);
 int lazy_retry_placed(const char *file, int line);
 
+/* Node-table-keyed int memo and pure regex-literal resolution (analyze_util.c). */
+typedef struct CgMemoEnt CgMemoEnt;
+typedef struct {
+  CgMemoEnt **tab; const NodeTable *nt; int count; int nscopes;
+  int (*touches)(Compiler *c, int id);
+} CgMemo;
+int cg_memo_get(Compiler *c, CgMemo *m, const char *key, int tag, int *val);
+void cg_memo_put(CgMemo *m, const char *key, int tag, int val);
+int re_lit_node(Compiler *c, int nid);
+const char *re_lit_src(Compiler *c, int nid);
+
+/* analyze.c: does the keyword hash `kwh` with a `**` operand always hold a key? */
+int kwh_never_empty(const NodeTable *nt, int kwh);
 #endif

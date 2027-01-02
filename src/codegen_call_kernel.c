@@ -120,11 +120,22 @@ int emit_poly_concat_splat(Compiler *c, int t, int splat, Buf *b) {
   buf_puts(b, "));");
   return 1;
 }
+/* Is argument arg keywords that may be none at all, `**h`, which then pass no argument? */
+int arg_may_be_no_keywords(Compiler *c, int arg) {
+  return nt_kind(c->nt, arg) == NK_KeywordHashNode && nt_hash_has_splat(c->nt, arg) && !kwh_never_empty(c->nt, arg);
+}
 /* argv[first..] gathered into a new rooted PolyArray _t<t>, a splat spread */
 void emit_splat_args(Compiler *c, int t, int first, int argc, const int *argv, Buf *b) {
   emit_root_new(b, "sp_PolyArray", t, " ");
   for (int k = first; k < argc; k++) {
     if (emit_poly_concat_splat(c, t, argv[k], b)) { buf_puts(b, " "); continue; }
+    if (arg_may_be_no_keywords(c, argv[k])) {
+      int h = ++g_tmp;
+      buf_printf(b, "{ sp_RbVal _t%d = ", h);
+      emit_boxed(c, argv[k], b);
+      buf_printf(b, "; if (sp_poly_length(_t%d)) sp_PolyArray_push(_t%d, _t%d); } ", h, t, h);
+      continue;
+    }
     buf_printf(b, "sp_PolyArray_push(_t%d, ", t);
     emit_boxed(c, argv[k], b);
     buf_puts(b, "); ");
@@ -912,6 +923,15 @@ int emit_op_kernel_rand(Compiler *c, const BopCtx *x, Buf *b) {
 }
 
 /* Kernel#fork, #at_exit, #sleep, #exit, #exit! and #abort (BOPE_KERNEL_PROCESS) */
+/* The block call `id` is given, as an sp_Proc *: the Proc a `&expr` holds, the
+   block its caller handed a spliced method's `&b`, a literal block, or NULL. */
+static void emit_given_block_proc(Compiler *c, int id, Buf *b) {
+  int blk0 = nt_ref(c->nt, id, "block"), blk = resolve_forwarded_block(c, blk0);
+  const char *fwd = forwarded_real_proc(blk0, blk);
+  if (blk < 0) buf_puts(b, fwd ? fwd : "NULL");
+  else if (!emit_forwarded_proc_arg(c, blk, b)) emit_proc_literal(c, blk != blk0 ? blk : id, b);
+}
+
 int emit_op_kernel_process(Compiler *c, const BopCtx *x, Buf *b) {
   enum {
     KPROC_NONE = 0, KPROC_FORK, KPROC_AT_EXIT, KPROC_SLEEP,
@@ -967,13 +987,7 @@ int emit_op_kernel_process(Compiler *c, const BopCtx *x, Buf *b) {
        the same END register it once */
     if (end_once) buf_printf(b, "({ static int _t%d; if (!SP_ATOMIC_EXCHANGE(&_t%d, 1, __ATOMIC_ACQ_REL)) { ", to, to);
     buf_puts(b, "sp_at_exit_push(");
-    /* (`at_exit(&pr)` registers the Proc the expression holds, not a block of its own;
-       a spliced method's `&b` is the block its caller handed it, or none) */
-    int ablk0 = nt_ref(nt, id, "block"), ablk = resolve_forwarded_block(c, ablk0);
-    const char *afwd = forwarded_real_proc(ablk0, ablk);
-    if (ablk < 0) buf_puts(b, afwd ? afwd : "NULL");
-    else if (ablk != ablk0) { if (!emit_forwarded_proc_arg(c, ablk, b)) emit_proc_literal(c, ablk, b); }
-    else if (!emit_forwarded_proc_arg(c, ablk0, b)) emit_proc_literal(c, id, b);
+    emit_given_block_proc(c, id, b);
     buf_puts(b, ")");
     if (end_once) buf_puts(b, "; } 0; })");
     return 1;
@@ -986,6 +1000,8 @@ int emit_op_kernel_process(Compiler *c, const BopCtx *x, Buf *b) {
           nt_is_const_ref_kind(nt_kind(nt, recv)) &&
           nt_name_is(nt, recv, SYM_KERNEL)))
       return 0;
+    /* (a class of the program's named Kernel, in another class, has its own) */
+    if (recv >= 0 && !const_recv_builtin_name(c, recv)) return 0;
     /* a bare sleep, and sleep(nil), sleep until Thread#wakeup */
     if (argc == 0) { buf_puts(b, "(sp_sleep_forever(), (sp_int)0)"); return 1; }
     Repr sr = repr_of(c, argv[0]);
@@ -1243,7 +1259,14 @@ int emit_op_kernel_introspect(Compiler *c, const BopCtx *x, Buf *b) {
        own name, which no call site writes: the scope's) */
     if (mn && mn[0] && op == KINT_CALLEE) {
       const char *base = s->def_node >= 0 && !s->alias_of ? nt_str(c->nt, s->def_node, "cond_base") : NULL;
-      buf_printf(b, "(_sp_cal ? sp_sym_intern(_sp_cal) : (sp_sym)%d)", comp_sym_intern(c, base ? base : comp_scope_user_name(s)));
+      if (!base) base = comp_scope_user_name(s);
+      /* A spliced body has no function prologue. Its lexical call site
+         supplies the alias, even inside another method's yielded block. */
+      int mi = (int)(s - c->scopes), site = inline_splice_call_for(mi);
+      if (site >= 0) {
+        const char *alias = cplan_callee_name(c, mi, nt_str(nt, site, "name"));
+        buf_printf(b, "(sp_sym)%d", comp_sym_intern(c, alias ? alias : base));
+      } else buf_printf(b, "(_sp_cal ? sp_sym_intern(_sp_cal) : (sp_sym)%d)", comp_sym_intern(c, base));
     } else if (mn && mn[0]) buf_printf(b, "(sp_sym)%d", comp_sym_intern(c, mn));
     else buf_puts(b, "sp_box_nil()");
     return 1;
@@ -1955,14 +1978,18 @@ static int emit_kflow_trap(Compiler *c, int id, int recv, int argc, const int *a
   int ts = ++g_tmp;
   buf_puts(b, "({ ");
   emit_root_boxed_node(c, argv[0], ts, " ", b);
-  buf_printf(b, "sp_signal_trap(_t%d, ", ts);
-  if (nt_ref(nt, id, "block") >= 0) {
-    buf_puts(b, "sp_box_proc(");
-    emit_proc_literal(c, id, b);
-    buf_puts(b, ")");
+  /* (a handler argument is taken before a block, as in CRuby; a `&expr` runs) */
+  if (argc >= 2) {
+    int th = ++g_tmp;
+    emit_root_boxed_node(c, argv[1], th, " ", b);
+    if (nt_kind(nt, nt_ref(nt, id, "block")) == NK_BlockArgumentNode) {
+      buf_puts(b, "(void)("); emit_given_block_proc(c, id, b); buf_puts(b, "); ");
+    }
+    buf_printf(b, "sp_signal_trap(_t%d, _t%d); })", ts, th);
+    return 1;
   }
-  else if (argc >= 2) emit_boxed(c, argv[1], b);
-  else buf_puts(b, "sp_box_str_new((&(\"\\xff\" \"DEFAULT\")[1]))");
+  buf_printf(b, "sp_signal_trap_block(_t%d, ", ts);
+  emit_given_block_proc(c, id, b);
   buf_puts(b, "); })");
   return 1;
 }
@@ -2515,9 +2542,7 @@ int emit_call_kernel_flow_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
             int key_new = !key_handle && operand_allocates_beside(c, eav[0]);
             buf_printf(b, "({ const char *_t%d = ", t1); emit_env_str(c, eav[0], 0, b);
             if (key_handle || key_new) buf_printf(b, "; SP_GC_ROOT(_t%d)", t1);
-            buf_printf(b, "; const char *_t%d = getenv(_t%d);"
-                          " _t%d = _t%d ? sp_env_str(_t%d) : NULL;"
-                          " unsetenv(_t%d); ", t2, t1, t2, t2, t2, t1);
+            buf_printf(b, "; const char *_t%d = sp_env_delete(_t%d); ", t2, t1);
             if (dhandle) buf_printf(b, "sp_String *_t%d = sp_String_new_shared(_t%d); ", result, t2);
             else if (dpoly) buf_printf(b, "sp_RbVal _t%d = sp_box_str_new(_t%d); ", result, t2);
             if (dblk >= 0) {
@@ -2581,7 +2606,7 @@ int emit_call_kernel_flow_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
     case ENV_OP_AREF:
       /* ENV[key] -> getenv */
       if (argc == 1) {
-        buf_puts(b, "sp_env_str(getenv("); emit_env_str(c, argv[0], 0, b); buf_puts(b, "))");
+        buf_puts(b, "sp_env_get("); emit_env_str(c, argv[0], 0, b); buf_puts(b, ")");
         return 1;
       }
       break;
@@ -2595,7 +2620,7 @@ int emit_call_kernel_flow_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
     case ENV_OP_KEY_P:
       /* ENV.key?/has_key?/include?/member?(key) -> getenv presence test */
       if (argc == 1) {
-        buf_puts(b, "(getenv("); emit_env_str(c, argv[0], 0, b); buf_puts(b, ") != NULL)");
+        buf_puts(b, "(sp_env_has("); emit_env_str(c, argv[0], 0, b); buf_puts(b, ") != 0)");
         return 1;
       }
       break;
@@ -2623,13 +2648,13 @@ int emit_call_kernel_flow_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
           if (fhandle) buf_printf(b, "; SP_GC_ROOT(_t%d)", td);
         }
         /* the name is checked after the default evaluates, as CRuby does */
-        buf_printf(b, "; const char *_t%d = getenv(%s_t%d%s); ", tk, env_str_checked(c, argv[0]) ? "sp_env_chk(" : "",
+        buf_printf(b, "; const char *_t%d = sp_env_get(%s_t%d%s); ", tk, env_str_checked(c, argv[0]) ? "sp_env_chk(" : "",
                    tky, env_str_checked(c, argv[0]) ? ", 0)" : "");
         emit_repr_ctype(c, repr_rendered(c, fpoly ? TY_POLY : TY_STRING, fhandle), b);
         buf_printf(b, " _t%d = _t%d ? ", tv, tk);
-        if (fhandle) buf_printf(b, "sp_String_new_shared(sp_env_str(_t%d)) : ", tk);
-        else if (fpoly) buf_printf(b, "sp_box_str_new(sp_env_str(_t%d)) : ", tk);
-        else buf_printf(b, "sp_env_str(_t%d) : ", tk);
+        if (fhandle) buf_printf(b, "sp_String_new_shared(_t%d) : ", tk);
+        else if (fpoly) buf_printf(b, "sp_box_str_new(_t%d) : ", tk);
+        else buf_printf(b, "_t%d : ", tk);
         if (argc >= 2) buf_printf(b, "_t%d", td);
         else
           /* no default: CRuby raises KeyError naming the key. Route it through

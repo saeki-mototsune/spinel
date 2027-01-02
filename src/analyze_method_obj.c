@@ -2,6 +2,7 @@
  * object synthesis and implicit conversion method_missing desugaring,
  * split out of analyze.c. */
 #include "analyze_method_obj.h"
+#include "analyze_reach.h"
 #include "builtin_names.h"
 #include "builtin_ops.h"
 #include "call_plan.h"
@@ -808,14 +809,9 @@ static int bam_obj_may_lack(Compiler *c, const char *sym) {
   if (sp_requires_non_boot_feature() || g_require_unread) return 0;
   return 1;
 }
-/* Does no object have a method `name`, wherever and whenever it is asked:
-   no core class or module has it (an instance method of any, or a class's
-   singleton method), and the program can make it nowhere
-   (bam_poly_may_lack)? Then `recv.method(:name)` is CRuby's NameError on
-   any receiver. A writer's name is also made by an accessor or a Struct /
-   Data member of its base name (`attr_accessor :state` makes `state=`). */
-int an_name_never_made(Compiler *c, const char *name) {
-  if (!name || !name[0] || core_method_name_any(name) || bop_core_name(name) || !bam_poly_may_lack(c, name, 1)) return 0;
+/* Can the program make a method `name` nowhere (bam_poly_may_lack)? */
+int an_name_unmade(Compiler *c, const char *name) {
+  if (!name || !name[0] || !bam_poly_may_lack(c, name, 1)) return 0;
   size_t n = strlen(name);
   if (n > 1 && name[n - 1] == '=') {
     char base[256];
@@ -825,6 +821,15 @@ int an_name_never_made(Compiler *c, const char *name) {
     if (!an_name_binder_free(c, base)) return 0;
   }
   return 1;
+}
+/* Does no object have a method `name`, wherever and whenever it is asked:
+   no core class or module has it (an instance method of any, or a class's
+   singleton method), and the program can make it nowhere
+   (bam_poly_may_lack)? Then `recv.method(:name)` is CRuby's NameError on
+   any receiver. A writer's name is also made by an accessor or a Struct /
+   Data member of its base name (`attr_accessor :state` makes `state=`). */
+int an_name_never_made(Compiler *c, const char *name) {
+  return name && !core_method_name_any(name) && !bop_core_name(name) && an_name_unmade(c, name);
 }
 
 /* `recv.method(:sym)` over a BUILTIN receiver (string/int/array/...) has no
@@ -2781,6 +2786,20 @@ static int bam_body_own_method(Compiler *c, int id) {
   nt_set_self_receiver(nt, id, sn);
   return 1;
 }
+/* Does self's class at bare `method(:sym)`, below Object and Kernel, define sym? (not under a run-time condition) */
+static int bam_self_class_defines(Compiler *c, int id, const char *sym) {
+  const Scope *s = comp_scope_of(c, id);
+  int in_def = s && s->def_node >= 0;
+  int k = in_def ? s->class_id : self_class_body(c, id);
+  if (k < 0) return 0;
+  int mi = call_target(c, id, k, sym, CT_CAPTURE | (in_def && !s->is_cmethod ? 0 : CT_CMETHOD), NULL);
+  int owner = mi >= 0 ? c->scopes[mi].class_id : -1;
+  const char *on = owner >= 0 ? c->classes[owner].name : NULL;
+  int dn = owner >= 0 ? c->scopes[mi].def_node : -1;
+  if (dn >= 0 && (nt_pass_flag(c->nt, dn, NT_PF_COND_DEF_REFL) || nt_pass_flag(c->nt, dn, NT_PF_COND_LONE) ||
+                  (nt_pass_flag(c->nt, dn, NT_PF_COND_LONE_DISP) && !nt_int(c->nt, dn, "cond_all_arms", 0)))) return 0;
+  return owner >= 0 && !(on && (is_object_root(on) || sp_streq(on, "Kernel")));
+}
 static int bam_desugar_receiverless(Compiler *c, int id, const char *nm, int kst_pre) {
   NodeTable *nt = (NodeTable *)c->nt;
   const char *ksym = method_sym_arg(c, id);
@@ -2788,6 +2807,15 @@ static int bam_desugar_receiverless(Compiler *c, int id, const char *nm, int kst
   if (bam_class_new(c, id, -1, ksym)) return 1;
   if (bam_main_guarded_capture(c, id, ksym)) return 1;
   int kknown = bam_kernel_fn_known(ksym);
+  if (kknown && bam_self_class_defines(c, id, ksym)) {
+    int sn = nt_new_node(nt, "SelfNode");
+    if (sn < 0) return 0;
+    comp_grow_node_arrays(c);
+    c->nscope[sn] = c->nscope[id];
+    c->node_cbody[sn] = c->node_cbody[id];
+    nt_set_self_receiver(nt, id, sn);
+    return 1;
+  }
   /* in a class method, self is the class: `method(:const_get)` binds Module#const_get to it
      where self can be no other class (`constants.grep(re).flat_map(&method(:const_get))`). */
   int kcls = -1;
@@ -2864,7 +2892,7 @@ static int bam_resolve_imcap(Compiler *c, int id, int recv, BamPlan *p) {
   const NodeTable *nt = c->nt;
   const char *sym = p->sym;
   NodeKind rk = recv >= 0 ? nt_kind(nt, recv) : NK_NONE;
-  int k = (rk == NK_ConstantReadNode || rk == NK_ConstantPathNode) ? class_recv_static_ci(c, recv) : -1;
+  int k = (rk == NK_ConstantReadNode || rk == NK_ConstantPathNode) ? class_recv_static_ci(c, recv) : self_class_of_instance_ci(c, recv);
   /* A top-level builtin class no other reference made a class of yet: create it only
      when `sym` is one it answers so absent-name proofs stay sound. */
   if (k < 0) {
@@ -2876,6 +2904,7 @@ static int bam_resolve_imcap(Compiler *c, int id, int recv, BamPlan *p) {
     if (kb && builtin_id_has_instance_method(kb, sym)) {
       comp_class_new(c, kn, -1);
       k = c->nclasses - 1;
+      elab_core_class_made(c, k);
     }
   }
   if (bam_user_attr_capture(c, id, k, sym)) { p->rt = ty_object(k); return 1; }
@@ -3583,6 +3612,10 @@ static int bam_synth_wrapper(Compiler *c, int id, const char *bsm, const char *w
     nt_node_set_int(nt, def, "bam_may_lack", 1);
   else if (p->poly_self && (p->rt == TY_POLY || p->rt == TY_EXCEPTION) && bam_obj_may_lack(c, sym))
     nt_node_set_int(nt, def, "bam_obj_may_lack", 1);
+  /* (a method every object has but those of a class that undefines it: the capture plan asks each class's undef) */
+  else if (p->poly_self && p->rt == TY_POLY && elab_name_has_undef(c, sym) && bam_def_at_root(c, sym) &&
+           an_name_binder_free(c, RESPOND_TO_MISSING_NAME))
+    nt_node_set_int(nt, def, "bam_undef_lacks", 1);
   if (p->poly_self && p->rt == TY_POLY && an_name_never_made(c, sym)) nt_node_set_int(nt, def, "bam_never_made", 1);
   nt_node_set_str(nt, def, "bam_sym", sym);
   if (p->alias_nm) nt_node_set_str(nt, def, "bam_alias", p->alias_nm);
@@ -4457,6 +4490,7 @@ static int conv_mm_wanted(Compiler *c) {
   if (an_prog_names_method("to_hash") || an_scopes_named_first(c, "to_hash") >= 0) {
     for (int i = 0; hash[i]; i++) if (an_calls_named_first(c, hash[i]) >= 0) return 1;
     NT_FOREACH_KIND(c->nt, NK_AssocSplatNode, id) if (nt_ref(c->nt, id, "value") >= 0) return 1;
+    NT_FOREACH_KIND(c->nt, NK_CallNode, id) if (nt_is_hash_brackets(c->nt, id)) return 1;
   }
   int cap = 0, enc = 0, fmt = 0;
   for (int i = 0; format[i] && !fmt; i++) fmt = an_prog_names_method(format[i]) || an_scopes_named_first(c, format[i]) >= 0;

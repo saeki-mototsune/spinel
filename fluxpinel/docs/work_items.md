@@ -41,6 +41,53 @@ goal. This list has no check boxes.
   command print a line ([guidelines/select.md](guidelines/select.md),
   rule 12).
 
+### 2.1 A rule for an ERB that a variable holds
+
+The rule of `ERB.new(...).result(binding)` takes an ERB that the same
+expression makes. The rule leaves a `binding` for an ERB in a
+parameter or in an instance variable. WEBrick has this form in
+`evaluate` of `webrick/httpservlet/erbhandler.rb`, and a cache of
+templates has it too. The work waits for matz/spinel#22024, the issue
+of the other place in that method ([targets.md](targets.md), section
+6.4).
+
+The rewrite, for a receiver `V` that is a local or an instance
+variable:
+
+- When `V` is an ERB, the interpreter runs the source of the template,
+  as the rule does today. The text gets `V.filename || "(erb)"` and
+  `V.lineno` in place of `"(erb)"` and 0.
+- When `V` is no ERB, the interpreter runs the text of the call as it
+  is.
+
+The note of the command also names a method that gets the `binding`.
+
+The interpreter then calls a compiled `result`, and such a call can
+fail. The compiled part has no methods of Binding, and the interpreter
+does not find a compiled method that comes from an `alias` or from
+`method_missing`. So the rule leaves the place when a file of the
+program or of a gem has one of these for the name `result`:
+
+- a `def` of the name with a parameter, also one with a receiver
+  (`def obj.result(b)`)
+- an `alias` whose new name is the name
+- a call with the name as a literal Symbol or String (`define_method`,
+  `alias_method`, `def_delegators`)
+- a `def method_missing`
+
+For `V.run(binding)`, the rule looks for the two names, as `ERB#run`
+calls `result`. A rule reads one file today. This rule also needs the
+other files of the program and of the gems.
+
+The tests:
+
+- the file name and the line of an ERB with `filename=` and `lineno=`
+- nil in the variable, with `.` and with `&.`
+- `V.run(binding)`
+- one left place for each form of the condition
+- an ERB that a loaded file makes
+- a class of a loaded file with its own `result(b)`
+
 ## 3. The candidate changes of the compiler and the runtime
 
 A candidate is made only when a target needs it. Each candidate goes to
@@ -58,8 +105,11 @@ candidate is complete. This list has no check boxes.
   that the compiled callers do not use. The call gives a TypeError.
 - The interpreter side reads the global variables of the compiled side.
   It also reads the constants that are not a class and not a module.
-- The interpreter side writes to an instance variable that a compiled
-  class names. The variable is a field of a C type in the object.
+- The interpreter side writes nil to a String or an object variable
+  that a compiled class names. The table of the fields does not tell
+  whether the compiled code tests the pointer (matz/spinel#22054). The
+  writes with no change of the compiler are in
+  [design.md](design.md), section 5.1.
 - The compiled code sees an instance variable that the interpreter side
   adds to a compiled object. The places are `dup`, `clone`, `inspect`,
   `instance_variables`, `instance_variable_get` and
@@ -158,6 +208,35 @@ needs it.
   the present methods have no comment that names the reason
   ([guidelines/builtins.md](guidelines/builtins.md), rule 3). With the
   comments, `make census` can list the candidates for spinel.
+- **A package that only the compiled part requires** (no check box):
+  the interpreter of a binary does not know the packages that the
+  compiled part requires. For a class in C of a package (StringIO,
+  StringScanner), code of the interpreter then has the class with no
+  methods:
+  - `StringIO.new` raises `NotImplementedError`.
+  - A call with no block on an instance that the compiled part made
+    raises `NoMethodError`.
+  - CRuby and the interpreter alone run the two.
+  - A `require` of the package in code of the interpreter binds the
+    methods, and the two work ([app_guide.md](app_guide.md), section
+    3.16). That `require` answers `true`, where CRuby answers `false`.
+  - For a package in Ruby (`uri`), each form has limits. `URI.parse`
+    works in a loaded file with no `require`. A `require "uri"` there
+    makes the interpreter run the source of the package over the
+    compiled classes. The methods that write nil to a String variable
+    of a URI then raise `TypeError` (`URI.join`, `merge`, `+`).
+  - With no `require`, `URI.join` uses only its first argument
+    (matz/spinel#22041), and the methods `URI(...)` and `URI.split`
+    raise `NoMethodError`.
+  - The candidate: the binary loads the copy of the interpreter for
+    each package of the compiled part with a class in C. A package
+    with C and Ruby (`openssl`, `zlib`) has no test of this. No target
+    needs it.
+- **A subclass of a class in C of a package, from a loaded file** (no
+  check box, the cause is open): a loaded file defines
+  `class Sub < StringIO` and gives an instance to a method of the
+  compiled part. A call of `read` there raises `NoMethodError`. CRuby
+  and the interpreter alone run it. No target needs it.
 
 ## 6. Hooks that tell of a wait
 
@@ -222,6 +301,43 @@ Matz. This list has no check boxes.
   neither the package nor an added file gives has no support
   ([guidelines/libraries.md](guidelines/libraries.md), rule 2). The
   open point is how the build learns of such a call.
+- **The time of the C compiler in a build with the interpreter**: the
+  build compiles the interpreter and the C of `spinel` as 1 unit, on 1
+  core. For Spinatra with the `uri` package, the C compiler takes about
+  125 s of the 130 s ([targets.md](targets.md), section 6.2). A trial
+  cut that unit in 12 parts with the splitter of Spinel
+  (`src/csplit.c`). It compiled the parts at the same time. The
+  numbers are from 2027-01-01, with the compiler of 95ba78505b, the
+  example of b2b9110840, gcc 15.2.0 and 12 threads:
+
+  | C compile             | Compile and link | Run     |
+  |-----------------------|------------------|---------|
+  | 1 unit                | about 125 s      | 5.6 s   |
+  | 12 parts              | 18 s             | 6.5 s   |
+  | 12 parts with `-flto` | 19 s             | 6.1 s   |
+
+  - The run is the user time of 200,000 requests. The output is the
+    same in the 3 forms.
+  - The trial used a copy of the sources with 2 structs changed. A
+    script wrote the sizes of the arrays into the header of the parts.
+  - Spinel says that a part cannot inline a function of another part
+    (`src/main.c`, the comment of the native step).
+
+  The run is slower with parts. So the proposal is a setting of `xpin`
+  for development, and not a new default. The change needs 2 things:
+  - The parts do not compile as they are: 33 places of `fluxpinel/src`
+    need a change. The places are a `sizeof` of an array with no
+    written size, and a struct that is defined in the statement of its
+    variable.
+  - `xpin` has no way to call the splitter. `spinel` splits only a unit
+    that it compiles itself, and `xpin` takes the C of `spinel -c`.
+
+  The open points are the setting of `xpin`, and the way to call the
+  splitter.
+
+  A build that compiles the methods with no compiled caller at a lower
+  optimization level is not a candidate. A script of the interpreter
+  can call a heavy method, and that method must be fast.
 - **The differences of IRB from the IRB of CRuby**: the sessions of
   `test/irb` leave out 3 differences.
   - A backtrace has no line for the methods that CRuby calls inside a

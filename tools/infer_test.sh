@@ -89,12 +89,20 @@ part_1a() {
   [ "$(struct_body Bag afs.c | grep -c 'sp_IntArray \* iv_[a-g];')" = 7 ] || { echo "infer-test: FAIL (an empty [] a helper only pushes into lost the helper's element kind)"; ok=0; };
   compile_c test/array_table_index_method.rb tim.c
   assert_struct Table tim.c 'sp_PtrArray * iv_rows;' "a table of Integer rows lost its kind where its class answers a row by a [] of its own"
+  compile_c test/module_initialize_super_reach.rb mis.c
+  assert_struct Table mis.c 'sp_PtrArray * iv_rows;' "a super in an unrelated module's initialize boxed a table's rows"
   compile_c test/array_table_built_in_argument.rb tba.c
   assert_struct Grid tba.c 'sp_PtrArray * iv_rows;' "a table a map builds right in a call's argument was boxed where one a local holds is not"
   SPINEL_CLS_FACTS=1 "$SPINEL" test/infer/open_receiver_beside_plain_self.rb -c -o "$tmp/orp.c" 2> "$tmp/orp.txt" >/dev/null || { echo "infer-test: FAIL (open_receiver_beside_plain_self: -c)"; ok=0; };
   grep -Eq "_self.rb:34 eat receiver: Apple( [+]|$)" "$tmp/orp.txt" && grep -Eq "_self.rb:35 eat receiver: Pear( [+]|$)" "$tmp/orp.txt" || { echo "infer-test: FAIL (a dup or a << on a value of any class joined the elements of every such receiver through a self that holds none)"; ok=0; };
   compile_c test/obj_array_reduce_narrows.rb oar.c || return 1
   assert_struct Bin oar.c 'sp_PtrArray * iv_cells;' "a reduce or an inject over an Array of one class kept it boxed"
+  compile_c test/obj_array_pushed_family.rb opf.c || return 1
+  grep -Fq 'static sp_PtrArray * cst_SHAPES' "$tmp/opf.c" && grep -Fq 'static sp_PolyArray * cst_A3' "$tmp/opf.c" || { echo "infer-test: FAIL (an Array of one class's different subclasses stayed boxed, or one with an Integer beside them was narrowed)"; ok=0; };
+  "$SPINEL" test/object_array_constant_copy.rb -c --no-line-map -o "$tmp/occ.c" >/dev/null 2> "$tmp/occ.err" || { echo "infer-test: FAIL (compile object_array_constant_copy)"; ok=0; };
+  ! grep -q 'did not converge' "$tmp/occ.err" && grep -Fq 'static sp_PtrArray * cst_CELLS' "$tmp/occ.c" || { echo "infer-test: FAIL (a push to a copy of a constant's object table asked for its literal boxed every round: the fixpoint ran to its cap)"; ok=0; };
+  compile_c test/object_array_constant_empty.rb oce.c || return 1
+  grep -Fq 'static sp_PtrArray * cst_ONE' "$tmp/oce.c" && grep -Fq 'static sp_PolyArray * cst_AS4' "$tmp/oce.c" || { echo "infer-test: FAIL (a constant written [] and filled with one class's objects stayed boxed, or one of two unrelated classes was narrowed)"; ok=0; };
   compile_c test/dynamic_new_unreached_initialize.rb dnu.c
   assert_struct Holder dnu.c 'sp_Base * iv_model;' "a new on an unpinned receiver bound the initialize of a class it cannot reach"
   compile_c test/dynamic_new_unreached_initialize_any.rb dna.c
@@ -736,6 +744,8 @@ part_1c() {
   grep -q 'sp_IntArray \* iv_alias_i;' "$tmp/and.c" && grep -q 'sp_FloatArray \* iv_alias_f;' "$tmp/and.c" && grep -q 'sp_StrArray \* iv_seed_s;' "$tmp/and.c" || { echo "infer-test: FAIL (an ivar written another ivar and pushed its own kind stayed boxed)"; ok=0; };
   grep -q 'sp_PolyArray \* iv_seed_w;' "$tmp/and.c" || { echo "infer-test: FAIL (an ivar whose alias was pushed another kind kept its typed Array)"; ok=0; };
   grep -q 'sp_IntArray \* iv_kept_r;' "$tmp/and.c" && grep -q 'sp_IntArray \* iv_kept_m;' "$tmp/and.c" && grep -q 'sp_IntArray \* lv_kept_a = NULL;' "$tmp/and.c" || { echo "infer-test: FAIL (an Array read out of a reader, a Struct member or an element and pushed its own kind stayed boxed)"; ok=0; };
+  compile_c test/array_filled_by_callee_types.rb afc.c
+  grep -qE 'sp_o?float iv_x;' "$tmp/afc.c" || { echo "infer-test: FAIL (an attribute read out of an empty array a method fills left the attribute boxed)"; ok=0; };
   compile_c test/hc_frozen_store.rb hfs.c
   for fn in store_ints store_floats; do
     awk "/^[a-z].* sp_${fn}\\(.*\\{\$/,/^}/" "$tmp/hfs.c" | grep -qE 'SP_LIKELY\(\(unsigned long long\)_t[0-9]+ < \(unsigned long long\)_hcw[0-9_]+\)\) _hcd' || { echo "infer-test: FAIL ($fn: a cached store did not test its index against the write length)"; ok=0; };
@@ -979,6 +989,8 @@ part_2a() {
 }
 
 part_2b() {
+  "$SPINEL" test/object_list_beside_own_each.rb --emit-types -o "$tmp/olbe.json" >/dev/null 2>&1 &&
+    grep -q '"line":27,.*"kind":"RequiredParameterNode","name":"child","type":"obj_Child"' "$tmp/olbe.json" || { echo "infer-test: FAIL (a list of one class lost its element type to another class's yielding each: oa_program_yields_under)"; ok=0; };
   "$SPINEL" test/infer/emit_types_fields.rb --emit-types -o "$tmp/et.json" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-types on emit_types_fields)"; return 1; };
   grep -q '"line":13,"col":5,"end_line":13,"end_col":8,"kind":"LocalVariableReadNode","name":"pts"' "$tmp/et.json" || { echo "infer-test: FAIL (--emit-types: a node's span, kind and name)"; ok=0; };
   grep -q '"line":13,"col":5,"end_line":13,"end_col":36,"kind":"CallNode","name":"map"' "$tmp/et.json" || { echo "infer-test: FAIL (--emit-types: the enclosing call span)"; ok=0; };
@@ -1549,6 +1561,12 @@ part_3b() {
 }
 
 part_3c() {
+  compile_c test/infer/own_method_of_builtin_name.rb omb.c || return 1
+  for m in 'sp_Forest_step(sp_Forest \*self, sp_int lv_x)' 'sp_Ones_pow(sp_Ones \*self, sp_int lv_x)' 'sp_Bag_include_p(sp_Bag \*self, sp_IntArray \* lv_x)' 'sp_Pea_pop(sp_Pea \*self, sp_String \* lv_s)'; do
+    grep -q "$m" "$tmp/omb.c" || { echo "infer-test: FAIL (a call every class of its receiver defines joined the answer of a builtin of the name, and stayed boxed: $m)"; ok=0; };
+  done;
+  compile_c test/infer/own_method_of_builtin_name_partial.rb omp.c || return 1
+  grep -q 'sp_Has_sample(sp_Has \*self, sp_RbVal lv_x)' "$tmp/omp.c" || { echo "infer-test: FAIL (a call one class of its receiver does not define left out the answer of the builtin of the name)"; ok=0; };
   compile_c test/infer/inline_force_fanout.rb iff.c || return 1
   grep -q 'SP_ALWAYS_INLINE [^(]* sp_f4(' "$tmp/iff.c" && { echo "infer-test: FAIL (forced inlining copied a small-method chain past the size budget)"; ok=0; };
   compile_c test/infer/inline_force_send_arms.rb ifa.c || return 1
@@ -1599,6 +1617,21 @@ part_3c() {
   grep -q 'if ((lv_w.v > 2LL))' "$tmp/nnr.c" && grep -q 'if ((lv_v > lv_k))' "$tmp/nnr.c" || { echo "infer-test: FAIL (a read a guard or an in-bounds index proves non-nil still tests for nil)"; ok=0; };
   grep -q '_t[0-9]*_r = lv_best.v; _t[0-9]* > _t[0-9]*_r; })' "$tmp/nnr.c" && grep -q '_t[0-9]*_r = lv_lo.v; _t[0-9]* < _t[0-9]*_r; })' "$tmp/nnr.c" || { echo "infer-test: FAIL (a narrowed read of a nilable local does not keep the other operand's half of the test)"; ok=0; };
   grep -q 'sp_int _t[0-9]* = sp_oint_val(lv_gv, ">"), _t[0-9]*_r = 0LL;' "$tmp/nnr.c" || { echo "infer-test: FAIL (an in-bounds read of an array a write past the end can leave a nil in lost its test)"; ok=0; };
+  compile_c test/infer/fetch_block_raise_keeps_element.rb fbr.c || return 1
+  for m in 'sp_int sp_At_hash_at(' 'sp_int sp_At_array_at(' 'sp_String \* sp_At_name_at(' 'sp_int sp_At_or_zero(' 'sp_String \* sp_At_env_at('; do
+    grep -q "$m" "$tmp/fbr.c" || { echo "infer-test: FAIL (the block of \`fetch(k) { raise ... }\`, which gives no value, boxed the element: $m)"; ok=0; };
+  done;
+  for m in 'sp_RbVal sp_At_next_at(' 'sp_RbVal sp_At_break_at(' 'sp_RbVal sp_Own_own_at('; do
+    grep -q "$m" "$tmp/fbr.c" || { echo "infer-test: FAIL (a fetch whose block gives a value of another kind was typed as the element: $m)"; ok=0; };
+  done;
+  compile_c test/infer/zip_walk_keeps_numbers.rb zwk.c || return 1
+  grep -q 'sp_int sp_dot(' "$tmp/zwk.c" && grep -q 'sp_int sp_same(' "$tmp/zwk.c" && grep -q 'sp_int sp_Vec__star(' "$tmp/zwk.c" && ! grep -q 'sp_IntArray_box_elem' "$tmp/zwk.c" || { echo "infer-test: FAIL (\`a.zip(b).sum { |x, y| ... }\` over two Arrays of numbers built its pairs)"; ok=0; };
+  compile_c test/zip_walk.rb zwa.c || return 1
+  [ "$(grep -cE '^ *sp_int lv___zw_[A-Za-z0-9_]*_i = 0;' "$tmp/zwa.c")" -eq 22 ] || { echo "infer-test: FAIL (the number of calls in test/zip_walk.rb that walk their Arrays by index is no longer 22)"; ok=0; };
+  for t in each own hidden enumerable prepend; do
+    compile_c test/zip_walk_$t.rb zwg.c || return 1
+    ! grep -q 'lv___zw_' "$tmp/zwg.c" || { echo "infer-test: FAIL (test/zip_walk_$t.rb walks by index past a method the program gives a builtin)"; ok=0; };
+  done
   compile_c test/infer/nil_narrowing_operands.rb nno.c
   grep -q 'lv_s = (lv_a.v > 1LL);' "$tmp/nno.c" || { echo "infer-test: FAIL (a local an Integer operator took still tests for nil)"; ok=0; };
   grep -q 'sp_int _t[0-9]* = sp_oint_val(lv_b, ">"), _t[0-9]*_r = 1LL;' "$tmp/nno.c" || { echo "infer-test: FAIL (a local after == lost its nil test)"; ok=0; };
@@ -1677,6 +1710,16 @@ part_3c() {
     got=0; grep -qE 'sp_ssl_set_(alpn|sni|verify)_dispatcher\(&' "$tmp/oso.c" && got=1;
     [ $got = $want ] || { echo "infer-test: FAIL ($f: a call registering an OpenSSL callback is written: $got, want $want. The callback is package_only, so a setter reached by mistake no longer refuses the test's offload: true)"; ok=0; };
   done;
+  compile_c test/infer/or_raise_keeps_left.rb ork.c || return 1
+  for m in 'sp_int sp_At_at(' 'sp_String \* sp_Named_at(' 'sp_Conn \* sp_Pool_conn(' 'sp_int sp_Chain_at('; do
+    grep -q "$m" "$tmp/ork.c" || { echo "infer-test: FAIL (the right side of \`v || raise(...)\`, which gives no value, boxed it: $m)"; ok=0; };
+  done;
+  grep -q 'sp_RbVal sp_Own_at(' "$tmp/ork.c" || { echo "infer-test: FAIL (a raise the class defines was taken for Kernel's, which gives no value)"; ok=0; };
+  compile_c test/infer/or_write_raise_keeps_slot.rb owk.c || return 1
+  for m in 'sp_oint sp_Reg_local_at(' 'sp_int sp_Reg_ivar_at(' 'sp_int sp_Reg_hash_at(' 'sp_int sp_Reg_elem_at(' 'sp_int sp_Reg_attr_at('; do
+    grep -q "$m" "$tmp/owk.c" || { echo "infer-test: FAIL (the right side of \`x ||= raise(...)\`, which is never written, boxed the slot: $m)"; ok=0; };
+  done;
+  grep -q 'sp_RbVal sp_Own_own_at(' "$tmp/owk.c" || { echo "infer-test: FAIL (a raise the class defines was taken for Kernel's, and its value not written)"; ok=0; };
 }
 
 # Unified atomic-mkdir bounded worker pool.

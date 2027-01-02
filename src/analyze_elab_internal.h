@@ -106,7 +106,13 @@ typedef struct {
 
 /* What elab_superclass_file answered of the tree as it stands (nt, ver, count, edits): of ClassNode k the file t and the
    class statement def, in slot k % 1024; of class statement def, whether elab_superclass_alone, likewise, by mod.
-   hooked: elab_declaring_calls, 0 not asked yet. */
+   hooked: elab_declaring_calls, 0 not asked yet. inh: the defs of `inherited`, definer: whether one of a definer's name
+   is defined, dhook: what a def says of elab_declaring_calls (elab_defs_read, ninh -1 not read yet).
+   Kept from one state of the tree to the next: heads, the class and module statements by last name, and reads, the
+   constants read by last name, while no constant changes; word, whether a Symbol or a String is a mixin call's name,
+   while none of them does. */
+typedef struct { const char *name; int id; } ElabHead;
+typedef struct { const NodeTable *nt; unsigned cver, kver[2]; int n, cap; ElabHead *v; } ElabHeadList;
 typedef struct {
   const NodeTable *nt;
   unsigned ver;
@@ -114,6 +120,12 @@ typedef struct {
   unsigned long edits;
   struct { int k, t, def; } at[1024];
   struct { int def, alone; } of[2][1024];
+  int ninh, cinh, definer, dhook;
+  int *inh;
+  ElabHeadList heads, reads;
+  const NodeTable *wnt;
+  unsigned wver;
+  int word;
 } ElabSuperCache;
 
 /* The versions of a name a window holds on a class, as lr_span_live keeps them: what it was asked (vers the name's
@@ -171,6 +183,7 @@ struct LoadRecord {
   unsigned char hold_dirty;  /* 1 when nodes changed/extended while held, forcing refresh after outermost release */
   unsigned long placed;      /* the nodes the registration's walk and its lookups have placed (elab_ref_memo_state) */
   /* the histories (elab_program) */
+  struct { unsigned ver; unsigned long edits; int count, answer; } freeze_scan;   /* elab_may_freeze_class: 0 unknown, 1 no, 2 yes */
   int recorded;
   int frontier;              /* the statements recorded so far, in seq order: while the walk records, a query at p is complete for p.seq <= frontier (lr_ready) */
   struct ElabRec *rec;       /* the record's state while elab_program makes it */
@@ -333,7 +346,7 @@ struct LoadRecord {
   unsigned char last_def_write;   /* 1 when lr_last_before hit a definite write (for lr_const_in memo replay) */
   int *mby, *mby_at, mby_unknown; struct { int nhist, ncls, recorded; unsigned ver; } mby_of;   /* lr_mixed_by: who mixes each module in, as (class + 1) * 2 + singleton, CSR by module + 1 */
   int *rclass; struct { unsigned long hgen, nedits; unsigned shape, nver; int nclasses; } rclass_of;
-  int *cref; int ncref, ccref; struct { unsigned long hgen; unsigned shape, pgen, const_ver, par_ver; int nclasses; } cref_of;   /* [ncref] by node: elab_class_ref_at's answer - LR_BUILTIN + 1 and its core + 2, 0 for not asked yet, and the state it is of */
+  int *cref; unsigned *cref_gen, cref_cur; int ncref, ccref; struct { unsigned long hgen; unsigned shape, pgen, const_ver, par_ver; int nclasses; } cref_of;   /* [ncref] by node: elab_class_ref_at's answer - LR_BUILTIN + 1 and its core + 2, kept while cref_gen[node] == cref_cur (a clear moves cref_cur), 0 for not asked yet, and the state it is of */
   ANameHash path_w_names; struct { unsigned const_ver; int count, ndropped; unsigned char built; } path_w_of;   /* lr_path_names_none: all constant-path write/target/dropped leaf names */
   ANameHash cfo_names; struct { int builds, nhist; unsigned nt_ver; unsigned long hgen; unsigned char ready; } cfo_of;   /* lr_cfo_names: constant names with a non-main fall-out candidate */
   int *sghist_head, *sghist_next; int sghist_ncls, sghist_nhist; unsigned long sghist_hgen;   /* per-class singleton history lists for elab_singleton_made */
@@ -676,6 +689,7 @@ int lr_object_table(Compiler *c, int cls);
 int lr_walk(Compiler *c, const LrWalker *w, void *ud, int cls, int sg, int depth);
 int lr_word_gated(Compiler *c, const LrDef *d);
 int lr_ready(Compiler *c, LoadPoint p);
+int lr_jumps(const NodeTable *nt, int node);   /* may node leave the body it is in early (a return, a break, a throw)? */
 int lr_may_not_have_run(Compiler *c, const LrDef *v, LoadPoint p);
 void lr_run_points(Compiler *c);
 int lr_span(Compiler *c, int cls, const char *name, int sg, const ElabWindow *w, const LrDef **out, int cap, int *idle, int every);

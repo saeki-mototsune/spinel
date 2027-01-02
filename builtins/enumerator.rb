@@ -44,7 +44,7 @@ end
 def __enumw_sum0(recv)
   acc = __enum_sum_start(0)
   recv.each do |*values|
-    x = values.length > 1 ? values : values[0]
+    x = values.size > 1 ? values : values[0]
     __enum_sum_step(acc, yield(x))
     nil
   end
@@ -54,11 +54,17 @@ end
 def __enumw_sum1(recv, init)
   acc = __enum_sum_start(init)
   recv.each do |*values|
-    x = values.length > 1 ? values : values[0]
+    x = values.size > 1 ? values : values[0]
     __enum_sum_step(acc, yield(x))
     nil
   end
   __enum_sum_result(acc)
+end
+
+# (sum(*a), whose count only the run tells)
+def __enumw_sum_splat(recv, init = 0, *more)
+  raise ArgumentError, "wrong number of arguments (given #{more.size + 1}, expected 0..1)" unless more.empty?
+  __enumw_sum1(recv, init) { |x| yield x }
 end
 
 # (uniq's and sort_by's block take each value as it is made, ahead of the next;
@@ -80,7 +86,7 @@ end
 def __enumw_sort_by(recv)
   pairs = []
   recv.each do |*values|
-    x = values.length > 1 ? values : values[0]
+    x = values.size > 1 ? values : values[0]
     pairs << [yield(x), x]
     nil
   end
@@ -91,8 +97,35 @@ end
 def __enumw_zip1(recv, other)
   i = 0
   recv.each do |*values|
-    x = values.length > 1 ? values : values[0]
+    x = values.size > 1 ? values : values[0]
     yield([x, other[i]])
+    i += 1
+    nil
+  end
+  nil
+end
+
+# (does zip(*a) { } take __enumw_zips's walk?)
+def __enumw_zips_takes(others)
+  i = 0
+  while i < others.size
+    return false unless Array === others[i]
+    i += 1
+  end
+  i > 1
+end
+
+# (zip(a, b) { }, whose Arrays come as one)
+def __enumw_zips(recv, others)
+  i = 0
+  recv.each do |*values|
+    row = [values.size > 1 ? values : values[0]]
+    j = 0
+    while j < others.size
+      row << others[j][i]
+      j += 1
+    end
+    yield row
     i += 1
     nil
   end
@@ -133,7 +166,7 @@ def __enumw_inject0(recv)
   first = true
   acc = nil
   recv.each do |*values|
-    x = values.length > 1 ? values : values[0]
+    x = values.size > 1 ? values : values[0]
     if first
       acc = x
       first = false
@@ -148,7 +181,7 @@ end
 def __enumw_inject1(recv, init)
   acc = init
   recv.each do |*values|
-    x = values.length > 1 ? values : values[0]
+    x = values.size > 1 ? values : values[0]
     acc = yield(acc, x)
     nil
   end
@@ -211,7 +244,7 @@ def __enumw_each_slice(recv, n)
   raise ArgumentError, "invalid slice size" if n <= 0
   buf = []
   recv.each do |*values|
-    buf << (values.length > 1 ? values : values[0])
+    buf << (values.size > 1 ? values : values[0])
     r = nil
     if buf.size == n
       r = yield buf
@@ -228,7 +261,7 @@ def __enumw_each_cons(recv, n)
   raise ArgumentError, "invalid size" if n <= 0
   buf = []
   recv.each do |*values|
-    buf << (values.length > 1 ? values : values[0])
+    buf << (values.size > 1 ? values : values[0])
     buf.shift if buf.size > n
     r = nil
     r = yield buf.dup if buf.size == n

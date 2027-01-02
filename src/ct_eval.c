@@ -7,6 +7,8 @@
 #include "types.h"
 #include "builtin_names.h"
 
+int is_builtin_class_name(const char *n);   /* analyze_util.c */
+
 int sp_re_literal_match(const char *src, int len, int flags, const char *str, int slen);   /* re_lit_check.c */
 
 static void *ct_grow(void *p, int *cap, int need, size_t elem) {
@@ -233,6 +235,33 @@ static const char *ct_class_of(Mv v) {
   case MV_FLT: return "Float";
   default: return NULL;
   }
+}
+
+static int ct_named(const CtEnv *e, const CtVal *v, CtNamed *out);
+/* is v a constant the run knows by its read alone, one that reads the same where the call stands (CtEnv.self_const_stays) */
+static int ct_const_stays(const CtEnv *e, const CtVal *v) {
+  return v->k == CT_CONST && e->self_const_stays && e->self_const_stays(e->host, v->node);
+}
+/* May an Array, a Hash or a default hold v: a value the run knows, or a constant that stays, which it holds as an
+   MV_REF of its read? */
+static int ct_holdable(const CtEnv *e, CtVal *v) {
+  if (v->k == CT_VALUE && v->mv.k != MV_REF) return 1;
+  if (v->k == CT_VALUE && v->mv.i > 0) {
+    CtVal x; memset(&x, 0, sizeof x);
+    x.k = CT_CONST; x.node = (int)v->mv.i;
+    return ct_const_stays(e, &x);
+  }
+  if (!ct_const_stays(e, v)) return 0;
+  int read = v->node;
+  memset(v, 0, sizeof *v);
+  v->mv = mv_nil(); v->mv.k = MV_REF; v->mv.i = read;
+  return 1;
+}
+/* is v true or false where a condition tests it (*truth)? A class or a module is true. */
+static int ct_tested(const CtEnv *e, const CtVal *v, int *truth) {
+  if (v->k == CT_VALUE && v->mv.k != MV_REF) { *truth = mv_truthy(v->mv); return 1; }
+  *truth = 1;
+  return ct_named(e, v, &(CtNamed){0});
 }
 
 /* a plain value (not a constant or a class), one the run may look at:
@@ -673,29 +702,173 @@ static const char *ct_empty_or_write(const NodeTable *nt, int id) {
   nt_arr(nt, v, "elements", &en);
   return en ? NULL : nt_str(nt, id, "name");
 }
+/* a Symbol or String node's text, NULL for any other */
+static const char *ct_word_text(const NodeTable *nt, int id) {
+  NodeKind k = id >= 0 ? nt_kind(nt, id) : NK_NilNode;
+  return k == NK_SymbolNode ? nt_str(nt, id, "value") : k == NK_StringNode ? nt_str(nt, id, "content") : NULL;
+}
+/* Is node id a constant's read, where every write of a constant of its name in the program gives it an Array or a Hash
+   written there (`LIST = []`, `TABLE = Hash.new { ... }`)? */
+static int ct_const_container(const NodeTable *nt, int id) {
+  const char *nm = nt_kind(nt, id) == NK_ConstantReadNode ? nt_str(nt, id, "name") : NULL;
+  static const NodeKind others[] = { NK_ConstantOrWriteNode, NK_ConstantAndWriteNode, NK_ConstantOperatorWriteNode, NK_ConstantTargetNode,
+                                     NK_ConstantPathWriteNode, NK_ConstantPathOrWriteNode, NK_ConstantPathAndWriteNode,
+                                     NK_ConstantPathOperatorWriteNode, NK_ConstantPathTargetNode };
+  int found = 0;
+  if (!nm) return 0;
+  /* (a constant of the name written in any other way, or by a const_set, may be the one read) */
+  for (size_t q = 0; q < sizeof others / sizeof *others; q++)
+    NT_FOREACH_KIND(nt, others[q], w) {
+      int t = nt_ref(nt, w, "target");
+      const char *wn = nt_str(nt, t >= 0 ? t : w, "name");
+      if (!wn || !strcmp(wn, nm)) return 0;
+    }
+  NT_FOREACH_KIND(nt, NK_CallNode, k) {
+    int n = 0;
+    const char *mk = nt_str(nt, k, "name");
+    const int *av = mk && !strcmp(mk, "const_set") ? nt_call_args(nt, k, &n) : NULL;
+    const char *wn = n > 0 ? ct_word_text(nt, av[0]) : NULL;
+    if (n > 0 && wn && !strcmp(wn, nm)) return 0;
+  }
+  NT_FOREACH_KIND(nt, NK_ConstantWriteNode, w) {
+    const char *wn = nt_str(nt, w, "name");
+    if (!wn || strcmp(wn, nm)) continue;
+    int v = nt_ref(nt, w, "value"), rv = nt_kind(nt, v) == NK_CallNode ? nt_ref(nt, v, "receiver") : -1;
+    const char *cn = nt_kind(nt, rv) == NK_ConstantReadNode ? nt_str(nt, rv, "name") : NULL, *mn = cn ? nt_str(nt, v, "name") : NULL;
+    if (nt_kind(nt, v) != NK_ArrayNode && nt_kind(nt, v) != NK_HashNode &&
+        !(mn && !strcmp(mn, "new") && (!strcmp(cn, "Array") || !strcmp(cn, "Hash")))) return 0;
+    found = 1;
+  }
+  return found;
+}
+/* Is holder nm (CtEnv.esc) a constant, not an instance variable or a local? */
+static int ct_const_word(const char *nm) { return nm[0] != '@' && nm[0] != '_' && !(nm[0] >= 'a' && nm[0] <= 'z'); }
+/* The stores ct_store_only takes: they change their receiver alone, and define nothing whatever it is */
+static int ct_plain_store(const char *nm) {
+  static const char *const S[] = { "<<", "[]=", "push", "append", "unshift", "concat", "store", "merge!", "update", NULL };
+  for (int i = 0; nm && S[i]; i++) if (strcmp(S[i], nm) == 0) return 1;
+  return 0;
+}
+/* Is def d a statement of the body of a class the program names itself, no builtin one's? */
+static int ct_def_of_own_class(const NodeTable *nt, int d) {
+  NT_FOREACH_KIND(nt, NK_ClassNode, k) {
+    int n = 0, body = nt_ref(nt, k, "body"), cp = nt_ref(nt, k, "constant_path");
+    const int *b = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &n) : NULL;
+    for (int i = 0; i < n; i++)
+      if (b[i] == d) return nt_kind(nt, cp) == NK_ConstantReadNode && !is_builtin_class_name(nt_str(nt, cp, "name"));
+  }
+  return 0;
+}
+/* May the program have a method nm of its own: is it a def's name, an alias's, or one a call that makes methods names?
+   With `core`, one that an object of a builtin class may have. */
+static int ct_program_names_method(const NodeTable *nt, const char *nm, int core) {
+  static const char *const makers[] = { "alias_method", "define_method", "define_singleton_method", "attr_reader", "attr_accessor",
+                                        "attr", "def_delegator", "def_delegators", "def_instance_delegator", "def_instance_delegators", NULL };
+  NT_FOREACH_KIND(nt, NK_DefNode, d) { const char *dn = nt_str(nt, d, "name"); if (dn && !strcmp(dn, nm) && !(core && ct_def_of_own_class(nt, d))) return 1; }
+  NT_FOREACH_KIND(nt, NK_AliasMethodNode, a) {
+    const char *an = ct_word_text(nt, nt_ref(nt, a, "new_name"));
+    if (!an || !strcmp(an, nm)) return 1;
+  }
+  NT_FOREACH_KIND(nt, NK_CallNode, k) {
+    const char *mk = nt_str(nt, k, "name");
+    if (!mk || !str_in(mk, makers)) continue;
+    int n = 0;
+    const int *av = nt_call_args(nt, k, &n);
+    for (int i = 0; i < n; i++) { const char *an = ct_word_text(nt, av[i]); if (an && !strcmp(an, nm)) return 1; }
+  }
+  return 0;
+}
+/* May store nm run a method of the program's own on an argument, which may do anything: one that gives the Array, Hash
+   or String it adds (`list.concat(x)`, `table.update(x)`, `text << x`), or a key's hash or eql? (`table[x] = 1`)? With
+   `core`, an argument of a builtin class. */
+static int ct_store_converts(const NodeTable *nt, const char *nm, int core) {
+  int text = !strcmp(nm, "concat") || !strcmp(nm, "<<"), hash = !strcmp(nm, "merge!") || !strcmp(nm, "update");
+  if ((hash || !strcmp(nm, "[]=") || !strcmp(nm, "store")) &&
+      (ct_program_names_method(nt, "hash", core) || ct_program_names_method(nt, "eql?", core))) return 1;
+  int at = !strcmp(nm, "[]=");   /* (`list[x] = 1` asks x for to_int, `list[0, 1] = x` for to_ary) */
+  if (!text && !hash && !at) return 0;
+  return ct_program_names_method(nt, "method_missing", core) || ct_program_names_method(nt, "respond_to_missing?", core) ||
+         ct_program_names_method(nt, hash ? "to_hash" : at ? "to_int" : "to_str", core) ||
+         ((at || !strcmp(nm, "concat")) && ct_program_names_method(nt, "to_ary", core));
+}
+/* ...and may Kernel's Array(x), which asks x for to_ary and to_a, Enumerable's of its each? */
+static int ct_array_converts(const NodeTable *nt, int core) {
+  static const char *const asked[] = { "to_ary", "to_a", "each", "method_missing", "respond_to_missing?", NULL };
+  for (int i = 0; asked[i]; i++) if (ct_program_names_method(nt, asked[i], core)) return 1;
+  return 0;
+}
+/* Is node v a literal of a class that has store nm: an Array for push, a Hash for update, either for []=? */
+static int ct_literal_stores(const NodeTable *nt, int v, const char *nm) {
+  static const char *const hash[] = { "store", "merge!", "update", NULL };
+  NodeKind k = v >= 0 ? nt_kind(nt, v) : NK_NilNode;
+  return !strcmp(nm, "[]=") ? k == NK_ArrayNode || k == NK_HashNode : k == (str_in(nm, hash) ? NK_HashNode : NK_ArrayNode);
+}
+/* Does holder iv, an instance variable or a constant, hold an object of a class that has store nm whatever wrote it: is
+   each write of the name in the program one of such a literal, and may no writer method or instance_variable_set write
+   it? (ct_const_container has asked a constant's other writes.) */
+static int ct_holder_stores(const NodeTable *nt, const char *iv, const char *nm) {
+  static const char *const writers[] = { "attr_accessor", "attr_writer", "attr", NULL };
+  static const NodeKind writes[] = { NK_InstanceVariableWriteNode, NK_InstanceVariableOrWriteNode, NK_ConstantWriteNode,
+                                     NK_InstanceVariableAndWriteNode, NK_InstanceVariableOperatorWriteNode, NK_InstanceVariableTargetNode };
+  int found = 0;
+  for (size_t q = 0; q < sizeof writes / sizeof *writes; q++)
+    NT_FOREACH_KIND(nt, writes[q], w) {
+      const char *wn = nt_str(nt, w, "name");
+      if (!wn || strcmp(wn, iv)) continue;
+      if (q > 2 || !ct_literal_stores(nt, nt_ref(nt, w, "value"), nm)) return 0;
+      found = 1;
+    }
+  if (iv[0] != '@') return found;
+  NT_FOREACH_KIND(nt, NK_CallNode, k) {
+    const char *mk = nt_str(nt, k, "name");
+    if (mk && !strcmp(mk, "instance_variable_set")) return 0;
+    if (!mk || !str_in(mk, writers)) continue;
+    int n = 0;
+    const int *av = nt_call_args(nt, k, &n);
+    for (int i = 0; i < n; i++) { const char *an = ct_word_text(nt, av[i]); if (!an || !strcmp(an, iv + 1)) return 0; }
+  }
+  return found;
+}
 /* Is statement stmt a store into an object self holds and nothing more (`@seen << name`, `(@seen ||= []) << name`,
    `table[name] = Array(to)`)? The holder's name: the instance variable written there, or the one a macro's method
-   answers that does nothing else (`def self.table = (@table ||= {})`), where the program writes no method of the
-   store's name. NULL for any other. */
-static const char *ct_store_only(const NodeTable *nt, CtEnv *e, int stmt) {
+   answers that does nothing else (`def self.table = (@table ||= {})`, an attr_reader's), or a constant
+   (`LIST << names`), where the program writes no method of the store's name. NULL for any other. */
+static const char *ct_store_holder(const NodeTable *nt, CtEnv *e, int stmt) {
   if (nt_kind(nt, stmt) != NK_CallNode || nt_ref(nt, stmt, "block") >= 0) return NULL;
   const char *nm = nt_str(nt, stmt, "name"), *rn;
   int rv = nt_ref(nt, stmt, "receiver"), n = 0, def;
-  if (!nm || (strcmp(nm, "<<") && strcmp(nm, "[]=") && strcmp(nm, "push")) || rv < 0) return NULL;
-  NT_FOREACH_KIND(nt, NK_DefNode, d) { const char *dn = nt_str(nt, d, "name"); if (dn && !strcmp(dn, nm)) return NULL; }
+  if (!ct_plain_store(nm) || rv < 0) return NULL;
+  if (ct_program_names_method(nt, nm, 0) || ct_store_converts(nt, nm, 1)) return NULL;
   const int *av = nt_call_args(nt, stmt, &n);
-  for (int i = 0; i < n; i++) if (!ct_only_reads(nt, ct_store_arg(nt, e, av[i]))) return NULL;
-  if (nt_kind(nt, rv) == NK_InstanceVariableReadNode) return nt_str(nt, rv, "name");
+  int asks = ct_store_converts(nt, nm, 0);
+  for (int i = 0; i < n; i++) {
+    Mv g;
+    int a = nt_kind(nt, av[i]) == NK_SplatNode ? nt_ref(nt, av[i], "expression") : av[i], in = ct_store_arg(nt, e, a);
+    if (in != a && ct_array_converts(nt, 1)) return NULL;
+    /* (an object the run holds without knowing it may be one of that class) */
+    if ((asks || (in != a && ct_array_converts(nt, 0))) && (!ct_value(nt, e, in, &g) || mv_holds_ref(g))) return NULL;
+    Mv m;
+    /* (`all.push(*names)`, of an Array the run knows) */
+    if (a != av[i] ? !ct_value(nt, e, a, &m) || m.k != MV_ARR || !ct_only_reads(nt, a) : !ct_only_reads(nt, in)) return NULL;
+  }
+  if (nt_kind(nt, rv) == NK_InstanceVariableReadNode || ct_const_container(nt, rv)) return nt_str(nt, rv, "name");
   int in = rv;
   while (in >= 0 && nt_kind(nt, in) == NK_ParenthesesNode) in = ct_single(nt, nt_ref(nt, in, "body"));
   if (ct_empty_or_write(nt, in)) return ct_empty_or_write(nt, in);
   rn = nt_kind(nt, rv) == NK_CallNode && e->self_macro ? nt_str(nt, rv, "name") : NULL;
-  if (!rn || nt_ref(nt, rv, "receiver") >= 0 || nt_ref(nt, rv, "arguments") >= 0 || nt_ref(nt, rv, "block") >= 0 ||
-      (def = e->self_macro(e->host, rn)) < 0) return NULL;
+  if (!rn || nt_ref(nt, rv, "receiver") >= 0 || nt_ref(nt, rv, "arguments") >= 0 || nt_ref(nt, rv, "block") >= 0) return NULL;
+  if ((def = e->self_macro(e->host, rn)) < 0)
+    return e->self_reader && e->self_reader(e->host, rn) &&
+           snprintf(e->store_iv, sizeof e->store_iv, "@%s", rn) < (int)sizeof e->store_iv ? e->store_iv : NULL;
   int one = ct_single(nt, nt_ref(nt, def, "body"));
   while (one >= 0 && nt_kind(nt, one) == NK_ParenthesesNode) one = ct_single(nt, nt_ref(nt, one, "body"));
   if (one >= 0 && nt_kind(nt, one) == NK_InstanceVariableOrWriteNode) return ct_empty_or_write(nt, one);
   return one >= 0 && nt_kind(nt, one) == NK_InstanceVariableReadNode ? nt_str(nt, one, "name") : NULL;
+}
+/* ...and one whose holder answers the store itself, not by a method_missing of the program's */
+static const char *ct_store_only(const NodeTable *nt, CtEnv *e, int stmt) {
+  const char *held = ct_store_holder(nt, e, stmt);
+  return held && ct_program_names_method(nt, "method_missing", 0) && !ct_holder_stores(nt, held, nt_str(nt, stmt, "name")) ? NULL : held;
 }
 /* Is node id a value read, or a String of values read (`"#{name} #{type}"`)? */
 static int ct_only_prints(const NodeTable *nt, int id) {
@@ -901,8 +1074,9 @@ static int ct_eval_call(const NodeTable *nt, CtEnv *e, int call, CtVal *out) {
     int r = e->self_responds(e->host, m.s);
     return r >= 0 && ct_truth(out, r);
   }
-  /* method_defined?(:name) of self (`attr_reader n unless method_defined?(n)`), in the same way */
-  if (name && argc == 1 && !strcmp(name, "method_defined?") && e->self_method_defined && nt_ref(nt, call, "block") < 0 &&
+  /* method_defined?(:name) of self (`attr_reader n unless method_defined?(n)`), in the same way; with false, of the
+     class's own methods */
+  if (name && (argc == 1 || (argc == 2 && nt_kind(nt, av[1]) == NK_FalseNode)) && !strcmp(name, "method_defined?") && e->self_method_defined && nt_ref(nt, call, "block") < 0 &&
       ct_self_core(nt, e, call, name)) {
     Mv m;
     if (!ct_value(nt, e, av[0], &m) || (m.k != MV_SYM && m.k != MV_STR)) return 0;
@@ -924,7 +1098,7 @@ static int ct_eval_call(const NodeTable *nt, CtEnv *e, int call, CtVal *out) {
         if (is_attr_writer_family(f->name) && !strncmp(f->attrs[k], m.s, l) && !strcmp(m.s + l, "=")) return ct_truth(out, 1);
       }
     }
-    int r = e->self_method_defined(e->host, m.s);
+    int r = e->self_method_defined(e->host, m.s, argc == 1);
     return r >= 0 && ct_truth(out, r);
   }
   /* the frame's class's name, which Module#name answers frozen */
@@ -996,7 +1170,7 @@ static int ct_eval_call(const NodeTable *nt, CtEnv *e, int call, CtVal *out) {
   if (argc == 2 && r.k == MV_HASH && !strcmp(name, "fetch")) {
     CtVal d;
     Mv key;
-    if (!ct_value(nt, e, av[0], &key) || mv_holds_ref(key) || !ct_eval(nt, e, av[1], &d) || d.k != CT_VALUE || d.mv.k == MV_REF) return 0;
+    if (!ct_value(nt, e, av[0], &key) || mv_holds_ref(key) || !ct_eval(nt, e, av[1], &d) || !ct_holdable(e, &d)) return 0;
     ct_env_ran(e, "Hash", name);
     if (!mv_hash_get(r, key, &out->mv)) { *out = d; return 1; }
     if ((rval.shared || rval.tmp) && (out->mv.k == MV_ARR || out->mv.k == MV_HASH || (out->mv.k == MV_STR && !out->mv.frozen))) out->shared = 1;
@@ -1031,7 +1205,7 @@ static int ct_eval_call(const NodeTable *nt, CtEnv *e, int call, CtVal *out) {
 static int ct_test(const NodeTable *nt, CtEnv *e, int node, Mv *out) {
   CtVal v;
   if (!ct_eval(nt, e, node, &v)) return 0;
-  if (v.k == CT_VALUE) { *out = v.mv; return v.mv.k != MV_REF; }
+  if (v.k == CT_VALUE && v.mv.k != MV_REF) { *out = v.mv; return 1; }
   *out = mv_nil();
   out->k = MV_TRUE;
   return ct_named(e, &v, &(CtNamed){0});
@@ -1084,7 +1258,7 @@ int ct_eval(const NodeTable *nt, CtEnv *e, int node, CtVal *out) {
     out->mv.a = sp_xcalloc((size_t)en + 1, sizeof(Mv));
     for (int i = 0; i < en; i++) {
       CtVal ev;
-      if (nt_kind(nt, el[i]) == NK_SplatNode || !ct_eval(nt, e, el[i], &ev) || ev.k != CT_VALUE || ev.mv.k == MV_REF) return 0;
+      if (nt_kind(nt, el[i]) == NK_SplatNode || !ct_eval(nt, e, el[i], &ev) || !ct_holdable(e, &ev)) return 0;
       out->mv.a[i] = ev.mv;
       any_shared |= ev.shared || ev.tmp != 0;
     }
@@ -1101,7 +1275,7 @@ int ct_eval(const NodeTable *nt, CtEnv *e, int node, CtVal *out) {
     for (int i = 0; i < en; i++) {
       Mv k; CtVal vv;
       if (nt_kind(nt, el[i]) != NK_AssocNode || !ct_value(nt, e, nt_ref(nt, el[i], "key"), &k) ||
-          !ct_eval(nt, e, nt_ref(nt, el[i], "value"), &vv) || vv.k != CT_VALUE || vv.mv.k == MV_REF ||
+          !ct_eval(nt, e, nt_ref(nt, el[i], "value"), &vv) || !ct_holdable(e, &vv) ||
           k.k == MV_ARR || k.k == MV_HASH || k.k == MV_UNDEF || k.k == MV_FLT || (k.k == MV_STR && !(k.lit && k.frozen)))
         return 0;
       int at = out->mv.n;
@@ -1141,7 +1315,7 @@ int ct_eval(const NodeTable *nt, CtEnv *e, int node, CtVal *out) {
     CtVal lv;
     if (ct_decides_on_rstr(nt, e, nt_ref(nt, node, "left")) || !ct_eval(nt, e, nt_ref(nt, node, "left"), &lv) ||
         ((lv.k != CT_VALUE || lv.mv.k == MV_REF) && !ct_named(e, &lv, &(CtNamed){0}))) return 0;
-    if (lv.k != CT_VALUE) {   /* (a class is true) */
+    if (lv.k != CT_VALUE || lv.mv.k == MV_REF) {   /* (a class is true) */
       if (nt_kind(nt, node) == NK_AndNode) return ct_eval(nt, e, nt_ref(nt, node, "right"), out);
       *out = lv;
       return 1;
@@ -1172,7 +1346,7 @@ int ct_eval(const NodeTable *nt, CtEnv *e, int node, CtVal *out) {
     CtFx *f = ct_fx(e, CT_FX_CODE, node);
     f->block = blk;
     f->cls = ++e->ntmp;
-    out->k = CT_CODE; out->tmp = f->cls;
+    out->k = CT_CODE; out->tmp = f->cls; out->node = -1;
     ct_ivars_open(e);
     return 1;
   }
@@ -1292,20 +1466,20 @@ static int ct_step(CtEnv *e) {
    may share, is a hidden local's, written where the call stands */
 static int ct_arg_value(const NodeTable *nt, CtEnv *e, int node, CtVal *v) {
   int eval_ok = ct_eval(nt, e, node, v);
-  int known = eval_ok && v->k == CT_VALUE;
-  if (!e->more) return known;
+  int known = eval_ok && v->k == CT_VALUE, stays = eval_ok && ct_const_stays(e, v);
+  if (!e->more) return known || stays;
   if (known && (v->mv.k != MV_ARR && v->mv.k != MV_HASH && v->mv.k != MV_REF && (v->mv.k != MV_STR || (v->mv.frozen && v->mv.lit)))) return 1;
-  if (e->depth) return eval_ok && (v->k == CT_VALUE || v->k == CT_CODE || v->k == CT_PLACE);
+  if (e->depth) return eval_ok && (v->k == CT_VALUE || v->k == CT_CODE || v->k == CT_PLACE || stays);
   if (!known) {
     int cls = eval_ok && ct_named(e, v, &(CtNamed){0});   /* (a class's name: its read runs nothing) */
-    memset(v, 0, sizeof *v);
-    v->k = CT_CODE;
-    if (!cls) ct_ivars_open(e);
+    int read = stays ? v->node : -1;
+    memset(v, 0, sizeof *v); v->k = CT_CODE; v->node = read;
+    if (!stays && !cls) ct_ivars_open(e);
   }
   CtFx *f = ct_fx(e, CT_FX_CODE, node);
   f->block = node;
   f->cls = v->tmp = ++e->ntmp;
-  f->names = known;
+  f->names = known || stays;
   return 1;
 }
 static int ct_call_values(const NodeTable *nt, CtEnv *e, int call, CtVal *pv, int *np, const char **kn, CtVal *kv, int *nk) {
@@ -1465,9 +1639,11 @@ static void ct_param_holder(CtEnv *e, int param, const char *name, CtVal v) {
 static NtWalkAction ct_yields_cb(const NodeTable *nt, int id, int depth, void *ud);
 /* Argument v as an element of the Hash or Array a parameter takes: its value, or, where the run does not know it,
    the hidden local that holds it. 0 for another. */
-static int ct_arg_element(CtVal v, Mv *out) {
+static int ct_arg_element(CtEnv *e, CtVal v, Mv *out) {
   if (v.k == CT_VALUE) { *out = v.mv; return 1; }
   if (v.k != CT_CODE || !v.tmp) return 0;
+  /* (a constant's too: the element reads the local, whose write then stays) */
+  for (int i = 0; i < e->nfx; i++) if (e->fx[i].k == CT_FX_CODE && e->fx[i].cls == v.tmp) e->fx[i].names = 0;
   memset(out, 0, sizeof *out);
   out->k = MV_REF; out->i = -(long long)v.tmp;
   return 1;
@@ -1481,13 +1657,13 @@ static CtVal ct_element_val(CtVal v) {
   return v;
 }
 /* The Hash of the keywords not taken, by their Symbols in the call's order. 0 where one's value has no element. */
-static int ct_kw_hash(const char **kn, const CtVal *kv, int nk, const int *taken, CtVal *h) {
+static int ct_kw_hash(CtEnv *e, const char **kn, const CtVal *kv, int nk, const int *taken, CtVal *h) {
   memset(h, 0, sizeof *h);
   h->mv = mv_hash(nk); h->mv.n = 0;
   int any_shared = 0;
   for (int q = 0; q < nk; q++) {
     if (taken[q]) continue;
-    if (!ct_arg_element(kv[q], &h->mv.a[2 * h->mv.n + 1])) return 0;
+    if (!ct_arg_element(e, kv[q], &h->mv.a[2 * h->mv.n + 1])) return 0;
     h->mv.a[2 * h->mv.n] = mv_str(kn[q], strlen(kn[q]), MV_SYM);
     any_shared |= kv[q].k == CT_VALUE && (kv[q].shared || kv[q].tmp != 0);
     h->mv.n++;
@@ -1498,7 +1674,7 @@ static int ct_kw_hash(const char **kn, const CtVal *kv, int nk, const int *taken
 /* *d: the hidden local that holds expression node's value, written where the call stands */
 static void ct_hidden_value(CtEnv *e, int node, CtVal *d) {
   memset(d, 0, sizeof *d);
-  d->k = CT_CODE;
+  d->k = CT_CODE; d->node = -1;
   CtFx *f = ct_fx(e, CT_FX_CODE, node);
   f->block = node;
   f->cls = d->tmp = ++e->ntmp;
@@ -1506,10 +1682,10 @@ static void ct_hidden_value(CtEnv *e, int node, CtVal *d) {
 }
 /* The value of a parameter's default, or of a local's write. A class by name (`type = String`) is one the run does not
    know: a hidden local's, as an argument's (ct_arg_value), written where the call stands if the name reads the same
-   class there. */
-static int ct_default_value(const NodeTable *nt, CtEnv *e, int node, CtVal *d) {
+   class there. A parameter's stays the constant itself where that reads the same (ct_const_stays). */
+static int ct_default_value(const NodeTable *nt, CtEnv *e, int node, int param, CtVal *d) {
   if (!ct_eval(nt, e, node, d)) return 0;
-  if (d->k == CT_VALUE) return 1;
+  if (d->k == CT_VALUE || (param && ct_const_stays(e, d))) return 1;
   if (!e->more || d->k != CT_CONST || nt_kind(nt, node) != NK_ConstantReadNode) return 0;
   ct_hidden_value(e, node, d);
   return 1;
@@ -1543,7 +1719,7 @@ static int ct_bind_params(const NodeTable *nt, CtEnv *e, int def, const CtVal *p
   CtVal pk[CT_ARGS + 1];
   if (nk && !kw && krest < 0) {
     if (np) memcpy(pk, pv, (size_t)np * sizeof *pv);
-    if (!ct_kw_hash(kn, kv, nk, taken, &pk[np])) return 0;
+    if (!ct_kw_hash(e, kn, kv, nk, taken, &pk[np])) return 0;
     pv = pk; np++; nk = 0;
   }
   if (pn || (rest >= 0 && !rname) || (krest >= 0 && !kwrest) || (bp >= 0 && !bname) ||
@@ -1557,7 +1733,7 @@ static int ct_bind_params(const NodeTable *nt, CtEnv *e, int def, const CtVal *p
     CtVal d;
     const char *pname = nt_str(nt, opt[i], "name");
     if (rn + i < np) d = pv[rn + i];
-    else if (!ct_default_value(nt, e, nt_ref(nt, opt[i], "value"), &d)) return 0;
+    else if (!ct_default_value(nt, e, nt_ref(nt, opt[i], "value"), 1, &d)) return 0;
     if (nt_kind(nt, opt[i]) != NK_OptionalParameterNode || !pname || !ct_env_set(e, pname, d)) return 0;
     ct_param_holder(e, opt[i], pname, d);
   }
@@ -1567,7 +1743,7 @@ static int ct_bind_params(const NodeTable *nt, CtEnv *e, int def, const CtVal *p
     r.mv = mv_nil(); r.mv.k = MV_ARR; r.mv.n = cnt;
     r.mv.a = sp_xcalloc((size_t)cnt + 1, sizeof(Mv));
     for (int i = 0; i < cnt; i++) {
-      if (!ct_arg_element(pv[from + i], &r.mv.a[i])) return 0;
+      if (!ct_arg_element(e, pv[from + i], &r.mv.a[i])) return 0;
       r.shared |= pv[from + i].k == CT_VALUE && (pv[from + i].shared || pv[from + i].tmp != 0);
     }
     r.shared = r.shared && mv_holds_mutable(r.mv);   /* (a new Array: the elements alone are another's) */
@@ -1582,13 +1758,13 @@ static int ct_bind_params(const NodeTable *nt, CtEnv *e, int def, const CtVal *p
     if (!kname) return 0;
     if (q < nk) { d = kv[q]; used++; taken[q] = 1; }
     else if (nt_kind(nt, kws[i]) != NK_OptionalKeywordParameterNode ||
-             !ct_default_value(nt, e, nt_ref(nt, kws[i], "value"), &d)) return 0;
+             !ct_default_value(nt, e, nt_ref(nt, kws[i], "value"), 1, &d)) return 0;
     if (!ct_env_set(e, kname, d)) return 0;
     ct_param_holder(e, kws[i], kname, d);
   }
   if (kwrest) {   /* the keywords no keyword parameter took, in the call's order */
     CtVal h;
-    if (!ct_kw_hash(kn, kv, nk, taken, &h) || !ct_env_set(e, kwrest, h)) return 0;
+    if (!ct_kw_hash(e, kn, kv, nk, taken, &h) || !ct_env_set(e, kwrest, h)) return 0;
     ct_param_holder(e, krest, kwrest, h);
   }
   if (bname) {
@@ -1634,6 +1810,8 @@ static int ct_bind_params(const NodeTable *nt, CtEnv *e, int def, const CtVal *p
 static int ct_run_macro_as(const NodeTable *nt, CtEnv *e, int call, int def, CtVal *value);
 static void ct_locals_opaque(CtEnv *e);
 static void ct_residual_opaque(CtEnv *e);
+static void ct_residual_forgets(const NodeTable *nt, CtEnv *e, int stmt, int plain);
+static void ct_cvars_forget(CtEnv *e);
 static void ct_residual_touches(CtEnv *e, int stmt);
 static int ct_run_macro(const NodeTable *nt, CtEnv *e, int call, int def) { return ct_run_macro_as(nt, e, call, def, NULL); }
 
@@ -1658,7 +1836,7 @@ static NtWalkAction ct_yields_cb(const NodeTable *nt, int id, int depth, void *u
 static int ct_effect_answer(const CtEnv *e, const CtFx *f, CtVal *out);
 static int ct_names_answer(const NodeTable *nt, const CtFx *f);
 /* What the frame's last statement, which has run, answers: the names an attr_* word or a super that reaches Module's
-   declared, nil for a puts, or its value */
+   declared, a define_method's name, nil for a puts, or its value */
 static int ct_frame_answer(const NodeTable *nt, CtEnv *e, int st, CtVal *value) {
   int n = 0;
   if (nt_kind(nt, st) == NK_ParenthesesNode) {
@@ -1667,7 +1845,7 @@ static int ct_frame_answer(const NodeTable *nt, CtEnv *e, int st, CtVal *value) 
     if (n) return ct_frame_answer(nt, e, b[n - 1], value);
   }
   const CtFx *f = e->nfx ? &e->fx[e->nfx - 1] : NULL;
-  if (f && f->site == st && (ct_names_answer(nt, f) ||
+  if (f && f->site == st && (ct_names_answer(nt, f) || f->k == CT_FX_DEFINE_METHOD ||
                              (f->k == CT_FX_RESIDUAL && nt_kind(nt, st) == NK_CallNode && !strcmp(nt_str(nt, st, "name"), "puts") &&
                               ct_self_core(nt, e, st, "puts")))) {
     memset(value, 0, sizeof *value);
@@ -1787,6 +1965,11 @@ static void ct_fold_sends(const NodeTable *nt, CtEnv *e, CtFx *f, int id) {
   }
 }
 
+/* Is node v `new(...)` on self, Class's? */
+static int ct_self_new(const NodeTable *nt, CtEnv *e, int v) {
+  const char *nm = nt_kind(nt, v) == NK_CallNode && nt_ref(nt, v, "block") < 0 ? nt_str(nt, v, "name") : NULL;
+  return e->self_macro && nm && !strcmp(nm, "new") && ct_self_core(nt, e, v, nm);
+}
 /* Is node v `instance_method(name)` on self, Module's, with a name the run knows (*name)? */
 static int ct_self_instance_method(const NodeTable *nt, CtEnv *e, int v, Mv *name) {
   int argc = 0;
@@ -2423,24 +2606,25 @@ static int ct_exec_call(const NodeTable *nt, CtEnv *e, int call) {
     f->nattrs = n;
     return 1;
   }
-  /* self's alias_method, by names the frame computes */
-  if (e->self_macro && name && argc == 2 && blk < 0 && !strcmp(name, "alias_method") && ct_self_core(nt, e, call, name)) {
-    char **v = sp_xcalloc(2, sizeof *v);
+  /* self's alias_method or remove_method, by names the frame computes */
+  if (e->self_macro && name && blk < 0 && ((argc == 2 && !strcmp(name, "alias_method")) || (argc >= 1 && is_remove_method_name(name))) &&
+      ct_self_core(nt, e, call, name)) {
+    char **v = sp_xcalloc((size_t)argc, sizeof *v);
     int ok = 1;
-    for (int i = 0; i < 2 && ok; i++) {
+    for (int i = 0; i < argc && ok; i++) {
       Mv mn;
       ok = ct_value(nt, e, av[i], &mn) && (mn.k == MV_SYM || mn.k == MV_STR) && mn.s[0];
       if (ok) v[i] = ct_strdup(mn.s);
     }
     if (!ok) {
-      for (int i = 0; i < 2; i++) free(v[i]);
+      for (int i = 0; i < argc; i++) free(v[i]);
       free(v);
       return 0;
     }
     CtFx *f = ct_fx(e, CT_FX_ATTR, call);
     f->name = ct_strdup(name);
     f->attrs = v;
-    f->nattrs = 2;
+    f->nattrs = argc;
     return 1;
   }
   /* self's body's code, as text the frame computes; the caller parses it
@@ -2463,7 +2647,7 @@ static int ct_exec_call(const NodeTable *nt, CtEnv *e, int call) {
     if (!ct_value(nt, e, av[0], &cn) || !ct_const_name(cn)) return 0;
     /* a macro's value the evaluator does not know is its code, run where
        the call stands (vcode) */
-    int known = ct_eval(nt, e, av[1], &v);
+    int known = ct_eval(nt, e, av[1], &v) && v.k != CT_METHOD;   /* (an object a local holds: that local) */
     if (!known && !e->self_name) return 0;
     ct_env_ran(e, "Class", name);
     CtFx *f = ct_fx(e, CT_FX_CONST_SET, call);
@@ -2530,6 +2714,20 @@ static int ct_exec_one(const NodeTable *nt, CtEnv *e, int n) {
       f->val = v;
       ct_fx_snap(e, f);
       return ct_env_write(e, nm, v, n);
+    }
+    /* `type ||= String`, `limit ||= 3`: what it holds is a class, or nil or false, and the value a constant that stays or a plain one */
+    int truth;
+    if (l && !l->stale && ct_tested(e, l, &truth)) {
+      if (truth) return 1;
+      if (ct_eval(nt, e, nt_ref(nt, n, "value"), &v) &&
+          (ct_const_stays(e, &v) || (v.k == CT_VALUE && (v.mv.k == MV_NIL || v.mv.k == MV_TRUE || v.mv.k == MV_FALSE || v.mv.k == MV_INT || v.mv.k == MV_SYM ||
+                                                        (v.mv.k == MV_STR && v.mv.frozen && v.mv.lit))))) {
+        CtFx *f = ct_fx(e, CT_FX_LOCAL, n);
+        f->name = ct_strdup(nm);
+        f->val = v;
+        ct_fx_snap(e, f);
+        return ct_env_write(e, nm, v, n);
+      }
     }
     if (!e->more || !l || (l->k == CT_VALUE && l->stale) || (l->k != CT_VALUE && l->k != CT_PLACE)) return 0;
     if (l->k == CT_VALUE && l->mv.k == MV_REF) return 0;   /* (an object of a table, which may be nil or false) */
@@ -2649,9 +2847,26 @@ static int ct_exec_one(const NodeTable *nt, CtEnv *e, int n) {
       return ct_env_write(e, nm, v, n);
     }
     if (nt_int(nt, n, "depth", 0) == 0 && !e->blk && e->self_macro && e->more && nt_kind(nt, nt_ref(nt, n, "value")) == NK_ConstantReadNode &&
-        ct_default_value(nt, e, nt_ref(nt, n, "value"), &v) && v.k == CT_CODE) return ct_env_write(e, nm, v, n);
+        ct_default_value(nt, e, nt_ref(nt, n, "value"), 0, &v) && v.k == CT_CODE) return ct_env_write(e, nm, v, n);
     if (nt_int(nt, n, "depth", 0) == 0 && !e->blk && e->self_macro && e->more && ct_run_value(nt, nt_ref(nt, n, "value"))) {
       ct_hidden_value(e, nt_ref(nt, n, "value"), &v);
+      return ct_env_write(e, nm, v, n);
+    }
+    /* (an object of the class, `item = new(name)`: made there whether the kept code reads it or not, and its
+       initialize may do what a statement left as written may) */
+    if (nt_int(nt, n, "depth", 0) == 0 && !e->blk && e->more && ct_self_new(nt, e, nt_ref(nt, n, "value"))) {
+      int made = nt_ref(nt, n, "value");
+      memset(&v, 0, sizeof v);
+      v.k = CT_METHOD;
+      CtFx *f = ct_fx(e, CT_FX_LOCAL, n);
+      f->name = ct_strdup(nm);
+      f->val = v;
+      f->runs = 1;
+      ct_fx_snap(e, f);
+      ct_residual_forgets(nt, e, made, 0);
+      ct_cvars_forget(e);
+      if (e->self_sends_computed && e->self_sends_computed(e->host, made)) ct_residual_opaque(e);
+      else ct_residual_touches(e, made);
       return ct_env_write(e, nm, v, n);
     }
     /* (a lambda or a proc written there: the object the local holds, which the kept code calls) */
@@ -2995,7 +3210,8 @@ static void ct_residual_mutates(const NodeTable *nt, CtEnv *e, int id) {
     }
     else if (h)
       for (int i = 0; i < e->nesc; i++)
-        if (strcmp(e->esc[i].into, h) == 0 && (!store || e->esc[i].direct)) ct_stale_obj(e, e->esc[i].obj);
+        /* (what a constant holds, a variable may: `t = LIST`) */
+        if (ct_const_word(e->esc[i].into) || (strcmp(e->esc[i].into, h) == 0 && (!store || e->esc[i].direct))) ct_stale_obj(e, e->esc[i].obj);
     /* (a receiver that is a call on a holder the objects escaped into: `@params[n][1]`) */
     if (rv >= 0 && !h && !ct_literal_kind(nt_kind(nt, rv)))
       for (int i = 0; i < e->nesc; i++) if (ct_names_holder(nt, rv, e->esc[i].into)) ct_stale_obj(e, e->esc[i].obj);
@@ -3246,16 +3462,29 @@ static void ct_residual_forgets(const NodeTable *nt, CtEnv *e, int stmt, int pla
   ct_residual_takes(nt, e, nt_ref(nt, stmt, "value"), in);
 }
 
-/* ...for a store into the object self's instance variable iv holds (ct_store_only): that object alone changes, and what
-   is stored may be reached through the variable from now on */
+/* ...for a store into the object self's instance variable, or the constant, iv holds (ct_store_only): that object alone
+   changes, and what is stored may be reached through it from now on */
 static void ct_store_forgets(const NodeTable *nt, CtEnv *e, int stmt, const char *iv) {
   int n = 0;
   const int *av = nt_call_args(nt, stmt, &n);
   const CtLocal *l = ct_ivar(e, iv);
   if (l && l->v.k == CT_VALUE && (l->v.mv.k == MV_ARR || l->v.mv.k == MV_HASH)) ct_stale_obj(e, l->v.mv);
-  for (int i = 0; i < e->nesc; i++) if (strcmp(e->esc[i].into, iv) == 0 && e->esc[i].direct) ct_stale_obj(e, e->esc[i].obj);
-  for (int i = 0; i < n; i++) ct_residual_takes(nt, e, ct_store_arg(nt, e, av[i]), (CtResCtx){ iv, 1, 0, 0, 0 });
-  ct_ivar_forget(e, iv);
+  /* (the variable may hold what a constant does, `@last = LISTS.last`; a constant's own value, written where it is
+     (ct_const_container), is nothing that was stored) */
+  int into_const = ct_const_word(iv);
+  for (int i = 0; i < e->nesc && !into_const; i++)
+    if (ct_const_word(e->esc[i].into) || (strcmp(e->esc[i].into, iv) == 0 && e->esc[i].direct)) ct_stale_obj(e, e->esc[i].obj);
+  int copies = ct_copy_call(nt_str(nt, stmt, "name"));
+  for (int i = 0; i < n; i++) {
+    int a = ct_store_arg(nt, e, av[i]);
+    Mv m;
+    if (copies && ct_value(nt, e, a, &m) && (m.k == MV_ARR || m.k == MV_HASH) && !mv_holds_container(m)) {
+      int budget = 4096;   /* (its elements are stored, not the Array or Hash itself) */
+      ct_rstr_add(e, m, 0, &budget);
+    }
+    else ct_residual_takes(nt, e, a, (CtResCtx){ iv, 1, 0, 0, 0 });
+  }
+  if (!into_const) ct_ivar_forget(e, iv);
 }
 
 /* Is statement n Kernel#raise on self (`raise ArgumentError, "..."`)? What

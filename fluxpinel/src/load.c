@@ -520,7 +520,7 @@ static const char *fx_parse_in(const char *path, const char *real, char *buf, si
      to 0, so the start goes in after it */
   parser.node_id = L.node_ids;
   s->root = pm_parse(&parser);
-  if (parser.encoding != PM_ENCODING_UTF_8_ENTRY) fx_other_encodings = 1;
+  if (parser.encoding != PM_ENCODING_UTF_8_ENTRY) fx_other_encodings = sp_re_any_encoding = 1;
   /* the start depends on a field of the parser of prism: stop if a new
      prism counts in another way */
   if (s->root->node_id <= L.node_ids || s->root->node_id > parser.node_id) fx_side_broken(s->root->node_id);
@@ -1694,13 +1694,17 @@ static const char *fx_gem_default;
 static const char *fx_gem_roots(void) {
   static char *roots;
   if (roots) return roots;
-  const char *home = getenv("GEM_HOME"), *path = getenv("GEM_PATH");
+  char *home = sp_env_dup("GEM_HOME"), *path = sp_env_dup("GEM_PATH");
   if ((home && *home) || (path && *path)) {
     size_t n = (home ? strlen(home) : 0) + (path ? strlen(path) : 0) + 2;
     roots = malloc(n);
     snprintf(roots, n, "%s" FX_PATH_SEP_S "%s", home ? home : "", path ? path : "");
+    free(home);
+    free(path);
     return roots;
   }
+  free(home);
+  free(path);
   char buf[4096];
   size_t n = 0;
   FILE *p = popen("ruby -e \"print Gem.default_dir, 0.chr, Gem.path.join(File::PATH_SEPARATOR)\" 2>/dev/null", "r");
@@ -1957,12 +1961,34 @@ static int fx_library_known(const char *name) {
   return found || fx_lib_in(name, fx_runtime_libs);
 }
 
+/* io/console is a feature of the runtime (IO.console, winsize, raw, ...)
+   and a package file beside it (getpass, echo=, the cursor methods): the
+   runtime's part goes on before the file loads over it, under the name the
+   generated table's winsize row asks for, however the require spelled it */
+static void fx_io_console_on(void) {
+  fx_feature_loaded = 1;
+  fx_console_loaded = 1;
+  fx_feature_add("io/console");
+  fx_methods_gen++;
+}
+/* Is the file a require found the package's io/console.rb (reached through
+   $LOAD_PATH, a directory of it naming packages/io)? */
+static int fx_is_io_console_pkg(const char *found) {
+  char *pkg = fx_real_path(sp_sprintf("%s/io/io/console.rb", FX_PACKAGES_DIR));
+  char *real = pkg ? fx_real_path(found) : NULL;
+  int same = pkg && real && !strcmp(pkg, real);
+  free(pkg);
+  free(real);
+  return same;
+}
+
 static sp_RbVal fx_require_lib_run(const char *name) {
   static const char *const preloaded[] = { "set", NULL };
   if (fx_autoload_provided(name)) return sp_box_bool(0);
   char *feature = NULL;
   char *found = fx_load_path_find_as(name, &feature);
   if (found) {
+    if (fx_is_io_console_pkg(found)) fx_io_console_on();
     if (!fx_load_once_as(found, feature, NULL, name)) return sp_box_bool(0);
     return L.ctl == FX_CTL_NONE ? sp_box_bool(1) : sp_box_nil();
   }
@@ -1985,12 +2011,17 @@ static sp_RbVal fx_require_lib_run(const char *name) {
   char *real = pkg ? fx_real_path(sp_sprintf("%s.rb", path)) : NULL;
   if (real) {
     struct stat st;
+    if (nl == 10 && !strncmp(name, "io/console", 10)) fx_io_console_on();   /* (io/console.rb too) */
     extra = sp_sprintf("%s.share.rb", path);
     int has_extra = fx_path_embedded(extra) ? fx_embed_find(extra) >= 0 : !stat(extra, &st);
     /* (set and set.rb are one library) */
     const int pre = fx_lib_in(sp_sprintf("%.*s", (int)nl, name), preloaded);
     fx_load_preloaded = pre;
+    /* random/formatter: the interpreter wires the package's module into Random itself (lib/fluxpinel/random) */
+    const int formatter = !strcmp(name, "random/formatter");
+    if (formatter) fx_load_once(strdup(fx_dir_path(FX_LIB_DIR, "/fluxpinel/random/formatter.rb")), NULL);
     int ran = fx_load_once_as(real, NULL, has_extra ? extra : NULL, name);
+    if (formatter) fx_load_once(strdup(fx_dir_path(FX_LIB_DIR, "/fluxpinel/random/formatter_class.rb")), NULL);
     /* (a require that waited for the package waits for the add-on below as well) */
     const int after = ran || fx_load_waited;
     /* pty: PTY.open and the block form of PTY.spawn, which the package

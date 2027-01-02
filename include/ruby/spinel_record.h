@@ -35,7 +35,8 @@ VALUE rb_class_new_instance_kw(int, const VALUE *, VALUE, int);
     X(rb_cRange, "Range", 0) \
     X(rb_cProc, "Proc", 0) \
     X(rb_cStruct, "Struct", 0) \
-    X(rb_cThread, "Thread", 0)
+    X(rb_cThread, "Thread", 0) \
+    X(rb_cEncoding, "Encoding", 0)
 #define SP_CEXT_DECLARE(var, name, module) extern VALUE var;
 SP_CEXT_BUILTINS(SP_CEXT_DECLARE)
 #undef SP_CEXT_DECLARE
@@ -45,11 +46,34 @@ VALUE rb_define_class_under(VALUE, const char *, VALUE);
 VALUE rb_define_module(const char *);
 VALUE rb_define_module_under(VALUE, const char *);
 void rb_define_method(VALUE, const char *, VALUE (*)(ANYARGS), int);
+void rb_define_protected_method(VALUE, const char *, VALUE (*)(ANYARGS), int);
 void rb_define_private_method(VALUE, const char *, VALUE (*)(ANYARGS), int);
 void rb_define_singleton_method(VALUE, const char *, VALUE (*)(ANYARGS), int);
 void rb_define_module_function(VALUE, const char *, VALUE (*)(ANYARGS), int);
 #define rb_define_global_const(name, value) rb_define_const(rb_cObject, (name), (value))
 #define rb_define_global_function(name, fn, arity) rb_define_module_function(rb_mKernel, (name), (fn), (arity))
+
+#if defined(__cplusplus) && __cplusplus >= 201103L
+/* In C++ a typed method or captureless lambda needs a cast to VALUE (*)(...). */
+extern "C++" {
+template <typename... Args>
+static inline VALUE (*sp_cext_method(VALUE (*f)(Args...)))(...) {
+    return reinterpret_cast<VALUE (*)(...)>(reinterpret_cast<void (*)(void)>(f));
+}
+#define SP_CEXT_METHOD_OVERLOAD(name)                                               \
+    template <typename F> static inline auto name(VALUE owner, const char *method,  \
+                                                  F f, int arity)                   \
+        -> decltype((void)sp_cext_method(+f)) {                                    \
+        name(owner, method, sp_cext_method(+f), arity);                             \
+    }
+SP_CEXT_METHOD_OVERLOAD(rb_define_method)
+SP_CEXT_METHOD_OVERLOAD(rb_define_private_method)
+SP_CEXT_METHOD_OVERLOAD(rb_define_singleton_method)
+SP_CEXT_METHOD_OVERLOAD(rb_define_module_function)
+#undef SP_CEXT_METHOD_OVERLOAD
+}
+#endif
+
 void rb_define_alloc_func(VALUE, VALUE (*)(VALUE));
 void rb_define_const(VALUE, const char *, VALUE);
 void rb_const_set(VALUE, ID, VALUE);
@@ -74,6 +98,12 @@ static inline VALUE rb_define_class_id_under(VALUE outer, ID id, VALUE superclas
 static inline VALUE rb_define_module_id_under(VALUE outer, ID id) {
     return rb_define_module_under(outer, rb_id2name(id));
 }
+int rb_is_const_id(ID);
+int rb_is_global_id(ID);
+int rb_is_instance_id(ID);
+int rb_is_class_id(ID);
+int rb_is_local_id(ID);
+int rb_is_attrset_id(ID);
 VALUE rb_str_new(const char *, long);
 VALUE rb_str_new_cstr(const char *);
 #define rb_str_new2 rb_str_new_cstr
@@ -83,8 +113,11 @@ VALUE rb_to_symbol(VALUE);
 #define rb_to_id(v) SYM2ID(rb_to_symbol(v))
 #define rb_intern_str(v) SYM2ID(rb_str_intern(v))
 VALUE rb_funcall(VALUE, ID, int, ...);
+VALUE rb_check_funcall(VALUE, ID, int, const VALUE *);
 VALUE rb_funcallv(VALUE, ID, int, const VALUE *);
 #define rb_funcall2 rb_funcallv
+/* rb_funcallv with the running C method's block */
+VALUE rb_funcall_passing_block(VALUE, ID, int, const VALUE *);
 /* a send whose argument count is the Array's, known only when it runs */
 VALUE rb_apply(VALUE, ID, VALUE);
 #define rb_proc_call(proc, args) rb_apply((proc), rb_intern("call"), (args))
@@ -94,6 +127,13 @@ VALUE rb_apply(VALUE, ID, VALUE);
 #define rb_struct_aref(s, key) rb_funcall((s), rb_intern("[]"), 1, (key))
 #define rb_struct_aset(s, key, v) rb_funcall((s), rb_intern("[]="), 2, (key), (v))
 #define rb_struct_getmember(s, id) rb_struct_aref((s), ID2SYM(id))
+/* initialize, sent as CRuby's rb_obj_call_init sends it: with the C
+   method's block (nokogiri's Node.new { ... }), its value dropped */
+#define rb_obj_call_init(obj, argc, argv) ((void)rb_funcall_passing_block((obj), rb_intern("initialize"), (argc), (argv)))
+/* Thread.current and its fiber-local values */
+#define rb_thread_current() rb_funcall(rb_cThread, rb_intern("current"), 0)
+#define rb_thread_local_aref(thread, id) rb_funcall((thread), rb_intern("[]"), 1, ID2SYM(id))
+#define rb_thread_local_aset(thread, id, value) rb_funcall((thread), rb_intern("[]="), 2, ID2SYM(id), (value))
 /* Class.new during Init: a class with no constant of its own */
 VALUE rb_class_new(VALUE);
 static inline VALUE rb_define_class_id(ID id, VALUE super) {
@@ -111,6 +151,7 @@ typedef rb_block_call_func *rb_block_call_func_t;
 VALUE rb_proc_new(rb_block_call_func_t, VALUE);
 void rb_set_end_proc(void (*)(VALUE), VALUE);
 VALUE rb_block_call(VALUE, ID, int, const VALUE *, rb_block_call_func_t, VALUE);
+VALUE rb_obj_instance_variables(VALUE);
 VALUE rb_iv_get(VALUE, const char *);
 VALUE rb_iv_set(VALUE, const char *, VALUE);
 VALUE rb_ivar_get(VALUE, ID);
@@ -120,11 +161,15 @@ VALUE rb_ivar_defined(VALUE, ID);
 VALUE rb_const_get(VALUE, ID);
 VALUE rb_const_get_at(VALUE, ID);
 int rb_const_defined(VALUE, ID);
+int rb_const_defined_at(VALUE, ID);
 VALUE rb_eval_string(const char *);
 /* The recorder collects the literal global reads for the compiler. */
 #define rb_stdin rb_eval_string("$stdin")
 #define rb_stdout rb_eval_string("$stdout")
 #define rb_stderr rb_eval_string("$stderr")
+VALUE rb_catch_obj(VALUE, rb_block_call_func_t, VALUE);
+void rb_throw_obj(VALUE, VALUE) SP_CEXT_NORETURN;
+VALUE rb_eval_string_protect(const char *, int *);
 VALUE rb_catch(const char *, rb_block_call_func_t, VALUE);
 void rb_throw(const char *, VALUE) SP_CEXT_NORETURN;
 void rb_iter_break(void) SP_CEXT_NORETURN;
@@ -162,9 +207,14 @@ VALUE sp_cext_convert_must(VALUE, int, const char *, const char *, VALUE);
         ? rb_funcall(sp_mb_klass_, rb_intern("public_method_defined?"), 1, sp_mb_name_) \
         : rb_funcall(sp_mb_klass_, rb_intern("method_defined?"), 1, sp_mb_name_)) || \
   (!sp_mb_public_ && RTEST(rb_funcall(sp_mb_klass_, rb_intern("private_method_defined?"), 1, sp_mb_name_))); })
+#define rb_ary_to_ary(v) ({ VALUE sp_aa_v_ = (v); \
+  VALUE sp_aa_a_ = rb_check_convert_type(sp_aa_v_, T_ARRAY, "Array", "to_ary"); \
+  NIL_P(sp_aa_a_) ? rb_ary_new_from_args(1, sp_aa_v_) : sp_aa_a_; })
 #define rb_obj_respond_to(obj, id, priv) \
   RTEST(rb_funcall((obj), rb_intern("respond_to?"), 2, ID2SYM(id), (priv) ? Qtrue : Qfalse))
 VALUE rb_any_to_s(VALUE);
+VALUE rb_str_to_str(VALUE);
+VALUE rb_String(VALUE);
 /* rb_obj_as_string is a macro, not a bridge function, so the scanner sees its to_s as a literal name */
 VALUE sp_cext_obj_as_string(VALUE, VALUE);
 #define rb_obj_as_string(v) ({ VALUE sp_os_v_ = (v); \

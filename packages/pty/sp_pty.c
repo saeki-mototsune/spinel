@@ -41,7 +41,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <fcntl.h>
-#include <pwd.h>
+#include "sp_userdb.h"
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,8 +51,6 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-extern char **environ;
 
 /* "Errno::ENOENT" and friends for the errnos a spawn meets; the parent
    otherwise, as lib/sp_process.c raises them. */
@@ -202,12 +200,20 @@ static int sp_pty_find_exe(const char *prog, const char *path, char *out, size_t
    $SHELL, else the password entry of $USER (or the login name), else
    /bin/sh. */
 static const char *sp_pty_login_shell(void) {
-  const char *sh = getenv("SHELL");
+  const char *sh = sp_env_get("SHELL");
   if (sh) return sh;
-  const char *user = getenv("USER");
-  if (!user) user = getlogin();
-  struct passwd *pw = user ? getpwnam(user) : NULL;
-  return pw && pw->pw_shell ? pw->pw_shell : "/bin/sh";
+  char *name = sp_env_dup("USER");
+  const char *user = name ? name : getlogin();
+  struct passwd pw;
+  char *buf = user ? sp_userdb_user(user, &pw) : NULL;
+  free(name);
+  if (!buf || !pw.pw_shell) { free(buf); return "/bin/sh"; }
+  size_t n = strlen(pw.pw_shell);
+  char *r = sp_str_alloc_raw(n + 1);
+  memcpy(r, pw.pw_shell, n + 1);
+  sp_str_set_len(r, n);
+  free(buf);
+  return r;
 }
 
 /* Run `args` (an Array of Strings; one String with a shell character runs
@@ -255,9 +261,11 @@ sp_int sp_pty_spawn_child(sp_int master, sp_int writer, sp_RbVal env, sp_RbVal a
 
   /* the program's path, searched on the PATH the child will have */
   const char *first = na > 0 ? sp_rbval_string_bytes(sp_json_aref_fn(args, 0)) : sp_pty_login_shell();
+  SP_GC_ROOT_STR(first);
   int via_shell = na <= 1 && strpbrk(first, " \t\n*?{}[]<>()~&|\\$;'`\"#=%") != NULL;
   const char *prog = via_shell ? "/bin/sh" : first;
-  const char *path = getenv("PATH");
+  char *own_path = sp_env_dup("PATH");
+  const char *path = own_path;
   for (sp_int k = 0; k < ne; k++) {
     sp_RbVal key, val;
     sp_json_hpair_fn(env, k, &key, &val);
@@ -265,6 +273,7 @@ sp_int sp_pty_spawn_child(sp_int master, sp_int writer, sp_RbVal env, sp_RbVal a
   }
   char exe[4096];
   int fe = sp_pty_find_exe(prog, path ? path : "/usr/bin:/bin", exe, sizeof exe);
+  free(own_path);
   if (fe) {
     sp_pty_close2(m, wfd);
     sp_pty_raise_errno(fe, first);
@@ -284,13 +293,13 @@ sp_int sp_pty_spawn_child(sp_int master, sp_int writer, sp_RbVal env, sp_RbVal a
   for (int i = 1; i <= ai; i++) sh_argv[i + 1] = argv[i];
 
   /* envp: environ less every name `env` mentions, then the ones it sets */
-  char **envp = environ;
+  char **cur = sp_env_snapshot(), **envp = cur;
   char **built = NULL;
   char **owned = NULL;
   int nowned = 0;
   if (ne > 0) {
     sp_int nenv = 0;
-    while (environ && environ[nenv]) nenv++;
+    while (cur[nenv]) nenv++;
     built = malloc(sizeof(char *) * (size_t)(nenv + ne + 1));
     owned = malloc(sizeof(char *) * (size_t)(ne + 1));
     if (!built || !owned) sp_oom_die();
@@ -300,9 +309,9 @@ sp_int sp_pty_spawn_child(sp_int master, sp_int writer, sp_RbVal env, sp_RbVal a
       for (sp_int k = 0; k < ne && !shadowed; k++) {
         sp_RbVal key, val;
         sp_json_hpair_fn(env, k, &key, &val);
-        shadowed = sp_pty_env_names(environ[i], sp_rbval_string_bytes(key));
+        shadowed = sp_pty_env_names(cur[i], sp_rbval_string_bytes(key));
       }
-      if (!shadowed) built[ei++] = environ[i];
+      if (!shadowed) built[ei++] = cur[i];
     }
     for (sp_int k = 0; k < ne; k++) {
       sp_RbVal key, val;
@@ -383,6 +392,7 @@ sp_int sp_pty_spawn_child(sp_int master, sp_int writer, sp_RbVal env, sp_RbVal a
   free(argv);
   free(sh_argv);
   free(built);
+  free(cur);
   for (int i = 0; i < nowned; i++) free(owned[i]);
   free(owned);
   if (err_pipe[1] >= 0) close(err_pipe[1]);

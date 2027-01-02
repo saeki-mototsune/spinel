@@ -107,15 +107,17 @@ module URI
       u = nil
       pw = nil
       if v.is_a?(Array)
+        raise ArgumentError, "wrong number of arguments (given #{v.size}, expected 1..2)" if v.empty? || v.size > 2
         u = v[0]
         pw = v[1]
+        u, pw = URI.split_userinfo(u) unless pw
       else
         u, pw = URI.split_userinfo(v)
       end
       check_user(u)
       check_password(pw, u)
       set_userinfo(URI.join_userinfo(u, pw))
-      v
+      [u, pw]
     end
 
     # The user, a ":" in it splitting off the password, as CRuby's #user=
@@ -1289,23 +1291,50 @@ module URI
   end
   private_class_method :default_schemes
 
+  # Threads share the registry: each use stands between Lock__.lock and
+  # Lock__.unlock, with no call of a method in it (sp_sched_table_lock).
+  module Lock__
+    native_func :lock,   [], :void, "sp_sched_table_lock"
+    native_func :unlock, [], :void, "sp_sched_table_unlock"
+  end
+  private_constant :Lock__
+
   def self.schemes
-    @schemes ||= default_schemes
+    table = @schemes
+    return table if table
+    made = default_schemes
+    Lock__.lock
+    @schemes ||= made
+    Lock__.unlock
+    @schemes
   end
   private_class_method :schemes
 
   def self.register_scheme(scheme, klass)
-    schemes[scheme.to_s.upcase] = klass
+    table = schemes
+    name = scheme.to_s.upcase
+    Lock__.lock
+    table[name] = klass
+    Lock__.unlock
+    klass
   end
 
   def self.scheme_list
-    schemes.dup
+    table = schemes
+    Lock__.lock
+    list = table.dup
+    Lock__.unlock
+    list
   end
 
   # The class a scheme's URI is, +default+ for one not registered.
   def self.scheme_class(scheme, default = Generic)
     return default if scheme.nil? || !scheme.ascii_only?
-    k = schemes[scheme.upcase]
+    table = schemes
+    name = scheme.upcase
+    Lock__.lock
+    k = table[name]
+    Lock__.unlock
     k.nil? ? default : k
   end
 
@@ -2047,7 +2076,7 @@ module URI
 
   # The user and the password either side of a userinfo's first ":".
   def self.split_userinfo(ui)
-    return [nil, nil] if ui.nil? || ui.empty?
+    return [nil, nil] if !ui || ui.empty?
     parts = ui.split(":", 2)
     [parts[0], parts[1]]
   end

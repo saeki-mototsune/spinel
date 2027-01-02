@@ -412,6 +412,24 @@ static void fx_spawn_opts_known(sp_RbVal opts, int system) {
   }
 }
 
+static void fx_flush_std_io(void) {
+  sp_RbVal vo = fx_gvar_get("$stdout");
+  sp_RbVal ve = fx_gvar_get("$stderr");
+  SP_GC_ROOT_RBVAL(vo);
+  SP_GC_ROOT_RBVAL(ve);
+  if (fx_is_io(vo)) {
+    sp_File *fo = (sp_File *)vo.v.p;
+    if (fo && fo != sp_io_stdout() && fo != sp_io_stderr())
+      FX_UNLOCKED(sp_io_flush_std_file(fo));
+  }
+  if (fx_is_io(ve)) {
+    sp_File *fe = (sp_File *)ve.v.p;
+    if (fe && fe != sp_io_stdout() && fe != sp_io_stderr() &&
+        (!fx_is_io(vo) || fe != (sp_File *)vo.v.p))
+      FX_UNLOCKED(sp_io_flush_std_file(fe));
+  }
+}
+
 /* spawn(env, cmd, *args, opts): the pid of the child. A leading Hash is
    the environment, a trailing one the options; the command is a String (a
    command line when it is alone) or [program, argv0]; an Array of Strings
@@ -455,6 +473,22 @@ static sp_int fx_spawn(int argc, sp_RbVal *argv) {
   SP_GC_ROOT_RBVAL(past);
   sp_PolyArray *o = fx_spawn_opts(opts, env, past);
   SP_GC_ROOT(o);
+  {
+    const int depth = fx_fs()->depth;
+    FX_TRY_PUSH();
+    if (setjmp(sp_exc_stack[sp_exc_top - 1]) == 0) {
+      fx_flush_std_io();
+      sp_exc_top--;
+    } else {
+      FX_TRY_LANDED(depth);
+      sp_int own = o->len > 7 ? o->data[7].v.i : 0;
+      for (int i = 0; i < 3; i++)
+        if ((own & (1 << i)) && o->data[i].tag == SP_TAG_INT && o->data[i].v.i >= 0)
+          close((int)o->data[i].v.i);
+      if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();
+      fx_reraise(fx_caught());
+    }
+  }
   sp_int pid;
   FX_UNLOCKED(pid = sp_process_spawn(cmd, sp_box_poly_array(args), sp_box_poly_array(o)));
   return pid;
@@ -878,6 +912,7 @@ static int fx_process_kernel(const char *name, int argc, sp_RbVal *argv, sp_RbVa
   if (FX_IS("`") && argc == 1) {
     const char *cmd = sp_poly_arg_str_chk(argv[0]), *s;
     SP_GC_ROOT_STR(cmd);
+    fx_flush_std_io();
     FX_UNLOCKED_ROOT(s = sp_backtick(cmd), SP_GC_ROOT_STR(s));
     *out = sp_box_str_new(s);
     return 1;
@@ -1028,7 +1063,7 @@ static int fx_gc_fn(const char *name, int argc, sp_RbVal *argv, sp_RbVal *out) {
     return 1;
   }
   /* GC.stat, GC.stat(nil) and GC.stat(hash): a Hash of the statistics with
-     Spinel's String keys, written into hash when one is given. GC.stat(foo: 1)
+     Symbol keys, written into hash when one is given. GC.stat(foo: 1)
      writes them into a new Hash of the keywords. */
   if (FX_IS("stat") && argc > 1) fx_arity_error(argc, 0, 1, 0);
   if (FX_IS("stat") && (argc == 0 || argv[0].tag == SP_TAG_NIL || fx_is_hash(argv[0]))) {
@@ -1036,14 +1071,10 @@ static int fx_gc_fn(const char *name, int argc, sp_RbVal *argv, sp_RbVal *out) {
     sp_PolyPolyHash *h = argc == 0 || argv[0].tag == SP_TAG_NIL ? sp_PolyPolyHash_new()
                          : kw ? fx_hash_dup(sp_poly_as_poly_poly_hash(argv[0])) : fx_hash_mut(argv[0], "stat");
     SP_GC_ROOT(h);
-    sp_StrIntHash *s = sp_gc_stat();
+    sp_SymPolyHash *s = sp_gc_stat_syms();
     SP_GC_ROOT(s);
-    sp_RbVal k = sp_box_nil();
-    SP_GC_ROOT_RBVAL(k);
-    for (sp_int i = 0; i < SP_HLEN(s); i++) {
-      k = sp_box_str_new(s->order[i]);
-      sp_PolyPolyHash_set(h, k, sp_box_int(sp_StrIntHash_get(s, s->order[i])));
-    }
+    for (sp_int i = 0; i < SP_HLEN(s); i++)
+      sp_PolyPolyHash_set(h, sp_box_sym(s->order[i]), sp_SymPolyHash_get(s, s->order[i]));
     *out = argc == 1 && !kw && argv[0].tag != SP_TAG_NIL ? argv[0] : fx_hash_box(h);
     return 1;
   }

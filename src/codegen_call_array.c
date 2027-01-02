@@ -1952,7 +1952,8 @@ static int concat_converter_mi(Compiler *c, int host, int op, int cid) {
   int mi = cplan_to_ary_method(c, host, op, cid);
   /* (one made of method_missing whose result is typed as no Array) */
   if (cplan_made_to_ary(c, mi) && !ty_is_array((TyKind)c->scopes[mi].ret) && c->scopes[mi].ret != TY_POLY) return -1;
-  return mi >= 0 && c->scopes[mi].nparams == 0 ? mi : -1;
+  /* Dispatch owns the zero-argument call, including defaults and arity errors. */
+  return mi;
 }
 
 /* Capture before any later conversion this lowering may perform. Direct
@@ -1982,6 +1983,8 @@ static int prepare_concat_operands(Compiler *c, int id, const int *argv, int arg
       }
       int cid = ty_object_class(r.as_ty);
       out[i].conversion = cplan_to_ary_conversion(c, id, argv[i], cid, mi);
+      /* A switch uses its own base method for the common return layout. */
+      if (out[i].conversion.mi >= 0) mi = out[i].conversion.mi;
       out[i].conv_mi = mi;
       out[i].obj_ty = r.as_ty;
       out[i].obj_boxed = r.kind == RK_BOXED;
@@ -2027,7 +2030,7 @@ static void emit_concat_hold(Compiler *c, int node, TyKind type, int boxed, int 
    argument effects upstream. Capture each operand before later callbacks
    and append only when all conversions succeed. bulk admits the single
    Integer block append; it does not change capture policy. */
-/* concat on a narrowed pointer array (an Array of Integer or Float rows,
+/* concat on a narrowed pointer array (an Array of typed rows,
    narrow_object_arrays): each operand is a table of the same kind, its row
    pointers appended in order. Every operand runs first, then a frozen
    receiver raises; an operand that is the receiver is copied before the
@@ -2069,10 +2072,16 @@ int emit_builtin_array_concat(Compiler *c, int id, int recv, TyKind rt, const in
   if ((!k && !boxed_recv) || nt_argv_has_splat(c->nt, argv, argc)) return 0;
   ConcatOperand *op = (ConcatOperand *)sp_xcalloc(argc ? argc : 1, sizeof *op);
   if (!op) { perror("calloc"); exit(1); }
-  /* (converted below, after the frozen check) */
   int source = argc == 1 ? ary_operand_source(c, argv[0]) : -1;
-  if (argc == 1) argv = &source;
-  if (!prepare_concat_operands(c, id, argv, argc, op)) { free(op); return 0; }
+  int wrapped = argc == 1 && source != argv[0];
+  if (wrapped) argv = &source;
+  /* Hold the operand for conversion after the frozen guard. */
+  if (wrapped && cplan_concat_boxed_conversion(c, repr_array_operand(c, source).as_ty)) {
+    op[0].conv_mi = -1;
+    op[0].boxed = 1;
+    op[0].repr.as_ty = TY_POLY;
+  }
+  else if (!prepare_concat_operands(c, id, argv, argc, op)) { free(op); return 0; }
   int int_bulk = bulk && argc == 1 && rt == TY_INT_ARRAY && !op[0].boxed && op[0].conv_mi < 0 &&
                  op[0].repr.as_ty == rt;
   int single_length = argc == 1 && !op[0].boxed && op[0].conv_mi < 0 && !op[0].repr.may_nil;
@@ -2965,7 +2974,8 @@ int emit_array_random_kw(Compiler *c, int id, Buf *b, const NodeTable *nt, const
     { "shuffle",  RKW_SHUFFLE,      1, 1, NULL, 0 },
     { "shuffle!", RKW_SHUFFLE_BANG, 1, 1, NULL, 0 },
   };
-  if (recv < 0 || !(ty_is_array(rt) || rt == TY_POLY) || nt_ref(nt, id, "block") >= 0) return 0;
+  if (recv < 0 || !(ty_is_array(rt) || rt == TY_POLY)) return 0;
+  if (!unused_block_held_ok(c, id)) return 0;
   const CallArmRow *arm = CALL_ARM_FIND(k_rkw_arms, name, argc);
   if (!arm) return 0;
   int kw = argv[argc - 1];
@@ -2982,15 +2992,28 @@ int emit_array_random_kw(Compiler *c, int id, Buf *b, const NodeTable *nt, const
   buf_puts(b, "({ "); ta = hold_operand(c, recv, TY_POLY, 1, ta, 1, " ", b);
   if (rt == TY_POLY) buf_printf(b, "sp_poly_ary_chk(_t%d, \"%s\", 0); ", ta, name);
   int tn = -1;
-  if (argc == 2) { tn = ++g_tmp; buf_printf(b, "sp_int _t%d = ", tn); emit_int_expr(c, argv[0], b); buf_puts(b, "; "); }
+  /* (a block the run gives is converted before the count's to_int and before the generator is asked for its draws,
+     as CRuby converts it ahead of the method: both are held as they are until then) */
+  int held = nt_ref(nt, id, "block") >= 0, tnv = -1, tgv = -1;
+  if (argc == 2) {
+    tn = ++g_tmp;
+    if (held && nt_kind(nt, argv[0]) != NK_SplatNode && nt_kind(nt, argv[0]) != NK_IntegerNode) tnv = hold_operand(c, argv[0], TY_POLY, 1, ++g_tmp, 1, " ", b);
+    else { buf_printf(b, "sp_int _t%d = ", tn); emit_int_expr(c, argv[0], b); buf_puts(b, "; "); }
+  }
   /* (a generator that is no Random: desugar_random_draws) */
   const char *gn = nt_kind(nt, g) == NK_CallNode ? nt_str(nt, g, "name") : NULL;
   const char *draws = gn && sp_streq(gn, "__sp_random_draws") ? "sp_poly_random_draws" : "sp_poly_random_recv";
-  if (gt != TY_RANDOM || gtr.kind == RK_BOXED) {
+  int boxed_g = gt != TY_RANDOM || gtr.kind == RK_BOXED;
+  if (!boxed_g) { buf_printf(b, "sp_Random *_t%d = ", tg); emit_expr(c, g, b); buf_puts(b, "; "); }
+  else if (held) tgv = hold_operand(c, g, TY_POLY, 1, ++g_tmp, 1, " ", b);
+  emit_unused_block_held_check(c, id, b);
+  if (tnv >= 0) buf_printf(b, "sp_int _t%d = sp_poly_arg_int_chk(_t%d); ", tn, tnv);
+  if (boxed_g) {
     /* (nothing else is a generator: the NoMethodError, not a draw from the global one) */
-    buf_printf(b, "sp_Random *_t%d = %s(", tg, draws); emit_boxed(c, g, b); buf_puts(b, ", \"rand\"); ");
+    buf_printf(b, "sp_Random *_t%d = %s(", tg, draws);
+    if (tgv >= 0) buf_printf(b, "_t%d", tgv); else emit_boxed(c, g, b);
+    buf_puts(b, ", \"rand\"); ");
   }
-  else { buf_printf(b, "sp_Random *_t%d = ", tg); emit_expr(c, g, b); buf_puts(b, "; "); }
   char call[96];
   switch (arm->op) {
   case RKW_SHUFFLE_BANG:
@@ -3836,6 +3859,12 @@ int emit_arysub_call(Compiler *c, int id, Buf *b) {
   int recv = nt_ref(c->nt, id, "receiver");
   TyKind rt = recv >= 0 ? repr_as_ty(c, recv) : TY_UNKNOWN;
   if (emit_strsub_self_class(c, id, recv, rt, b)) return 1;
+  /* A singleton method's test of self, sg_body_else_super. */
+  if (nt_int(c->nt, id, "sg_has", 0)) {
+    buf_printf(b, "sp_class_le((sp_Class){%s%scls_id}, (sp_Class){%d})", g_cg.self.self, g_cg.self.self_deref,
+               comp_scope_of(c, id)->class_id);
+    return 1;
+  }
   /* the view below retypes the call as the Array's own: a name that answers
      its oint there (last, pop, ...) is plain to the consumer outside the
      view, which sees the subclass receiver, so the answer is unwrapped */
@@ -3946,4 +3975,3 @@ int emit_arysub_call_stmt(Compiler *c, int id, Buf *b, int indent) {
   arysub_view_close(c, &v);
   return 1;
 }
-

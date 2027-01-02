@@ -474,6 +474,7 @@ SPINEL_MEMBERS = \
 	analyze_program \
 	analyze_raise \
 	analyze_rbs \
+	analyze_reach \
 	analyze_scope \
 	analyze_strict \
 	analyze_supermaker \
@@ -531,6 +532,7 @@ SPINEL_MEMBERS = \
 	method_table_check \
 	node_table \
 	order_plan \
+	param_layout \
 	poll_plan \
 	pre_const \
 	refine \
@@ -970,7 +972,7 @@ build/%.o: lib/%.c | lib/spinel_rt_responds_generated.h
 # is defined near the top (before `all`, whose prereqs expand at parse time).
 # openssl and ffi are built into BUNDLED_NATIVE_OBJS only when their system
 # headers are probed available; their rules remain defined for explicit targets.
-PKG_NATIVE_HDRS = lib/spinel/runtime.h lib/sp_string.h lib/sp_dtoa.h lib/sp_alloc.h lib/sp_gc.h lib/sp_types.h lib/sp_compat.h lib/sp_setjmp.h
+PKG_NATIVE_HDRS = lib/spinel/runtime.h lib/sp_string.h lib/sp_dtoa.h lib/sp_alloc.h lib/sp_gc.h lib/sp_types.h lib/sp_compat.h lib/sp_setjmp.h lib/sp_userdb.h
 PKG_CPPFLAGS_openssl = $(OPENSSL_CPPFLAGS)
 PKG_CPPFLAGS_ffi = $(LIBFFI_CPPFLAGS)
 PKG_NATIVE_PKGS = json openssl ffi stringio strscan base64 tmpdir etc syslog fcntl rbconfig pty zlib
@@ -1376,7 +1378,7 @@ bin/spinel-%: tools/%.rb tools/tool_common.rb $(SPINEL) $(SP_RT_LIB) $(SP_RT_MT_
 	@mkdir -p bin
 	$(TOOL_SPINEL) $< -o $@
 bin/spinel-bisect: tools/bisect_search.rb
-bin/spinel-cext-build: tools/cext-record.rb tools/cext-extconf.rb tools/spin/toml.rb tools/cext/recorder.c tools/cext/recorder.h include/ruby.h lib/libspinel_cext_rt.a lib/libspinel_cext_rt_mt.a
+bin/spinel-cext-build: tools/cext-record.rb tools/cext-extconf.rb tools/spin/toml.rb tools/cext/recorder.c tools/cext/recorder.h tools/cext/import-scan.c include/ruby.h lib/libspinel_cext_rt.a lib/libspinel_cext_rt_mt.a
 
 # The builds, gate driver, non-corpus verifiers and OpenSSL prefix probes need
 # no corpus scan. gate-legs and any mixed invocation with a test goal still load
@@ -1437,7 +1439,7 @@ install: all bin/spin noexc-runtimes
 	install -d $(SPNLDIR)/include/ruby $(SPNLDIR)/tools/cext $(SPNLDIR)/tools/spin
 	install -m 644 include/ruby.h $(SPNLDIR)/include/
 	for h in include/ruby/*.h; do install -m 644 $$h $(SPNLDIR)/include/ruby/; done
-	install -m 644 tools/cext/recorder.c tools/cext/recorder.h $(SPNLDIR)/tools/cext/
+	install -m 644 tools/cext/recorder.c tools/cext/recorder.h tools/cext/import-scan.c $(SPNLDIR)/tools/cext/
 	install -m 644 tools/cext-record.rb tools/cext-build.rb tools/cext-extconf.rb $(SPNLDIR)/tools/
 	install -m 644 tools/spin/toml.rb $(SPNLDIR)/tools/spin/
 	@# Every lib/*.h is installed, derived from the tree rather than

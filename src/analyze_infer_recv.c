@@ -67,7 +67,7 @@ static int call_is_chain_receiver_with_block(Compiler *c, int id) {
       static const char *const walks[] = {
         "sum", "count", "inject", "reduce", "any?", "all?", "none?", "one?", "to_h", "uniq", "min", "max", "minmax",
         "minmax_by", "sort", "take_while", "drop_while", "find_index", "chunk_while", "slice_when", "reverse_each",
-        "each_slice", "each_cons", "zip", "cycle", NULL };
+        "each_slice", "each_cons", "each_entry", "zip", "cycle", NULL };
       if (cn && in && poly_blockless_enum_name(in) && str_in(cn, walks)) return 0;
       /* an endless `cycle` is no chain emitter's: its map, select,
          take_while and the rest ask the Enumerator, which they walk a step
@@ -164,21 +164,17 @@ int infer_range_call(Compiler *c, int id, TyKind rt, TyKind *out) {
          is the Integer 5 (#3837). */
       if (argc == 0) {
         int at_end = !(sp_streq(name, "begin") || sp_streq(name, "first") || sp_streq(name, "min"));
-        int rnode = nt_paren_single(nt, recv);
-        /* ...a local holding only such a literal too: `q = 0.5..3; q.end` is 3,
-           when its end is an Integer literal the stored double holds exactly */
-        if (at_end && nt_kind(nt, rnode) != NK_RangeNode) {
-          int sl = local_sole_range_shape(c, rnode);
-          int se = sl >= 0 ? nt_ref(nt, sl, "right") : -1;
-          long long v = se >= 0 && nt_kind(nt, se) == NK_IntegerNode ? nt_int(nt, se, "value", 0) : 0;
-          if (se >= 0 && nt_kind(nt, se) == NK_IntegerNode && v >= -(1LL << 53) && v <= (1LL << 53)) rnode = sl;
-        }
+        /* Use the same literal and constant reads as an_frange_may_int. */
+        int rnode = at_end ? range_lit_node(c, recv) : nt_paren_single(nt, recv);
         /* any other may hold an Integer bound only the run time knows:
            the Integer or the Float, boxed */
         if (nt_kind(nt, rnode) != NK_RangeNode && nt_ref(nt, id, "block") < 0 && an_frange_may_int(c, recv)) { *out = TY_POLY; return 1; }
         if (nt_kind(nt, rnode) == NK_RangeNode) {
           int side = nt_ref(nt, rnode, at_end ? "right" : "left");
-          if (side >= 0 && infer_type(c, side) == TY_INT) { *out = TY_INT; return 1; }
+          if (side >= 0) {
+            TyKind type = infer_type(c, side);
+            if (type == TY_INT || type == TY_POLY) { *out = type; return 1; }
+          }
         }
         *out = TY_FLOAT; return 1;
       }
@@ -296,12 +292,12 @@ int infer_numeric_call(Compiler *c, int id, TyKind rt, TyKind *out) {
      own `def coerce(v) = [2.0, v]` turns an Integer receiver's #modulo into a
      Float. Typed from the receiver instead, the named methods reinterpreted
      the boxed result under the wrong tag: 5.modulo(obj) read the bits of 2.0
-     as an Integer and printed 4611686018427387904. The comparisons keep their
-     bool and `<=>` its int, which the protocol cannot widen. This mirrors
-     emit_numeric_coerce_call's guard so the two agree on every shape. */
+     as an Integer and printed 4611686018427387904. Ordered comparisons
+     can likewise return the pair's own value, where it is read for
+     more than its truth. */
   if (argc == 1 && recv >= 0 &&
       (is_numeric_coerce_op(name) || (sp_streq(name, "pow") && (rt == TY_INT || rt == TY_BIGINT))) &&
-      !is_cmp_op(name) && !sp_streq(name, "<=>") &&
+      !sp_streq(name, "<=>") && !(is_cmp_op(name) && comp_value_tested(c, id)) &&
       nt_ref(nt, id, "block") < 0 &&
       (rt == TY_INT || rt == TY_FLOAT || rt == TY_RATIONAL || rt == TY_BIGINT)) {
     TyKind ac = comp_ntype(c, argv[0]);
@@ -568,6 +564,32 @@ TyKind infer_map_block_ty(Compiler *c, int id, int block) {
   return ty_array_of(bt);
 }
 
+typedef struct { Compiler *c; int in_block; } ValueComes;
+/* (in a block, which a method may yield to and instance_eval both, a method of the program's that has the name may be
+   what answers, or a BasicObject's method_missing: the call gives a value) */
+static int value_comes_leaf(const VpLeaf *lf, void *ud) {
+  const ValueComes *v = ud;
+  Compiler *c = v->c;
+  if (lf->kind == VPK_JUMP) return nt_kind(c->nt, lf->node) != NK_ReturnNode;
+  if (lf->kind != VPK_EXPR || !cplan_diverges(c, lf->node, ie_class_of(c, lf->node), -1)) return 1;
+  if (!v->in_block) return 0;
+  int n = -1;
+  const char *nm = vp_one(c->nt, lf->node, VPS_NONE, &n) == VP1_NODE ? nt_str(c->nt, n, "name") : NULL;
+  return !nm || elab_names_method(c, nm) || comp_name_reader_any(c, nm) ||
+         (program_has_basic_object(c) && elab_names_method(c, "method_missing"));
+}
+/* Does literal block blk, which answers a miss (`h.fetch(k) { raise KeyError }`), never hand its call a value: does each
+   of its last values raise, exit or return (cplan_diverges)? The call is then the element alone. One with a `next`, a
+   `break` or a `redo` anywhere in it is not asked. */
+int miss_block_gives_no_value(Compiler *c, int blk) {
+  const NodeTable *nt = c->nt;
+  int body = nt_kind(nt, blk) == NK_BlockNode ? nt_ref(nt, blk, "body") : -1;
+  if (body < 0 || nt_subtree_has_kind(nt, body, NK_NextNode) || nt_subtree_has_kind(nt, body, NK_BreakNode) ||
+      nt_subtree_has_kind(nt, body, NK_RedoNode)) return 0;
+  ValueComes v = { c, nt_is_block_kind(nt_kind(nt, for_frame_of(nt, comp_parent_map(c), blk))) };
+  return !for_each_value_position(nt, body, VP_AND_LEFT | VPS_ALL, value_comes_leaf, &v);
+}
+
 /* The value a merge / merge! / update call's conflict block answers (its
    tail, joined with any valued `next`), or TY_UNKNOWN without such a block. */
 TyKind hash_merge_block_value_ty(Compiler *c, int id) {
@@ -632,7 +654,7 @@ int infer_hash_call(Compiler *c, int id, TyKind rt, TyKind *out) {
         TyKind bvt = bn > 0 ? infer_type(c, bb[bn - 1]) : vt;
         /* (with every `next`'s value, which the block answers as well) */
         if (bn > 0 && bvt != TY_UNKNOWN) bvt = block_value_join_ty(c, bbody, bvt);
-        if (bvt != vt) { *out = TY_POLY; return 1; }
+        if (bvt != vt && !miss_block_gives_no_value(c, blk)) { *out = TY_POLY; return 1; }
       }
       { *out = vt; return 1; }
     }
@@ -1133,15 +1155,15 @@ int infer_array_reduce(Compiler *c, int id, TyKind rt, TyKind *out) {
         int rblk = nt_ref(nt, id, "block");
         int rbody = rblk >= 0 ? nt_ref(nt, rblk, "body") : -1;
         int rbn = 0; const int *rbb = rbody >= 0 ? nt_arr(nt, rbody, "body", &rbn) : NULL;
-        /* (an Array or Hash seed beside a `next` of another kind: `next 1..2 if c; m.push(v)`) */
-        if (rbn > 0 && fold_container_next_other_kind(c, rbody, it)) it = TY_POLY;
+        /* (a seed beside a `next` of another kind: `next 1..2 if c; m.push(v)`) */
+        if (rbn > 0 && fold_next_other_kind(c, rbody, it)) it = TY_POLY;
         if (rbn > 0 && !ty_is_array(it) && !ty_is_hash(it)) {
           /* (with every value a `next` hands back: `next "s" if c; a + 1`) */
           TyKind bt = block_value_join_ty(c, rbody, infer_type(c, rbb[rbn - 1]));
           /* A block can change the accumulator's class even when the
              array itself has a single concrete element type. */
           if (ty_is_numeric(bt) || ty_is_numeric(it) || ty_is_object(it) || bt == TY_BOOL ||
-              ty_array_elem(rt) == TY_POLY)
+              ty_array_elem(rt) == TY_POLY || infer_type(c, rbb[rbn - 1]) == TY_UNKNOWN)
             it = fold_accumulator_type(it, bt);
           /* a block that may answer nil (`{ nil }`, a method answering
              nil, an arm without a value) leaves nil in the accumulator,
@@ -1150,10 +1172,14 @@ int infer_array_reduce(Compiler *c, int id, TyKind rt, TyKind *out) {
           if (it != TY_POLY && fold_seed_slot_has_no_nil(it) && fold_block_may_answer_nil(c, rblk))
             it = TY_POLY;
         }
-        /* (an Array or Hash seed compared: `inject([1]) { |a, b| a == b }`) */
-        else if (rbn > 0 && (ty_is_array(it) || ty_is_hash(it)) &&
-                 block_value_join_ty(c, rbody, infer_type(c, rbb[rbn - 1])) == TY_BOOL)
-          it = TY_POLY;
+        /* (an Array or Hash seed beside a value of another kind: `inject([1]) { |a, b| a == b }`; asked once the
+           accumulator is typed, as `a << x` reads as an Integer's shift before) */
+        else if (rbn > 0 && (ty_is_array(it) || ty_is_hash(it))) {
+          const char *an = block_param_name(c, rblk, 0);
+          const LocalVar *av = an ? scope_local(comp_scope_of(c, rblk), an) : NULL;
+          TyKind bt = block_value_join_ty(c, rbody, infer_type(c, rbb[rbn - 1]));
+          if (bt == TY_BOOL || ((!av || av->type != TY_UNKNOWN) && fold_value_leaves_container(it, bt))) it = TY_POLY;
+        }
         /* An ARRAY seed is reassigned to the block's value too. A boxed
            result -- `a + r` over a poly element -- cannot go back into the
            seed's typed array slot, and the C compiler rejected the whole
@@ -1436,7 +1462,7 @@ int infer_array_call(Compiler *c, int id, TyKind rt, TyKind *out) {
         TyKind bt = fn > 0 ? infer_type(c, fbb[fn - 1]) : TY_NIL;
         /* (with every `next`'s value, which the block answers as well) */
         if (bt != TY_UNKNOWN && fb >= 0) bt = block_value_join_ty(c, fb, bt);
-        { *out = (bt == TY_UNKNOWN || bt == et) ? et : TY_POLY; return 1; }
+        { *out = (bt == TY_UNKNOWN || bt == et || miss_block_gives_no_value(c, fblk)) ? et : TY_POLY; return 1; }
       }
       { *out = et; return 1; }
     }
@@ -1881,7 +1907,7 @@ int infer_object_call(Compiler *c, int id, TyKind rt, TyKind *out) {
     /* default Object#<=> (no user method): 0 or nil (#2686), an Integer that may be nil where emit_op_cmp_arm
        answers, and boxed where a subclass, a native method or a value object does. */
     if (sp_streq(name, "<=>") && argc == 1 && call_target(c, id, cid, "<=>", 0, NULL) < 0) {
-      *out = comp_ty_value_obj(c, rt) || cplan_overridden(c, cid, "<=>", 0) ||
+      *out = comp_ty_value_obj(c, rt) || (!cplan_builtin_call(c, id) && cplan_overridden(c, cid, "<=>", 0)) ||
              comp_native_method_find(c, cid, "<=>", 1, 0) >= 0 ? TY_POLY : TY_INT;
       return 1;
     }
@@ -1969,13 +1995,14 @@ int infer_object_call(Compiler *c, int id, TyKind rt, TyKind *out) {
          value is the argument as written, whatever the body returns (codegen
          passes the argument through a temp that is the expression's value).
          An argument not yet typed leaves the call to the method rule below,
-         which the next round revisits. */
+         which the next round revisits; an empty literal leaves it untyped
+         (an_setter_empty_open). */
       int smi = argc == 1 && call_is_setter_assign(c->nt, id)
                 ? call_target(c, id, cid, name, 0, NULL) : -1;
       if (smi >= 0) {
         TyKind rhsk = infer_type(c, argv[0]);
         /* (String handle slot stays TY_STRING) */
-        if (rhsk != TY_UNKNOWN) {
+        if (rhsk != TY_UNKNOWN || an_setter_empty_open(c, id, smi)) {
           an_user_call_record(c, id, smi, UC_INST, cid);
           *out = rhsk; return 1;
         }

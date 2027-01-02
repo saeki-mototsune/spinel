@@ -389,43 +389,6 @@ Repr repr_of_holder(const Compiler *c, const HolderRef *h) {
   return r;
 }
 
-int holder_slot_buf(Compiler *c, const HolderRef *h, Buf *b) {
-  switch (h->kind) {
-  case HK_LOCAL:
-    /* via emit_local_ref: a celled or captured local derefs its cell */
-    if (b) emit_local_ref(c, h->node, h->name, b);
-    return 1;
-  case HK_IVAR:
-    if (!b) return 1;
-    if (h->cls_slot) buf_printf(b, "civ_%s_%s", comp_class_sym(&c->classes[h->cid]), iv_c(h->name + 1));
-    else buf_printf(b, "%s%siv_%s", g_cg.self.self, g_cg.self.self_deref, iv_c(h->name + 1));
-    return 1;
-  case HK_GVAR:
-    if (b) buf_printf(b, "gv_%s", h->lv->name);
-    return 1;
-  case HK_CONST: {
-    /* a constant not assigned yet is a NameError at the read; the text stays an lvalue */
-    if (!b) return 1;
-    int cptr = view_const_slot(c, h->node);   /* its slot, held by emit_const_recv_wrap */
-    if (cptr) buf_printf(b, "(*_p%d)", cptr);
-    else if (!emit_const_cmx_slot_read(c, h->node, h->lv, b)) emit_const_slot_read(c, h->node, h->lv, h->lv->name, 0, 0, b);
-    return 1;
-  }
-  case HK_CVAR:
-    if (b) buf_printf(b, "cvar_%s_%s", comp_class_sym(&c->classes[h->cid]), h->name + 2);
-    return 1;
-  default:
-    return 0;
-  }
-}
-
-int holder_static_handle_buf(Compiler *c, int node, Buf *b) {
-  HolderRef h;
-  if (!holder_static_node(nt_kind(c->nt, node)) || !holder_of_node(c, node, &h) || !h.r.handle)
-    return 0;
-  return holder_slot_buf(c, &h, b);
-}
-
 int main_ivars_ordered(Compiler *c) {
   static const NodeTable *seen_nt;
   static int seen_count = -1, ans;
@@ -437,6 +400,7 @@ int main_ivars_ordered(Compiler *c) {
       int r = nt_ref(c->nt, id, "receiver");
       ans = r >= 0 && comp_ntype(c, r) == TY_POLY;
     }
+  if (an_calls_named_first(c, "__cext_ivars") >= 0) ans = 1;   /* (C may pass main) */
   seen_nt = c->nt; seen_count = c->nt->count;
   return ans;
 }
@@ -445,7 +409,7 @@ int class_ivars_ordered(Compiler *c) {
   static const NodeTable *seen_nt;
   static int seen_count = -1, ans;
   if (seen_nt == c->nt && seen_count == c->nt->count) return ans;
-  ans = 0;
+  ans = an_calls_named_first(c, "__cext_ivars") >= 0;   /* (C may pass a class) */
   for (int id = an_calls_named_first(c, "instance_variables"); id >= 0 && !ans; id = an_calls_named_next(id)) {
     int r = nt_ref(c->nt, id, "receiver");
     ans = r >= 0 && (comp_ntype(c, r) == TY_POLY || comp_ntype(c, r) == TY_CLASS);

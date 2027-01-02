@@ -717,6 +717,14 @@ static int fx_array_combination(sp_RbVal r, int argc, sp_RbVal *argv, const FxBl
   }
 }
 
+/* A block and a pattern can stop the walk at the same point. A count
+   needs every element. */
+static int fx_seq_predicate_done(const char *name, sp_int matches, sp_int total) {
+  if (FX_IS("any?") || FX_IS("none?")) return matches != 0;
+  if (FX_IS("all?")) return matches < total;
+  return FX_IS("one?") && matches > 1;
+}
+
 /* The methods of an Array or a Range that take a block. */
 static int fx_seq_iter(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk,
                          sp_RbVal *out) {
@@ -901,9 +909,7 @@ static int fx_seq_iter(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, c
       FX_STOP();
       total++;
       if (sp_poly_truthy(y)) n++;
-      if (FX_IS("any?") && n) break;
-      if (FX_IS("all?") && n < total) break;
-      if (FX_IS("none?") && n) break;
+      if (fx_seq_predicate_done(name, n, total)) break;
     }
     if (name[0] == 'c') *out = sp_box_int(n);
     else if (FX_IS("any?")) *out = sp_box_bool(n > 0);
@@ -1280,48 +1286,39 @@ static int fx_str_iter(sp_RbVal r, const char *name, int argc, const FxBlock *bl
   if (argc) return 0;
   if (!FX_IS("each_char") && !FX_IS("each_grapheme_cluster") && !FX_IS("scrub") && !FX_IS("scrub!")) return 0;
   SP_GC_ROOT_RBVAL(r);
-  /* scrub { |bad| } and scrub! { }: the block answers the replacement of
-     each invalid byte sequence (sp_str_scrub_bad finds them). The bytes
-     are read once, as the block can change the String. */
+  /* The interpreter supplies the block and handles control transfers.
+     Use the compiled walk's replacement and mutation checks. */
   if (name[0] == 's') {
     const char *s = FX_IS("scrub!") ? fx_str_mut(r, name) : sp_poly_recv_s(r, name);
+    SP_GC_ROOT_STR(s);
+    sp_String *owner = sp_poly_recv_strbuf(r, name);
     sp_int bl = (sp_int)sp_str_byte_len(s);
-    char *src = malloc((size_t)bl + 1), *o = malloc((size_t)bl + 1);
-    memcpy(src, s, (size_t)bl);
-    sp_int n = 0, cap = bl + 1;
-    for (sp_int i = 0; i < bl;) {
-      sp_int len, bad = sp_str_scrub_bad(src, bl, i, &len);
-      memcpy(o + n, src + i, (size_t)(bad - i));
-      n += bad - i;
-      i = bad;
-      if (bad >= bl) break;
-      char *c = sp_str_alloc((size_t)len);
-      memcpy(c, src + i, (size_t)len);
-      c[len] = 0;
-      sp_RbVal y = fx_y1(blk, sp_box_str_new(c));
-      if (L.ctl != FX_CTL_NONE) { free(src); free(o); *out = sp_box_nil(); return 1; }
-      const char *rep = sp_str_scrub_repl(sp_poly_arg_str_chk(y));
-      sp_int rl = (sp_int)sp_str_byte_len(rep);
-      if (n + rl + (bl - i) >= cap) o = realloc(o, (size_t)(cap = (n + rl + bl - i) * 2 + 1));
-      memcpy(o + n, rep, (size_t)rl);
-      n += rl;
-      i += len;
+    sp_str_coderange_checked(s);
+    if (sp_str_scrub_copy_only(s)) {
+      *out = FX_IS("scrub!") ? r : sp_box_str_new(sp_str_dup(s));
+      return 1;
     }
-    free(src);
-    char *t = sp_str_alloc((size_t)n);
-    memcpy(t, o, (size_t)n);
-    t[n] = 0;
-    free(o);
+    sp_String *o = sp_String_new("");
+    SP_GC_ROOT(o);
+    for (sp_int i = 0; i < bl;) {
+      sp_int len, bad = sp_str_scrub_bad(s, bl, i, &len);
+      sp_fd_append_len(o, s + i, bad - i);
+      if (bad >= bl) break;
+      sp_RbVal y = fx_y1(blk, sp_box_str_new(sp_str_substr(s, bad, len)));
+      if (L.ctl != FX_CTL_NONE) { *out = sp_box_nil(); return 1; }
+      sp_String_append_bin(o, sp_scrub_yielded(owner, s, bl, y));
+      i = bad + len;
+    }
     if (FX_IS("scrub!")) {
-      sp_poly_str_become(r, t);
+      sp_poly_str_become(r, o->data);
       *out = r;
     } else {
-      *out = sp_box_str_new(t);
+      *out = sp_box_str_new(o->data);
     }
     return 1;
   }
   if (FX_IS("each_grapheme_cluster")) {
-    sp_RbVal a = fx_re_graphemes(sp_poly_recv_s(r, name));
+    sp_RbVal a = sp_box_poly_array(sp_str_gclusters_poly(sp_poly_recv_s(r, name)));
     SP_GC_ROOT_RBVAL(a);
     const sp_PolyArray *pa = (const sp_PolyArray *)a.v.p;
     for (sp_int i = 0; i < pa->len; i++) {
@@ -1572,7 +1569,7 @@ static int fx_range_via_array(sp_RbVal r, const char *name, int argc, sp_RbVal *
     *out = fx_pair(lo, hi);
     return 1;
   }
-  *out = fx_send_b(a, name, argc, argv, blk);
+  *out = fx_send_items(a, name, argc, argv, blk);
   return 1;
 }
 
@@ -1590,9 +1587,7 @@ static int fx_seq_pattern(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
   while (fx_seq_next(&s, &v)) {
     total++;
     if (sp_poly_truthy(fx_send(pat, "===", 1, &v))) n++;
-    if ((FX_IS("any?") || FX_IS("none?")) && n) break;
-    if (FX_IS("all?") && n < total) break;
-    if (FX_IS("one?") && n > 1) break;
+    if (fx_seq_predicate_done(name, n, total)) break;
   }
   *out = sp_box_bool(FX_IS("any?") ? n > 0 : FX_IS("all?") ? n == total : FX_IS("none?") ? n == 0 : n == 1);
   return 1;
@@ -2165,11 +2160,12 @@ static int fx_enum_core_of(sp_RbVal r, const char *name, int argc, sp_RbVal *arg
   if (!fx_enum_walk(r, &w)) { *out = sp_box_nil(); return 1; }
   sp_RbVal a = sp_box_poly_array(w.acc);
   SP_GC_ROOT_RBVAL(a);
+  if (FX_IS("zip") && fx_zip_empty(w.acc->len, argc, argv, blk, out)) return 1;
   /* (an Enumerator of these would be over the Array, not over r) */
   if (!blk && argc == 0 && fx_blockless_name(name)) return 0;
   /* each_with_index { } and its kin answer the receiver, as CRuby does;
      each_with_object answers the memo */
-  sp_RbVal v = fx_send_b(a, FX_IS("each_entry") ? "each" : name, argc, argv, blk);
+  sp_RbVal v = fx_send_items(a, FX_IS("each_entry") ? "each" : name, argc, argv, blk);
   *out = blk && ((!strncmp(name, "each_", 5) && !FX_IS("each_with_object")) || FX_IS("reverse_each")) ? r : v;
   return 1;
 }
@@ -2456,9 +2452,9 @@ static int fx_orange_enumerable(const char *name) {
 }
 
 /* An end that CRuby's include? compares with, where another end is walked:
-   a number, or an object with to_int. */
+   a number, a Time, or an object with to_int. */
 static int fx_orange_linear(sp_RbVal v) {
-  if (fx_orange_real(v) || fx_is_a(v, fx_builtin("Numeric"))) return 1;
+  if (sp_orange_end_linear(v) || fx_is_a(v, fx_builtin("Numeric"))) return 1;
   return sp_poly_is_user_obj(v) && sp_poly_truthy(fx_respond_to(v, sp_box_sym(sp_sym_intern("to_int")), sp_box_bool(1)));
 }
 
@@ -2575,7 +2571,7 @@ static int fx_orange_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
     *out = sp_box_bool(fx_orange_covers(r, argv[0]));
     return 1;
   }
-  /* include? and member? compare too where an end is a number; other ends
+  /* include? and member? compare too where an end is linear; other ends
      are walked, which a Range with a side open cannot be */
   if (argc == 1 && (FX_IS("include?") || FX_IS("member?"))) {
     if (fx_orange_linear(g->first) || fx_orange_linear(g->last)) {
@@ -2653,6 +2649,39 @@ static int fx_orange_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
     *out = sp_box_poly_array(a);
     return 1;
   }
+  /* minmax: the min and the max of the Range, as CRuby makes the pair */
+  if (argc == 0 && !blk && FX_IS("minmax")) {
+    sp_RbVal lo = fx_send(r, "min", 0, NULL);
+    SP_GC_ROOT_RBVAL(lo);
+    if (L.ctl != FX_CTL_NONE) { *out = sp_box_nil(); return 1; }
+    sp_RbVal hi = fx_send(r, "max", 0, NULL);
+    SP_GC_ROOT_RBVAL(hi);
+    *out = L.ctl != FX_CTL_NONE ? sp_box_nil() : fx_pair(lo, hi);
+    return 1;
+  }
+  if (!blk && FX_IS("max") && g->last.tag == SP_TAG_NIL)
+    sp_raise_cls("RangeError", "cannot get the maximum of endless range");
+  /* min(n) and max(n): the first and the last elements of the walk, which
+     CRuby does not compare; max(n) of a Range that leaves its end out is
+     the one of Enumerable */
+  if (argc == 1 && !blk && (FX_IS("min") || (FX_IS("max") && !g->excl))) {
+    if (FX_IS("min") && g->first.tag == SP_TAG_NIL)
+      sp_raise_cls("RangeError", "cannot get the minimum of beginless range");
+    sp_int n = sp_poly_arg_int_chk(argv[0]);
+    if (n < 0) sp_raise_cls("ArgumentError", "negative array size (or size too big)");
+    sp_PolyArray *a = sp_PolyArray_new();
+    SP_GC_ROOT(a);
+    if (FX_IS("min")) {
+      fx_orange_walks(r);
+      fx_orange_walk(r, NULL, a, n, sp_box_nil());
+    } else {
+      sp_PolyArray *all = fx_orange_array(r);
+      SP_GC_ROOT(all);
+      for (sp_int i = all->len; i-- > 0 && a->len < n;) sp_PolyArray_push(a, all->data[i]);
+    }
+    *out = sp_box_poly_array(a);
+    return 1;
+  }
   /* the methods of Enumerable, and last(n), min and max with an argument
      or a block: the same call on the Array of the elements */
   int listed = fx_orange_enumerable(name) || (argc == 1 && FX_IS("last")) ||
@@ -2670,7 +2699,8 @@ static int fx_orange_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
     *out = av;
     return 1;
   }
-  *out = fx_send_b(av, name, argc, argv, blk);
+  if (FX_IS("zip") && fx_zip_empty(sp_poly_length(av), argc, argv, blk, out)) return 1;
+  *out = fx_send_items(av, name, argc, argv, blk);
   return 1;
 }
 
@@ -3417,7 +3447,7 @@ static int fx_mv_builtin_core(const FxMethodValue *mv, const FxClass *ok, const 
 
 static sp_RbVal fx_method_value_call(const FxMethodValue *mv, int argc, sp_RbVal *argv, const FxBlock *blk) {
   fx_flagged_kw = NULL;   /* (as in CRuby, kept keywords do not go through a Method) */
-  L.kwnone = NULL;        /* (nor does an empty `**h`) */
+  L.kwnone = NULL;        /* (nor does the class of an empty `**h`) */
   if (mv->m) return fx_invoke_at(mv->m, mv->at, mv->recv, argc, argv, blk);
   const char *mn = sp_sym_to_s(mv->name);
   /* respond_to_missing? of Kernel, false for each receiver: a call by name
@@ -3993,27 +4023,9 @@ static int fx_method_value_core(sp_RbVal r, const char *name, int argc, sp_RbVal
 
 /* ---- Range ---- */
 
-/* The indexes [*beg, *end) that values_at reads for an Integer Range over
-   n values, as CRuby's rb_range_beg_len with err = 1 reads them: a begin
-   before index 0 raises, and an index past the last reads nil. */
 static void fx_range_span(sp_RbVal r, sp_int n, sp_int *beg, sp_int *end) {
-  const sp_Range *g = (const sp_Range *)r.v.p;
-  sp_int b = g->nobeg ? 0 : g->first, e = g->noend ? -1 : g->last;
-  if (b < 0 && (b += n) < 0) sp_raise_cls("RangeError", sp_sprintf("%s out of range", sp_poly_inspect(r)));
-  if (e < 0) e += n;
-  if (g->noend || !g->excl) e++;
-  *beg = b;
-  *end = e;
-}
-
-/* The methods of an Integer Range with no block. */
-/* The begin or end of a Float Range: nil for an open side, an Integer for
-   an Integer side, else the Float. */
-static sp_RbVal fx_frange_side(const sp_FloatRange *g, int end) {
-  if (g->omitted & (end ? SP_FRANGE_NO_END : SP_FRANGE_NO_BEGIN)) return sp_box_nil();
-  sp_float v = end ? g->last : g->first;
-  if (g->omitted & (end ? SP_FRANGE_INT_END : SP_FRANGE_INT_BEGIN)) return sp_box_int((sp_int)v);
-  return sp_box_float(v);
+  if (!sp_range_values_at_span(sp_range_ix(*(sp_Range *)r.v.p), n, beg, end))
+    sp_raise_cls("RangeError", sp_sprintf("%s out of range", sp_poly_inspect(r)));
 }
 
 /* The methods of a Float Range that the generated wrappers do not cover:
@@ -4022,41 +4034,17 @@ static sp_RbVal fx_frange_side(const sp_FloatRange *g, int end) {
 static int fx_frange_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, sp_RbVal *out) {
   const sp_FloatRange *g = (const sp_FloatRange *)r.v.p;
   if (argc == 0) {
-    if (FX_IS("begin")) { *out = fx_frange_side(g, 0); return 1; }
-    if (FX_IS("end")) { *out = fx_frange_side(g, 1); return 1; }
-    if (FX_IS("first") || FX_IS("last")) {
-      int end = FX_IS("last");
-      if (g->omitted & (end ? SP_FRANGE_NO_END : SP_FRANGE_NO_BEGIN))
-        sp_raise_cls("RangeError", end ? "cannot get the last element of endless range"
-                                       : "cannot get the first element of beginless range");
-      *out = fx_frange_side(g, end);
-      return 1;
-    }
+    if (FX_IS("begin")) { *out = sp_frange_begin_box(*g); return 1; }
+    if (FX_IS("end")) { *out = sp_frange_end_box(*g); return 1; }
+    if (FX_IS("first")) { *out = sp_frange_first_box(*g); return 1; }
+    if (FX_IS("last")) { *out = sp_frange_last_box(*g); return 1; }
     if (FX_IS("exclude_end?")) { *out = sp_box_bool(g->excl); return 1; }
-    /* min and max read the sides, in the order of the checks of CRuby's
-       range_min and range_max; minmax calls max first, as CRuby does */
-    if (FX_IS("min") || FX_IS("max") || FX_IS("minmax")) {
-      int nobeg = g->omitted & SP_FRANGE_NO_BEGIN, noend = g->omitted & SP_FRANGE_NO_END;
-      sp_RbVal lo = sp_box_nil(), hi = sp_box_nil();
-      if (!FX_IS("min")) {
-        if (noend) sp_raise_cls("RangeError", "cannot get the maximum of endless range");
-        int c = nobeg ? -1 : g->first > g->last ? 1 : g->first == g->last ? 0 : -1;
-        if (c <= 0) {
-          if (g->excl && !(g->omitted & SP_FRANGE_INT_END))
-            sp_raise_cls("TypeError", "cannot exclude non Integer end value");
-          if (!(g->excl && c == 0)) {
-            if (g->excl) sp_raise_cls("TypeError", "cannot exclude end value with non Integer begin value");
-            hi = fx_frange_side(g, 1);
-          }
-        }
-      }
+    if (FX_IS("min")) { *out = sp_frange_min_box(*g); return 1; }
+    if (FX_IS("max")) { *out = sp_frange_max_box(*g); return 1; }
+    if (FX_IS("minmax")) {
+      sp_RbVal hi = sp_frange_max_box(*g);
       SP_GC_ROOT_RBVAL(hi);
-      if (!FX_IS("max")) {
-        if (nobeg) sp_raise_cls("RangeError", "cannot get the minimum of beginless range");
-        if (noend || !(g->first > g->last || (g->excl && g->first == g->last))) lo = fx_frange_side(g, 0);
-      }
-      SP_GC_ROOT_RBVAL(lo);
-      *out = FX_IS("minmax") ? fx_pair(lo, hi) : FX_IS("min") ? lo : hi;
+      *out = fx_pair(sp_frange_min_box(*g), hi);
       return 1;
     }
     if (FX_IS("to_a") || FX_IS("entries")) {
@@ -4079,13 +4067,15 @@ static int fx_frange_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
     sp_RbVal a = argv[0];
     if (a.tag == SP_TAG_INT) *out = sp_box_bool(sp_frange_cover_i(*g, a.v.i));
     else if (a.tag == SP_TAG_FLT) *out = sp_box_bool(sp_frange_cover(*g, a.v.f));
+    else if (FX_IS("cover?")) *out = sp_box_bool(sp_frange_cover_val(*g, a));
     else *out = sp_box_bool(sp_frange_cover_poly(*g, a));
     return 1;
   }
   if (argc == 1 && (FX_IS("==") || FX_IS("eql?"))) {
     sp_RbVal o = argv[0];
     int same = o.tag == SP_TAG_OBJ && o.cls_id == SP_BUILTIN_FLOAT_RANGE && o.v.p &&
-               sp_frange_eq(*g, *(const sp_FloatRange *)o.v.p);
+               (FX_IS("eql?") ? sp_frange_eql(*g, *(const sp_FloatRange *)o.v.p)
+                              : sp_frange_eq(*g, *(const sp_FloatRange *)o.v.p));
     /* == compares the sides as numbers with an Integer Range: (1..5) == (1.0..5.0) */
     if (FX_IS("==") && fx_is_range(o)) {
       SP_GC_ROOT_RBVAL(r);

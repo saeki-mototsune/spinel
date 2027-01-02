@@ -1004,8 +1004,8 @@ static void sp_ssl_default_store_drop(void) {
       invalidating immediately if `def_file` changes on disk OR if any file
       is added to `def_dir`. */
 X509_STORE *sp_ssl_default_store(void) {
-  if (getenv(X509_get_default_cert_file_env()) != NULL ||
-      getenv(X509_get_default_cert_dir_env()) != NULL)
+  if (sp_env_has(X509_get_default_cert_file_env()) ||
+      sp_env_has(X509_get_default_cert_dir_env()))
     return NULL;
 
   const char *def_file = X509_get_default_cert_file();
@@ -1102,7 +1102,7 @@ SP_TLS int sp_ssl_want_state = 0;
 
 sp_int sp_ssl_want(void) { return sp_ssl_want_state; }
 
-/* The SSL_OP_ constants as the header defines them (2..12; the context's
+/* The SSL_OP_ constants as the header defines them (2..15; the context's
    defaults, which need a context, are sp_ssl_ctx_default's). */
 sp_int sp_ssl_ctx_value(sp_int what) {
   switch (what) {
@@ -1117,6 +1117,15 @@ sp_int sp_ssl_ctx_value(sp_int what) {
     case 10: return (sp_int)SSL_OP_NO_TLSv1_3;
     case 11: return (sp_int)SSL_OP_CIPHER_SERVER_PREFERENCE;
     case 12: return (sp_int)SSL_OP_NO_RENEGOTIATION;
+#ifdef SSL_OP_NO_QUERY_MTU
+    case 13: return (sp_int)SSL_OP_NO_QUERY_MTU;
+#endif
+#ifdef SSL_OP_COOKIE_EXCHANGE
+    case 14: return (sp_int)SSL_OP_COOKIE_EXCHANGE;
+#endif
+#ifdef SSL_OP_CISCO_ANYCONNECT
+    case 15: return (sp_int)SSL_OP_CISCO_ANYCONNECT;
+#endif
   }
   return 0;
 }

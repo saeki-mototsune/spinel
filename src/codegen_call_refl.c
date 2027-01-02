@@ -602,13 +602,15 @@ static void refl_extended_vis_unsure(Compiler *c, int cid, ReflNames *out) {
   refl_own_instance_methods(c, cid, 1, 1, 1, 1, &all);
   int *mods = NULL, cap = 0, n = class_mixin_set(c, cid, &mods, &cap);
   for (int i = 0; i < all.n; i++) {
-    if (elab_method_vis_words_sure(c, all.v[i])) continue;
     mtab_enter(c);   /* (a question about the name, not an answer the list gives) */
     int si = comp_method_in_class(c, cid, all.v[i]);
     mtab_leave(c);
     if (si >= 0 && c->scopes[si].origin_module_ci == 0) continue;   /* (the object's own def) */
     for (int j = 0; j < n; j++)
-      if (elab_history_vis_word(c, mods[j], 0, all.v[i])) { refl_note(out, all.v[i], 1); break; }
+      if (elab_history_vis_word(c, mods[j], 0, all.v[i]) && !elab_history_words_sure(c, mods[j], all.v[i])) {
+        refl_note(out, all.v[i], 1);
+        break;
+      }
   }
   free(mods);
   refl_free(&all);
@@ -629,6 +631,7 @@ static void refl_object_own_methods(Compiler *c, int id, int cid, const char *na
     /* (by_vis: the modules the object is extended with are its own too, and hide the class's method of a name) */
     ReflNames unsure = {0};
     if (by_vis) refl_extended_vis_unsure(c, cid, &unsure);
+    if (by_vis) refl_at(r, id, cid, CT_OWN);   /* (a module's later word hides its method from this call on) */
     g_refl_skip = &unsure;
     refl_own_instance_methods(c, cid, pub, prot, priv, by_vis, r);
     g_refl_skip = NULL;
@@ -672,6 +675,23 @@ static void emit_object_methods_list(Compiler *c, int id, int cid, const char *n
   else refl_emit_sym_array(c, cid, all ? &ra : &ro, b);
   refl_free(&ra);
   refl_free(&ro);
+}
+
+/* The list emit_object_methods_list makes, into _t<ta>, for _t<tv>, a boxed instance of class k: where k is an object's
+   singleton class, a dup of that object has the layout, and so the box, of k and the id of its class in the object
+   (sp_poly_copy), and has that class's list. */
+static void emit_boxed_methods_list(Compiler *c, int id, int k, const char *name, int pub, int prot, int sg, int all,
+                                    int arg, int tv, int ta, const char *obj, Buf *b) {
+  int v = c->classes[k].is_singleton_of ? visible_cls_id(c, k) : k;
+  if (v != k && v >= 0) {
+    /* (an object of a class under a builtin has no id there, and no box of k) */
+    buf_printf(b, "if (_t%d.cls_id == %d && *(sp_int *)%s != %d) _t%d = ", tv, k, obj, k, ta);
+    emit_object_methods_list(c, id, v, name, pub, prot, sg, all, arg, obj, b);
+    buf_puts(b, "; else ");
+  }
+  buf_printf(b, "_t%d = ", ta);
+  emit_object_methods_list(c, id, k, name, pub, prot, sg, all, arg, obj, b);
+  buf_puts(b, "; break;");
 }
 
 /* The form of an object's method list `name` (methods, public_methods,
@@ -733,10 +753,9 @@ int emit_poly_object_methods_reflection(Compiler *c, int id, const char *name, i
                  k, name, c->classes[k].name);
       continue;
     }
-    buf_printf(b, " case %d: _t%d = ", k, ta);
-    emit_object_methods_list(c, id, k, name, pub, prot, sg, an_object_methods_all_arg(c, k, argc, argv),
-                             argc > 0 ? argv[0] : -1, obj, b);
-    buf_puts(b, "; break;");
+    buf_printf(b, " case %d: ", k);
+    emit_boxed_methods_list(c, id, k, name, pub, prot, sg, an_object_methods_all_arg(c, k, argc, argv),
+                            argc > 0 ? argv[0] : -1, tv, ta, obj, b);
   }
   buf_puts(b, " default: break; }");
   /* (a builtin value has no singleton method, the forms that would give it one being refused: its singleton list is
@@ -787,9 +806,8 @@ static int emit_poly_default_object_list(Compiler *c, int id, const char *name, 
                  k, name, c->classes[k].name);
       continue;
     }
-    buf_printf(b, " case %d: _t%d = ", k, ta);
-    emit_object_methods_list(c, id, k, name, 1, prot, sg, all, argc > 0 ? argv[0] : -1, obj, b);
-    buf_puts(b, "; break;");
+    buf_printf(b, " case %d: ", k);
+    emit_boxed_methods_list(c, id, k, name, 1, prot, sg, all, argc > 0 ? argv[0] : -1, tv, ta, obj, b);
   }
   buf_printf(b, " default: break; } if (!_t%d) ", ta);
   /* (a builtin value: its whole list where the call asks it and the shared helper makes it) */

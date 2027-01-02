@@ -195,6 +195,9 @@ int new_recv_classes(Compiler *c, int recv, int *out, int cap) {
     for_each_value_position(nt, recv, VPS_ALL, new_recv_arm, &a);
     return a.ok ? a.n : 0;
   }
+  /* `self.class` in a method of a class none inherits from */
+  int own = self_class_static_ci(c, recv);
+  if (own >= 0) { out[0] = own; return 1; }
   /* `[A, B][i]`: every element of the literal */
   if (rk == NK_CallNode && nt_name_is(nt, recv, SYM_AREF)) {
     int ar = nt_ref(nt, recv, "receiver");
@@ -431,6 +434,7 @@ int an_dispatch_hands_block_nil(Compiler *c, int call, int cid, int mi, const ch
   int nd = 0, over = 0, takes = mi >= 0 && c->scopes[mi].yields;
   const int *ds = comp_descendants(c, cid, &nd);
   for (int i = 0; i < nd && !(over && takes); i++) {
+    if (cplan_kernel_def_unreached(c, ds[i], name)) continue;
     int kmi = call_target(c, call, ds[i], name, 0, NULL);
     if (kmi < 0 || kmi == mi) continue;
     over = 1;
@@ -488,6 +492,7 @@ static int dispatch_answers_nil(Compiler *c, int call, int cid, const char *name
   int nd = 0;
   const int *ds = comp_descendants(c, cid, &nd);
   for (int i = 0; i < nd; i++) {
+    if (cplan_kernel_def_unreached(c, ds[i], name)) continue;
     int kmi = call_target(c, call, ds[i], name, cmeth ? CT_CMETHOD : 0, NULL);
     if (kmi >= 0 && kmi != mi && method_answers_nil(&c->scopes[kmi])) return 1;
   }
@@ -2523,11 +2528,12 @@ static void alloc_sites_build(Compiler *c) {
   /* `[]` on a Class value builds an Array or Hash subclass without its initialize (emit_class_value_aref) */
   if (c->has_arysub) {
     for (int u = an_calls_named_first(c, "[]"); u >= 0; u = an_calls_named_next(u)) {
-      if (!nt_name_is(nt, u, SYM_AREF) || cplan_cv_ctor(c, u) != CVC_AREF) continue;
+      if (!nt_name_is(nt, u, SYM_AREF)) continue;
+      int cv = cplan_cv_ctor(c, u) == CVC_AREF;
       AllocSite st = { u, -1, -1, 0, 1, NULL, NULL, -1, -1, 0 };
       int hit = 0;
       st.own = sp_xcalloc((size_t)(mn > 0 ? mn : 1), 1);
-      for (int j = 0; j < mn; j++) if (cplan_cv_ctor_builds(c, u, j)) st.own[j] = hit = 1;
+      for (int j = 0; j < mn; j++) if (cv ? cplan_cv_ctor_builds(c, u, j) : cplan_boxed_aref_builds(c, u, j)) st.own[j] = hit = 1;
       if (!hit) { free(st.own); continue; }
       SP_VEC_ENSURE(g_alloc_sites, cap, g_nalloc_sites + 1, 16);
       g_alloc_sites[g_nalloc_sites++] = st;
@@ -2795,6 +2801,7 @@ int allocated_without(Compiler *c, int k, const char *ivn) {
    `new` may run writes it, and no `allocate` makes one past them (an
    allocated object reads nil there until a write). */
 int ivar_assigned_in_initialize(Compiler *c, int k, const char *ivn) {
+  if (ivn && k >= 0 && k < c->nclasses && c->classes[k].never_made) return 1;   /* (no object of it lacks one) */
   return ivn && iai_written(c, k, ivn) && !allocated_without(c, k, ivn);
 }
 
@@ -6238,18 +6245,56 @@ static int wnh_call_target(Compiler *c, int call) {
    The methods (by scope) and the locals already walked are not walked again,
    which ends a cycle; a walk that found no nil leaves them marked for the next
    key, one that found some starts over. */
-typedef struct { Compiler *c; unsigned char *mseen; LocalVar **lseen; int nl, lcap; } NilKeyWalk;
+typedef struct { Compiler *c; unsigned char *mseen; struct { const LocalVar *lv; int elems; } *lseen; int nl, lcap; int (*iseen)[2]; int ni, icap;
+  int elems;   /* asked of an Array: can an element of it be such a nil? */
+} NilKeyWalk;
 enum { NIL_KEY_VP = VPS_ALL | VP_AND_LEFT | VP_WRITES };
 static int nil_key_leaf(const VpLeaf *leaf, void *ud);
 /* A value a yield, a block's call or a Proc's binds a block parameter to. */
 static int nil_key_bound(Compiler *c, int v, int how, void *ctx) {
   return how == BV_WHOLE && v >= 0 && for_each_value_position(c->nt, v, NIL_KEY_VP, nil_key_leaf, ctx);
 }
+/* ...or an element of Array v: one its literal lists, or the answer of a map's block */
+static int nil_key_elems(Compiler *c, int v, void *ud) {
+  NilKeyWalk *k = ud;
+  int was = k->elems;
+  k->elems = 1;
+  int hit = for_each_value_position(c->nt, v, NIL_KEY_VP, nil_key_leaf, k);
+  k->elems = was;
+  return hit;
+}
+/* *out: whether v is one that decides, a literal, a map or a call that hands its receiver's elements on */
+static int nil_key_elems_leaf(NilKeyWalk *k, int v, int *out) {
+  Compiler *c = k->c;
+  const NodeTable *nt = c->nt;
+  static const char *const same[] = { "select", "filter", "find_all", "reject", "sort_by", "reverse", "uniq", "to_a", "entries", "dup",
+                                      "take", "drop", "take_while", "drop_while", "rotate", "shuffle", "freeze", "each", NULL };
+  int hit = 0, en = 0, tail = -1;
+  *out = 1;
+  if (nt_kind(nt, v) == NK_ArrayNode) {
+    const int *ev = nt_arr(nt, v, "elements", &en);
+    k->elems = 0;
+    for (int i = 0; i < en && !hit; i++) hit = for_each_value_position(nt, ev[i], NIL_KEY_VP, nil_key_leaf, k);
+    k->elems = 1;
+    return hit;
+  }
+  const char *nm = nt_kind(nt, v) == NK_CallNode && nt_ref(nt, v, "receiver") >= 0 && cplan_user(c, v).mi < 0 ? nt_str(nt, v, "name") : NULL;
+  if (nm && is_map_alias(nm) && (tail = call_block_tail(c, v)) >= 0) {
+    k->elems = 0;
+    hit = for_each_value_position(nt, tail, NIL_KEY_VP, nil_key_leaf, k);
+    k->elems = 1;
+    return hit;
+  }
+  if (nm && str_in(nm, same) && ty_is_array(infer_type(c, nt_ref(nt, v, "receiver"))))
+    return for_each_value_position(nt, nt_ref(nt, v, "receiver"), NIL_KEY_VP, nil_key_leaf, k);
+  *out = 0;
+  return 0;
+}
 static int nil_key_method(NilKeyWalk *k, int mi) {
   Compiler *c = k->c;
   const NodeTable *nt = c->nt;
-  if (k->mseen[mi]) return 0;
-  k->mseen[mi] = 1;
+  if (k->mseen[mi] & (k->elems ? 4 : 1)) return 0;
+  k->mseen[mi] |= k->elems ? 4 : 1;
   if (c->scopes[mi].body < 0 ||
       for_each_value_position(nt, c->scopes[mi].body, NIL_KEY_VP | VP_FOLLOW_RETURN, nil_key_leaf, k)) return 1;
   NT_FOREACH_KIND(nt, NK_ReturnNode, r)
@@ -6308,15 +6353,17 @@ static int nil_key_call_gives(NilKeyWalk *k, int call, Scope *m, int pi) {
 static int nil_key_local(NilKeyWalk *k, Scope *s, const char *nm, LocalVar *lv) {
   Compiler *c = k->c;
   const NodeTable *nt = c->nt;
-  for (int i = 0; i < k->nl; i++) if (k->lseen[i] == lv) return 0;
+  for (int i = 0; i < k->nl; i++) if (k->lseen[i].lv == lv && k->lseen[i].elems == k->elems) return 0;
   SP_VEC_ENSURE(k->lseen, k->lcap, k->nl + 1, 16);
-  k->lseen[k->nl++] = lv;
+  k->lseen[k->nl].lv = lv;
+  k->lseen[k->nl++].elems = k->elems;
   int si = (int)(s - c->scopes);
   for (int w = comp_lvw_first_sc(c, si, nm); w >= 0; w = comp_lvw_next_sc(c, w))
     if ((nt_kind(nt, w) == NK_LocalVariableWriteNode || nt_kind(nt, w) == NK_LocalVariableOrWriteNode ||
          nt_kind(nt, w) == NK_LocalVariableAndWriteNode) && comp_scope_of(c, w) == s && sp_streq(nt_str(nt, w, "name"), nm) &&
         for_each_value_position(nt, w, NIL_KEY_VP, nil_key_leaf, k)) return 1;
   if (lv->is_block_param && block_param_index_values(c, s, nm, 0, ELEM_ANY, nil_key_bound, k)) return 1;
+  if (lv->is_block_param && !k->elems && block_param_element_sources(c, s, nm, nil_key_elems, k)) return 1;
   if (!lv->is_param || !s->name) return 0;
   int pi = 0;
   while (pi < s->nparams && !(s->pnames[pi] && sp_streq(s->pnames[pi], nm))) pi++;
@@ -6331,18 +6378,65 @@ static int nil_key_local(NilKeyWalk *k, Scope *s, const char *nm, LocalVar *lv) 
     if (nil_key_call_gives(k, zs, s, pi)) return 1;
   return 0;
 }
+/* ...or an instance variable or a Struct's member, read as itself or through its reader, that the program gives one
+   (ivar_given_values; a member left out is nil, which has no elements) */
+static int nil_key_given(Compiler *c, int v, void *ud) {
+  return v < 0 ? !((NilKeyWalk *)ud)->elems : for_each_value_position(c->nt, v, NIL_KEY_VP, nil_key_leaf, ud);
+}
+static int nil_key_ivar(NilKeyWalk *k, int v) {
+  Compiler *c = k->c;
+  const char *ivn = NULL;
+  IvarSlots sl;
+  int n = ivar_src_slots(c, v, &ivn, &sl), hit = 0;
+  for (int i = 0; i < n && !hit; i++) {
+    int cls = sl.cls[i], iv = cls >= 0 ? comp_ivar_index(&c->classes[cls], ivn) : -1, seen = iv < 0;
+    for (int q = 0; q < k->ni && !seen; q++) seen = k->iseen[q][0] == cls && k->iseen[q][1] == 2 * iv + k->elems;
+    if (seen) continue;
+    SP_VEC_ENSURE(k->iseen, k->icap, k->ni + 1, 16);
+    k->iseen[k->ni][0] = cls;
+    k->iseen[k->ni++][1] = 2 * iv + k->elems;
+    hit = ivar_given_values(c, cls, ivn, nil_key_given, k);
+  }
+  ivar_slots_free(&sl);
+  return hit;
+}
+/* A read of the builtin classes' that answers nil as a matter of course: a Hash's `h[k]` and a String's `s[/re/]`. Not
+   `a[i]` or `s[i]`: a Hash keyed by a column of a row is not boxed for an index that is rarely out of range. */
+static int nil_key_missed_read(Compiler *c, int v) {
+  const NodeTable *nt = c->nt;
+  const char *nm = nt_str(nt, v, "name");
+  int r = nt_ref(nt, v, "receiver"), an;
+  const int *av = nt_call_args(nt, v, &an);
+  if (!nm || r < 0 || an < 1 || !(sp_streq(nm, "[]") || sp_streq(nm, "slice")) || cplan_user(c, v).mi >= 0) return 0;
+  TyKind rt = infer_type(c, r);
+  if (ty_is_hash(rt)) return an == 1 && sp_streq(nm, "[]") && ty_hash_val(rt) == TY_STRING && recv_hash_default_value_ty(c, r) == TY_UNKNOWN;
+  return rt == TY_STRING && infer_type(c, av[0]) == TY_REGEX;
+}
 static int nil_key_leaf(const VpLeaf *leaf, void *ud) {
   NilKeyWalk *k = ud;
   Compiler *c = k->c;
   const NodeTable *nt = c->nt;
-  if (leaf->reach & VPR_TRUTHY) return 0;   /* the left of `||` */
-  if (leaf->kind == VPK_NIL) return 1;
+  if ((leaf->reach & VPR_TRUTHY) && !k->elems) return 0;   /* the left of `||` */
+  if (leaf->kind == VPK_NIL) return !k->elems;
   if (leaf->kind != VPK_EXPR || leaf->node < 0) return 0;
   int v = leaf->node;
-  if (nt_kind(nt, v) == NK_NilNode) return 1;
+  if (nt_kind(nt, v) == NK_NilNode) return !k->elems;
+  int told = 0, el = k->elems ? nil_key_elems_leaf(k, v, &told) : 0;
+  if (told) return el;
+  if (nt_kind(nt, v) == NK_InstanceVariableReadNode) return nil_key_ivar(k, v);
+  if (nt_kind(nt, v) == NK_YieldNode) {   /* (what the blocks of its method's calls answer) */
+    Scope *ys = comp_scope_of(c, v);
+    int mi = ys ? (int)(ys - c->scopes) : -1, few[64], *tails = few, hit = 0;
+    if (mi < 0 || (k->mseen[mi] & (k->elems ? 8 : 2))) return 0;
+    k->mseen[mi] |= k->elems ? 8 : 2;
+    int n = yield_block_tails_all(c, mi, &tails, 64);
+    for (int i = 0; i < n && !hit; i++) hit = tails[i] >= 0 && for_each_value_position(nt, tails[i], NIL_KEY_VP, nil_key_leaf, k);
+    if (tails != few) free(tails);
+    return hit;
+  }
   if (nt_kind(nt, v) == NK_CallNode) {
     int mi = wnh_call_target(c, v);
-    return mi >= 0 && mi < c->nscopes && nil_key_method(k, mi);
+    return mi >= 0 && mi < c->nscopes ? nil_key_method(k, mi) : nil_key_ivar(k, v) || (!k->elems && nil_key_missed_read(c, v));
   }
   if (nt_kind(nt, v) == NK_SuperNode || nt_kind(nt, v) == NK_ForwardingSuperNode) {
     int targets[CPT_MAX], n = cplan_entries(c, v, targets, CPT_MAX);
@@ -6365,7 +6459,7 @@ static int nil_key_leaf(const VpLeaf *leaf, void *ud) {
 int widen_nil_keyed_stores(Compiler *c) {
   const NodeTable *nt = c->nt;
   static const NodeKind sk[] = { NK_CallNode, NK_IndexOperatorWriteNode, NK_IndexOrWriteNode, NK_IndexAndWriteNode };
-  NilKeyWalk k = { c, sp_xcalloc((size_t)c->nscopes, 1), NULL, 0, 0 };
+  NilKeyWalk k = { c, sp_xcalloc((size_t)c->nscopes, 1), NULL, 0, 0, NULL, 0, 0, 0 };
   int changed = 0;
   nn_unmarked = 1; nn_nzs = 0;
   nn_inference_round(c);
@@ -6382,10 +6476,10 @@ int widen_nil_keyed_stores(Compiler *c) {
       if (an != (q == 0 ? 2 : 1)) continue;
       if (!for_each_value_position(nt, av[0], NIL_KEY_VP, nil_key_leaf, &k)) continue;
       memset(k.mseen, 0, (size_t)c->nscopes);
-      k.nl = 0;
+      k.nl = k.ni = 0;
       changed |= widen_hash_arg_for_store(c, r, TY_POLY, TY_UNKNOWN);
     }
-  free(k.mseen); free(k.lseen);
+  free(k.mseen); free(k.lseen); free(k.iseen);
   nn_unmarked = 0;
   nn_inference_round(c);   /* (the next question is answered afresh) */
   return changed;
@@ -7211,7 +7305,7 @@ static int mark_block_param_arrays(Compiler *c) {
 
 /* `[[1, 2], [3]].each { |a, b| }`: a literal table whose row is shorter
    than the block's parameters (or is no literal row) leaves the
-   parameters past it nil. A table of Integer or Float rows built any
+   parameters past it nil. A table of typed rows built any
    other way can hold a row of any length, or a nil row. */
 static int nullable_table_row_params(Compiler *c) {
   const NodeTable *nt = c->nt;
@@ -7222,7 +7316,7 @@ static int nullable_table_row_params(Compiler *c) {
     int blk = nt_ref(nt, id, "block");
     if (!rn2 || recv < 0 || blk < 0 || nt_kind(nt, blk) != NK_BlockNode) continue;
     TyKind rtt = infer_type(c, recv);
-    int built = nt_kind(nt, recv) != NK_ArrayNode && (rtt == TY_INT_ARRAY_ARRAY || rtt == TY_FLOAT_ARRAY_ARRAY);
+    int built = nt_kind(nt, recv) != NK_ArrayNode && ty_is_row_table(rtt);
     if (nt_kind(nt, recv) != NK_ArrayNode && !built) continue;
     if (!sp_streq(rn2, "each") && !sp_streq(rn2, "each_entry") && !sp_streq(rn2, "map") &&
         !sp_streq(rn2, "collect") && !sp_streq(rn2, "flat_map") && !sp_streq(rn2, "select") &&

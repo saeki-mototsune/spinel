@@ -502,6 +502,7 @@ static inline int is_initialize_hook_name(const char *n) { return is_initialize_
 static inline int is_iso8601_alias(const char *n) { return n && (sp_streq(n, "iso8601") || sp_streq(n, "xmlschema")); } /* iso8601 xmlschema */
 static inline int is_rfc2822_alias(const char *n) { return n && (sp_streq(n, "rfc2822") || sp_streq(n, "rfc822")); }   /* rfc2822 rfc822 */
 static inline int is_time_native_format(const char *n) { return is_iso8601_alias(n) || (n && sp_streq(n, "httpdate")) || is_rfc2822_alias(n); }   /* iso8601 xmlschema httpdate rfc2822 rfc822: Time#x and Time.x the runtime answers once "time" is required */
+static inline int is_time_answer_name(const char *n) { return n && (sp_streq(n, "utc") || sp_streq(n, "gmtime") || sp_streq(n, "getutc") || sp_streq(n, "getgm") || sp_streq(n, "gm") || sp_streq(n, "local") || sp_streq(n, "mktime")); }   /* getgm getutc gm gmtime local mktime utc: of the runtime's own methods only Time's (its class's) have these names; each answers a Time and takes no zone object */
 static inline int is_time_parser_name(const char *n) { return (n && (sp_streq(n, "parse") || sp_streq(n, "strptime"))) || is_time_native_format(n); }   /* parse strptime and the native formats: Time's class-method parsers */
 static inline int sock_const_always(const char *n) { return bn_has(n, BN_SOCK_CONST_ALWAYS); } /* Socket constants every platform defines */
 static inline int is_exception_message(const char *n) { return n && (sp_streq(n, "message") || sp_streq(n, "to_s")); } /* message to_s */
@@ -1067,6 +1068,7 @@ enum {
   LR_POPEN_BLOCK,      /* desugar_io_popen_block */
   LR_PIPE_BLOCK,       /* desugar_dir_surface */
   LR_SOCKET_OPEN_BLOCK,   /* desugar_socket_open */
+  LR_ADDRINFO_OPEN,    /* desugar_socket_open */
   LR_FOREACH_FIRST,    /* desugar_dir_surface's File.foreach(..).first(n) */
   LR_ENUM_WALK,        /* desugar_enum_walk_calls */
   LR_ZIP_SPLAT,        /* desugar_zip_splat_args */
@@ -1081,6 +1083,7 @@ enum {
   LR_BT_LOCATIONS,     /* desugar_backtrace_locations */
   LR_PRODUCE_SIZE,     /* desugar_enumerator_produce_at: a size: it converts at run time */
   LR_GETIFADDRS,       /* none: builtins/socket_ifaddr.rb defines Socket.getifaddrs itself */
+  LR_SOCKET_SERVER,    /* none: builtins/socket_server.rb defines Socket.tcp_server_loop and the others itself */
   LR_RANDOM_DRAWS,     /* desugar_random_draws */
   LR_RECVMSG           /* none: the runtime makes and reads the Socket::AncillaryData of the message calls */
 };
@@ -1115,9 +1118,12 @@ typedef struct {
 } LowerRow;
 const LowerRow *lower_row_at(int i);              /* the i-th row, NULL past the last */
 int sp_feature_required(const char *name);        /* spinel_parse.c */
-/* Does row `r` apply to the program? #recvmsg or #sendmsg is a socket's only where the
-   program requires that library: any class may have a method of the name. */
-static inline int lower_row_loaded(const LowerRow *r) { return r->family != LR_RECVMSG || sp_feature_required("socket"); }
+/* Does row `r` apply to the program? #recvmsg or #sendmsg is a socket's, and #connect
+   or #listen with a block an Addrinfo's, only where the program requires that library:
+   any class may have a method of the name. */
+static inline int lower_row_loaded(const LowerRow *r) {
+  return (r->family != LR_RECVMSG && r->family != LR_ADDRINFO_OPEN) || sp_feature_required("socket");
+}
 /* SPINEL_LOWER_ROWS_CHECK: the rows a call's parse matched travel on its node
    as a mask of row indices (`lr_rows`), so only this many rows are checked */
 #define LOWER_ROWS_MASK_BITS 63
@@ -1238,4 +1244,7 @@ static inline int is_object_space_name(const char *n) { return n && sp_streq(n, 
 int is_pure_numeric_const(const char *mod, const char *name);
 /* Does CRuby hold a constant `nm` under a builtin class or module? */
 int is_cruby_scoped_const(const char *nm);
+/* Builtin defaults that read a splat directly: key lists, String
+   prefix and suffix lists, and line reader arguments. */
+int poly_splat_keyed(const char *name);
 #endif

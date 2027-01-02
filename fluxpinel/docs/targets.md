@@ -198,20 +198,21 @@ the output of the binary is the same as CRuby (2026-12-17, d0fb732e8c).
 - Each measured program of sections 6.1 and 6.2 answers 200,000
   requests from a file. It uses no socket.
 - The libraries of those sections are the packages of Spinel.
-  `lib/spinatra.rb` uses none. Section 6.4 has a server with a gem.
+  `lib/spinatra.rb` uses `uri`, and `lib/spinatra/erb.rb` uses `erb`.
+  Section 6.4 has a server with a gem.
 
 ### 6.1 The modular style: all of the app is compiled
 
 The app is a subclass of `Spinatra::Base` (`blog.rb`, the class
 `Site`), and the main requires it (`bin/blog.rb`).
 
-Results (2026-12-23, ba1eddd405):
+Results (2027-01-01, 3af8763cb6 with the list of 16 requests):
 
 | Form     | Output         | Run             | Build  | What the interpreter runs |
 |----------|----------------|-----------------|--------|---------------------------|
-| `cruby`  |                | 3.30 s, 15 MB   |        |                           |
-| `interp` | same as CRuby  | 22.84 s, 13 MB  |        | all of the app            |
-| `select` | same as CRuby  | 1.18 s, 4 MB    | 3 s    | nothing                   |
+| `cruby`  |                | 3.91 s, 16 MB   |        |                           |
+| `interp` | same as CRuby  | 30.22 s, 17 MB  |        | all of the app            |
+| `select` | same as CRuby  | 1.48 s, 6 MB    | 7 s    | nothing                   |
 
 `spinel` compiles all of the app of this step, so the binary of the
 `select` form has no interpreter. The step has these parts of Sinatra:
@@ -222,6 +223,7 @@ Results (2026-12-23, ba1eddd405):
 - `not_found`, and `error` for a class of exception
 - a subclass of an app
 - `helpers` with a block of defs
+- the value of a block as the status, the headers and the body
 
 Each block of the app runs with `instance_exec` on the object of the
 request.
@@ -239,14 +241,14 @@ in the way of Sinatra, and `lib/spinatra/erb.rb` has `erb`:
   call, and the interpreter runs the block of the loaded app.
 - `erb` is an `ERB.new(text).result(binding)` in a method of the app.
 
-Results (2026-12-29, d529f86412 with `erb` in the app; 1 request of 15
-has a template in a layout):
+Results (2027-01-01, 3af8763cb6 with the list of 16 requests; 1
+request of 16 has a template in a layout):
 
 | Form     | Output         | Run             | Build  | What the interpreter runs |
 |----------|----------------|-----------------|--------|---------------------------|
-| `cruby`  |                | 6.74 s, 18 MB   |        |                           |
-| `interp` | same as CRuby  | 38.54 s, 19 MB  |        | all of the app            |
-| `select` | same as CRuby  | 6.44 s, 20 MB   | 56 s   | 4 places, and the app     |
+| `cruby`  |                | 7.32 s, 17 MB   |        |                           |
+| `interp` | same as CRuby  | 37.60 s, 20 MB  |        | all of the app            |
+| `select` | same as CRuby  | 5.89 s, 21 MB   | 131 s  | 4 places, and the app     |
 
 - The 4 places are the `load` of the app, the call on
   `singleton_class` in `set`, the `include` in `helpers`, and the
@@ -264,8 +266,8 @@ has a template in a layout):
 - For a template, the compiled part reads the file and makes the Ruby
   source (`ERB#src` of the `erb` package). The interpreter runs the
   source, with the object of the request as self.
-- The `select` form takes the time of CRuby, and about 1/6 of the time
-  of the interpreter alone.
+- The `select` form takes 80% of the time of CRuby, and about 1/6 of
+  the time of the interpreter alone.
 
 Limits that this step shows:
 
@@ -273,21 +275,59 @@ Limits that this step shows:
   keys and String values. A block of the loaded app stores a pair of
   Strings with `headers["x-posts"] = "3"`. A value of another kind
   raises `TypeError`, where CRuby stores it.
+- A loaded app with no `require "stringio"` of its own does not call
+  `read` of a StringIO that the compiled part made. The call raises
+  `NoMethodError` (2027-01-01, 3af8763cb6). With the `require`, the
+  call works ([app_guide.md](app_guide.md), section 3.16). The
+  `request.body` of the framework is an object of a class in Ruby,
+  with `read` and `rewind`, so the app needs no `require`.
 - The compiled part does not read a setting. See the side that calls,
   below.
 - The compiled part does not see a method of `helpers`. A call there of
   a method that the app has too runs the method of the app, with no
   error.
-- A block or a helper of the loaded app does not write an instance
-  variable that the framework names, such as `@status`. The write
-  raises `NotImplementedError`. The change is a candidate in
-  [work_items.md](work_items.md), section 3. A variable of the app
-  alone works: a helper with a memo (`@user ||= ...`) is an example.
+- A block or a helper of the loaded app writes an instance variable
+  that the framework names, such as `@status` and `@body`, with a value
+  that fits the field ([app_guide.md](app_guide.md), section 3.14). A
+  write of `@headers` raises `NotImplementedError`: the field is a
+  Hash. A variable of the app alone works too: a helper with a memo
+  (`@user ||= ...`) is an example.
 - A file that the program loads has no app in the modular style. A
   class of that file under `Spinatra::Base` calls no method of
   `Spinatra::Base`: `new` and each word of the app raise
   `NotImplementedError`. The change is a candidate in
   [work_items.md](work_items.md), section 3.
+
+The cost of the `uri` package. The framework calls 1 method of the
+package, `URI.decode_www_form_component`. The numbers are from
+2027-01-01, 2d52f23664, with a list of 15 requests (no `PUT`). The
+framework of the column "No `uri`" has no
+`require "uri"`, and decodes the query with a method of its own:
+
+| Measure                                  | No `uri`  | With `uri` |
+|------------------------------------------|-----------|------------|
+| build of section 6.1                     | 2.5 s     | 6.4 s      |
+| binary of section 6.1                    | 1.4 MB    | 2.0 MB     |
+| run of section 6.1                       | 1.20 s    | 1.40 s     |
+| build of the `select` form, this section | 59 s      | 130 s      |
+| binary of the `select` form              | 22.3 MB   | 37.5 MB    |
+| the same build with `--ext-class`        |           | 64 s       |
+| the binary of that build                 |           | 22.9 MB    |
+
+- The `select` form compiles each public method of each class, so
+  that the interpreter can call it. That is the cause of most of the
+  71 s and the 15 MB.
+- `--ext-class Spinatra::Base,Spinatra::Application,Spinatra::Route`
+  names the classes that the interpreter calls. The output and the
+  time of the run stay the same. `xpin` does not find that list
+  automatically.
+- That list is correct for `site.rb`. A loaded app that calls a class
+  out of the list gets an error
+  ([app_guide.md](app_guide.md), section 3.8). An app that reads
+  `request` needs `Spinatra::Request` and `Spinatra::Body` in the list.
+- The run of section 6.1 is slower for requests with no query too
+  (1.03 s to 1.19 s for 173,334 requests). So the decode is not the
+  main cause. The cause is open.
 
 ### 6.3 The parts of Sinatra that Spinel does not compile
 
@@ -363,11 +403,10 @@ The first part is `set`. It has 2 sides:
 
 `lib/spinatra/webrick.rb` gives the requests of a WEBrick server to an
 app, and `bin/blog_server.rb` is the server of the app of section 6.1.
-WEBrick is the gem (1.9.2), with no change of its source. Spinel has no
-package for it. The adapter is a servlet with its own `service`, so
-each verb reaches the app.
+WEBrick is the gem (1.9.2). Spinel has no package for it. The adapter
+is a servlet with its own `service`, so each verb reaches the app.
 
-Results (2027-01-01, 95ba78505b):
+Results with the gem as it is (2027-01-01, 95ba78505b):
 
 - `spinel --defer-refusals -I WEBRICK_LIB` compiles the app, the
   framework and the gem. The build takes 41 s, and the binary has
@@ -378,27 +417,43 @@ Results (2027-01-01, 95ba78505b):
 - The answers to 9 kinds of requests are the same as with CRuby. The
   interpreter alone gives the same answers.
 
-Open problem: the `select` form with WEBrick (2027-01-01, 95ba78505b).
-`xpin compile --select` finds the gem, but the interpreter runs all of
-the program. The result is the same for the server of section 6.1 and
-for a server of the classic style. These places of the gem have no
-rule:
+The `select` form with a server of the classic style (2027-01-02,
+adfc8fe584). The main file loads the app of section 6.2 with
+`load ARGV[0]`, and starts a WEBrick server for `Spinatra::Application`.
+The repository does not have this main file. The gem is a copy with
+one change: the body of `evaluate` in
+`webrick/httpservlet/erbhandler.rb` is a `raise`. The directory of the
+gems has no bcrypt gem. WEBrick names bcrypt in a method, and `xpin`
+adds each installed gem that the program names.
 
-- the call of `Process::initgroups` (`webrick/utils.rb`, line 36)
-- the `Module.new.module_eval` of `erbhandler.rb`, line 80
-- the constant `AuthException = HTTPStatus::Unauthorized`
-  (`webrick/httpauth/authenticator.rb`, line 23): `spinel` does not
-  know the type of its value
+- `xpin compile --select` gives 8 places and the app to the
+  interpreter. `spinel` compiles the rest of the main file, of the
+  framework and of the gem. The places are:
+  - the `load` of the main file
+  - 3 places of the framework: the template of the ERB, a
+    `singleton_class` and an `include`
+  - 4 reads of constants that no compiled file defines
+    (`BCrypt::Password` and `Process::Sys`, 2 reads each)
+- The build takes 578 s. The binary has 90 MB, and 25 MB with no debug
+  information.
+- The answers to 9 requests are the same as with CRuby: 2 `GET`, 2
+  `GET` of a page with a template, a `PUT` and a `POST` with a body,
+  and 3 requests with no route (one is a `DELETE`).
+- The server holds 30 MB after 7 of those requests.
 
-Notes:
+Open problem: the `select` form with the gem as it is (2027-01-02,
+adfc8fe584). The interpreter runs all of the program, for the server
+of section 6.1 and for a server of the classic style. The method
+`evaluate` of `erbhandler.rb` has 2 places with no rule:
 
-- `xpin` with no `--ext-class` makes `spinel` compile each method
-  body. `spinel` alone does not compile a body that nothing calls, so
-  it does not refuse the first place.
-- The third place shows with a copy of the gem that has no first and
-  second place, on a machine with no bcrypt gem. WEBrick requires
-  bcrypt in a method, and `xpin` adds each installed gem that the
-  program names.
-- The places after the third one are not probed.
-- The `select` form has no way to move a refusal to the run, as
-  `--defer-refusals` of `spinel` does.
+- `Module.new.module_eval` with a block, line 80. `spinel` refuses the
+  form in a method (matz/spinel#22024).
+- `erb.result(binding)`, line 83. The rule for an ERB with a `binding`
+  takes `ERB.new(...).result(binding)` in one expression, and this ERB
+  is a parameter.
+
+`xpin` names the first place only. The second one shows with the
+module of line 80 in a local.
+
+Note: the `select` form has no way to move a refusal to the run, as
+`--defer-refusals` of `spinel` does.
